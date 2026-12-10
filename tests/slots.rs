@@ -660,6 +660,17 @@ fn a_ticket_whose_card_waits_gives_its_slot_and_takes_the_same_clone_back_for_it
             && reason.ends_with(", where its session resumes"),
         "{reason}"
     );
+    // The tick that set the flag can also start the turn of DEMO-13. Its session starts a
+    // moment later, with no tick, and no tick can resume DEMO-12 meanwhile.
+    let until = std::time::Instant::now() + LONG;
+    while world.scenario_runs("scout", "refine") < 2 {
+        assert!(
+            std::time::Instant::now() < until,
+            "the session of DEMO-13 never started:\n{}",
+            world.log_text()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert_eq!(world.scenario_runs("scout", "refine"), 2, "no resume yet");
     refused("It waits in the queue of the slots, and it takes a clone again when one is free");
 
