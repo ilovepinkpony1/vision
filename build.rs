@@ -1,11 +1,19 @@
-//! Embeds the numbered SQL migrations of `src/ledger/migrations/`.
+//! Embeds the numbered SQL migrations of `src/ledger/migrations/`, and sets the version text of
+//! `vision --version`.
 //!
 //! A migration file is named `NNNN_words.sql`. The numbers must run 1, 2, 3, ... with no gap,
 //! so that a later milestone adds a migration by adding one file, with no edit to a list.
+//!
+//! The version text is the variable `VISION_VERSION` (see `src/util/version.rs`). Only a release
+//! build names its commit: this script then runs again when the source or the commit changes,
+//! and each run builds the crate again. A build for the tests never reads git.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[path = "src/util/version.rs"]
+mod version;
 
 const MIGRATIONS_DIR: &str = "src/ledger/migrations";
 
@@ -17,6 +25,17 @@ fn main() {
     let migrations = collect(&dir);
     let out = PathBuf::from(env::var("OUT_DIR").expect("cargo sets OUT_DIR")).join("migrations.rs");
     fs::write(&out, render(&migrations)).expect("write the migration list");
+
+    let package = env::var("CARGO_PKG_VERSION").expect("cargo sets CARGO_PKG_VERSION");
+    let release = env::var("PROFILE").as_deref() == Ok("release");
+    let source = release.then(|| version::source(&manifest_dir)).flatten();
+    for path in source.iter().flat_map(|source| &source.watch) {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    println!(
+        "cargo:rustc-env=VISION_VERSION={}",
+        version::text(&package, source.as_ref())
+    );
 }
 
 fn collect(dir: &Path) -> Vec<(u32, String, PathBuf)> {

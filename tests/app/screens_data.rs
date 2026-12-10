@@ -119,6 +119,8 @@ fn the_model_table_shows_a_pin_and_a_reset_of_the_commands() {
             "merger",
             "judge",
             "curator",
+            "librarian",
+            "explainer",
             "repro",
             "cause",
             "history",

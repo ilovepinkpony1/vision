@@ -7,7 +7,7 @@ use vision::app::live::StepLine;
 use vision::app::model::App;
 use vision::app::msg::{ChildResult, Key, Msg};
 use vision::pipeline::commands::{DiffCommit, DiffView, PlanView};
-use vision::pipeline::facts::{Checks, EntryFact, EntryState, LimitFact, TurnFact, WaitFacts};
+use vision::pipeline::facts::{Checks, EntryFact, EntryState, TurnFact, WaitFacts};
 use vision::running::Running;
 
 use super::live_support::*;
@@ -158,17 +158,11 @@ fn an_act_step_names_the_write_that_runs_next() {
 }
 
 #[test]
-fn the_ticket_waits_for_a_limit() {
+fn the_ticket_has_the_flag_of_an_older_limit() {
     let mut held = resting("build");
     held.view
         .flags
         .push(flag("waits-for-limit", "refused by limits.five_hour"));
-    held.facts.limit = Some(LimitFact {
-        window: "five_hour".into(),
-        part: 0.64,
-        stop: 0.6,
-        resets: Some("2026-11-16T18:00:00Z".into()),
-    });
     let app = live(SIZE, vec![held], Vec::new(), events());
     check("live_limit", &app);
 }
@@ -507,6 +501,21 @@ fn the_cards_of_the_live_view() {
     let mut app = working_live(SIZE);
     key(&mut app, 3.0, Key::Char('?'));
     check("live_keys", &app);
+}
+
+#[test]
+fn the_retry_card_shows_the_text_of_the_explainer_first_and_the_rule_last() {
+    let mut checked = resting("fixed-void");
+    checked.view.kind = Some("check".into());
+    checked.facts.agent = None;
+    checked.facts.check = Some("ci-fix.md".into());
+    checked.view.flags.push(flag("needs-you", STOP_LINE));
+    checked.facts.explained = Some(explanation());
+    let mut app = live(SIZE, vec![checked], Vec::new(), Vec::new());
+    // The box NOW gives the headline and the first thing to do.
+    check("live_needs_explained", &app);
+    key(&mut app, 3.0, Key::Char('r'));
+    check("live_card_retry_explained", &app);
 }
 
 #[test]

@@ -10,7 +10,9 @@
 //! and down arrows choose a row.
 //!
 //! `C` opens the own Claude Code session of the person about the ticket of the item, in a new
-//! tab of Herdr.app (`vision discuss KEY --herdr`), and the card stays.
+//! tab of Herdr.app (`vision discuss KEY --herdr`), and the card stays. `U` opens one session
+//! about each ticket that waits, to unblock them (`vision unblock --herdr`), and the card stays
+//! too.
 //!
 //! The items load in a thread. Each load has a number, and only the result of the last load
 //! counts, so that a load that started before an action never brings back what the action
@@ -23,7 +25,7 @@ use std::collections::BTreeMap;
 
 use super::super::model::{App, Card, Tone};
 use super::super::msg::{ChildResult, Effect, Key};
-use super::super::needs::{Gone, Input, NeedItem, NeedsCard, Target};
+use super::super::needs::{Gone, Input, NeedItem, NeedsCard, Target, UNBLOCK};
 use super::super::text::tidy;
 use super::super::view::need_card::body_size;
 use super::{act, ask, ask_quit, chain, notice};
@@ -301,6 +303,14 @@ pub fn sent(app: &mut App, ticket: &str, ids: Vec<String>, fx: &mut Vec<Effect>)
     });
 }
 
+/// The chain of `R` retried the tickets of these items too: they leave the open card before
+/// [`done`], so that no card of a ticket that goes on shows until the next load.
+pub fn retried(app: &mut App, ids: &[String]) {
+    if let Some(items) = card(app).and_then(|c| c.items.as_mut()) {
+        items.retain(|i| !ids.contains(&i.id()));
+    }
+}
+
 /// A chain of an item ended well: the item goes away, and the next one shows, or the card
 /// closes with the notice. A proposal stays until the next load says that no change of it
 /// waits.
@@ -394,6 +404,7 @@ pub fn on_key(app: &mut App, key: Key, fx: &mut Vec<Effect>) {
         }
         // A session of the person changes nothing, so it opens also while a chain runs.
         Key::Char(DISCUSS) => discuss(app, fx),
+        Key::Char(UNBLOCK) => start_unblock(app, fx),
         _ if runs => {}
         _ => item_key(app, key, fx),
     }
@@ -403,8 +414,7 @@ pub fn on_key(app: &mut App, key: Key, fx: &mut Vec<Effect>) {
 /// A capital letter, because a small letter chooses a choice of a question.
 pub const DISCUSS: char = 'C';
 
-/// `C`: `vision discuss KEY --herdr` for the ticket of the item, in a thread of its own. The
-/// card stays, and the notice says when the tab is open.
+/// `C`: `vision discuss KEY --herdr` for the ticket of the item.
 fn discuss(app: &mut App, fx: &mut Vec<Effect>) {
     let Some(key) = card(app)
         .and_then(|c| c.item())
@@ -413,6 +423,12 @@ fn discuss(app: &mut App, fx: &mut Vec<Effect>) {
     else {
         return;
     };
+    start_discuss(app, key, fx);
+}
+
+/// `C` on a card of a ticket: `vision discuss KEY --herdr` in a thread of its own, such as from
+/// the retry card of the live view. The card stays, and the notice says when the tab is open.
+pub fn start_discuss(app: &mut App, key: String, fx: &mut Vec<Effect>) {
     if app.discussing.contains(&key) {
         notice(
             app,
@@ -444,6 +460,49 @@ pub fn discussed(app: &mut App, key: &str, result: &ChildResult) {
         super::engine::show_error(
             app,
             &format!("Your session about {key}"),
+            &tidy(&result.failure()),
+        );
+    }
+}
+
+/// `U`: `vision unblock --herdr` in a thread of its own. The card stays, and the notice says
+/// when the tab is open. With nothing that keeps a ticket from going on, only a notice shows.
+pub fn start_unblock(app: &mut App, fx: &mut Vec<Effect>) {
+    if !app.needs().iter().any(|n| n.kind.blocks()) {
+        notice(app, "No ticket waits for you now.", Tone::Info);
+        return;
+    }
+    if app.unblocking {
+        notice(
+            app,
+            "Your session to unblock the tickets opens already.",
+            Tone::Info,
+        );
+        return;
+    }
+    app.unblocking = true;
+    notice(
+        app,
+        "Vision writes a brief of each ticket that waits and opens your session to unblock them in Herdr.",
+        Tone::Info,
+    );
+    fx.push(Effect::Unblock);
+}
+
+/// `vision unblock --herdr` ended: the notice says where the session is, or why it did not
+/// open.
+pub fn unblocked(app: &mut App, result: &ChildResult) {
+    app.unblocking = false;
+    if result.ok() {
+        notice(
+            app,
+            "Your session to unblock the tickets is open in its Herdr tab `vision unblock`.",
+            Tone::Ok,
+        );
+    } else {
+        super::engine::show_error(
+            app,
+            "Your session to unblock the tickets",
             &tidy(&result.failure()),
         );
     }

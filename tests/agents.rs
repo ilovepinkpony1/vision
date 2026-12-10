@@ -83,9 +83,9 @@ fn the_curator_schema_has_the_five_operations() {
 }
 
 /// The system prompt of a work agent is `common.md` followed by its role file.
-/// The Judge and the Curator use only their own file.
+/// The Judge, the Curator, and the Explainer use only their own file.
 const WORK_AGENTS: [&str; 5] = ["scout", "builder", "reviewer", "tester", "shepherd"];
-const ALONE: [&str; 3] = ["common", "judge", "curator"];
+const ALONE: [&str; 4] = ["common", "judge", "curator", "explainer"];
 
 #[test]
 fn each_agent_has_a_role_file_with_a_title() {

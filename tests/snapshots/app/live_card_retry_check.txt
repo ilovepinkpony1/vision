@@ -15,14 +15,14 @@
  ○ ready-to-merge│  press r, move the ticket with `vision retry DEMO-12 --step STEP`, or    │       3f2a1b4 ✓
  ○ done          │  stop it with `vision stop DEMO-12`.                                     │               -
                  │                                                                          │               -
- TEAM            │  The step runs no turn, so no agent starts. Vision clears the flag       │               -
- ✓ scout     fabl│  and reads ci-fix.md again, so the same flag comes back unless           │
- ✓ builder   opus│  ci-fix.md changed.                                                      │
- · reviewer  opus│                                                                          │━━━━━━ 31% of 60
- · tester    opus│  enter retry    esc cancel                                               │ts at 18:00
- · shepherd  opus│                                                                          │━━━━━━ 71% of 85
- · judge     fabl╰──────────────────────────────────────────────────────────────────────────╯
- · curator   fable-5-2 high│                                                        │ ENGINE
+ TEAM            │  Vision reads ci-fix.md again. No agent starts, so the ticket stops      │               -
+ ✓ scout     fabl│  again unless ci-fix.md changed.                                         │
+ ✓ builder   opus│  C opens Claude Code in a new Herdr tab, with a brief about DEMO-12.     │
+ · reviewer  opus│  The ticket stays as it is.                                              │━━━━━━       31%
+ · tester    opus│                                                                          │ts at 18:00
+ · shepherd  opus│  enter retry    C discuss with Claude    esc cancel                      │━━━━━━       71%
+ · judge     fabl│                                                                          │
+ · curator   fabl╰──────────────────────────────────────────────────────────────────────────╯
                            │                                                        │ ● on   last pass 2s ago
                            │                                                        │
                            │                                                        │

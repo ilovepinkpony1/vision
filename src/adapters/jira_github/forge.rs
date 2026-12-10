@@ -37,6 +37,10 @@ pub struct Thread {
 
 const THREADS_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!, $after: String) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { id isResolved comments(first: 100) { nodes { databaseId } } } } } } }";
 
+/// Compares a branch with another branch: `aheadBy` counts the commits of `$base` that the
+/// ref `$branch` lacks, and the commits come oldest first.
+const COMPARE_QUERY: &str = "query($owner: String!, $name: String!, $branch: String!, $base: String!) { repository(owner: $owner, name: $name) { ref(qualifiedName: $branch) { compare(headRef: $base) { aheadBy commits(first: 1) { nodes { committedDate } } } } } }";
+
 const MINIMIZED_QUERY: &str =
     "query($ids: [ID!]!) { nodes(ids: $ids) { id ... on Minimizable { isMinimized minimizedReason } } }";
 
@@ -368,6 +372,32 @@ impl GitHub {
             }
         }
         Ok(threads)
+    }
+
+    /// How far the branch lags behind the branch `base`: the number of commits of `base` that
+    /// the branch lacks, and the commit date of the oldest of them, if GitHub gives one. `None`
+    /// when GitHub has no such branch or cannot compare the two.
+    pub fn behind(&self, branch: &str, base: &str) -> Res<Option<(i64, Option<String>)>> {
+        let data = self.graphql(
+            COMPARE_QUERY,
+            json!({"owner": self.owner, "name": self.name,
+                   "branch": format!("refs/heads/{branch}"), "base": base}),
+            &format!("compare the branch {branch} with {base}"),
+        )?;
+        let Some(compare) = data
+            .pointer("/repository/ref/compare")
+            .filter(|c| c.is_object())
+        else {
+            return Ok(None);
+        };
+        let Some(behind) = int(compare, "aheadBy") else {
+            return Ok(None);
+        };
+        let since = compare
+            .pointer("/commits/nodes/0/committedDate")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        Ok(Some((behind, since)))
     }
 
     /// Whether each comment is hidden, by its node id. A node that GitHub does not know is not
@@ -718,6 +748,25 @@ fn review_commits(
     (of_state, each)
 }
 
+/// The time of the review that gave the last state of each reviewer (see [`last_states`]), by
+/// the lowercase login. A review with no `submitted_at` gives no time.
+fn last_state_times(reviews: &[Value]) -> BTreeMap<String, String> {
+    let mut sorted: Vec<&Value> = reviews.iter().collect();
+    sorted.sort_by_key(|r| int(r, "id").unwrap_or(0));
+    let mut times = BTreeMap::new();
+    for review in sorted {
+        let name = user_of(review).to_lowercase();
+        if name.is_empty() || !REVIEW_STATES.contains(&text(review, "state")) {
+            continue;
+        }
+        match review.get("submitted_at").and_then(Value::as_str) {
+            Some(time) => times.insert(name, time.to_string()),
+            None => times.remove(&name),
+        };
+    }
+    times
+}
+
 /// The body of a comment or a review, or "".
 pub fn body_of(item: &Value) -> String {
     super::core::py_str(truthy(item.get("body")).unwrap_or(&json!("")))
@@ -938,14 +987,17 @@ pub struct Approval {
     /// The time of the newest approval of a reviewer who counts and whose last state is an
     /// approval.
     pub at: Option<String>,
-    /// True with `approvals_needed` approvals and no change request.
+    /// The change requests of `asked`, as the review state reads them.
+    pub requests: ChangeRequests,
+    /// True with `approvals_needed` approvals and no change request that stops them (see
+    /// [`ChangeRequests::stops`]).
     pub enough: bool,
 }
 
 impl Approval {
-    /// The approval of the `reviews` of a pull request. A reviewer counts when `approvers` names
-    /// the login, or, with no `approvers`, when `own_logins` does not name it.
-    pub fn of(config: &Config, reviews: &[Value]) -> Res<Approval> {
+    /// The approval of the `reviews` of the pull request `pr`. A reviewer counts when
+    /// `approvers` names the login, or, with no `approvers`, when `own_logins` does not name it.
+    pub fn of(config: &Config, pr: &Value, reviews: &[Value]) -> Res<Approval> {
         let approvers = config.logins("approvers")?;
         let own = config.logins("own_logins")?;
         let ignore = Ignore::new(&config.logins("ignore_logins")?)?;
@@ -983,19 +1035,21 @@ impl Approval {
             .map(|(n, _)| shown[n].clone())
             .collect();
         asked.sort();
-        let enough = by.len() >= needed && asked.is_empty();
+        let requests = ChangeRequests::of(pr, reviews, &asked);
+        let enough = by.len() >= needed && !asked.iter().any(|n| requests.stops(n, at.as_deref()));
         Ok(Approval {
             by,
             asked,
             at,
+            requests,
             enough,
         })
     }
 
     /// True when the newest approval answers the comment `row` of [`waiting_rows`]: with enough
-    /// approvals and no change request, the approver saw each comment before the approval. A
-    /// comment after it still waits, and so does a comment of the same second, because GitHub
-    /// gives whole seconds.
+    /// approvals and no change request that stops them, the approver saw each comment before the
+    /// approval. A comment after it still waits, and so does a comment of the same second,
+    /// because GitHub gives whole seconds.
     pub fn answers(&self, row: &Value) -> bool {
         match (&self.at, row["at"].as_str()) {
             (Some(approval), Some(at)) => self.enough && at < approval.as_str(),
@@ -1004,26 +1058,118 @@ impl Approval {
     }
 }
 
+/// The change requests of a pull request, as its review state reads them.
+///
+/// A GitHub App reviews each push by itself, and GitHub never lists an app as a requested
+/// reviewer. So neither a review request nor a round of comments without a push changes the
+/// change request of an app, and it never gives `changes`. Before the app reviews the head, the
+/// ticket waits for that review. After it, the comments of the app wait as rows until a round
+/// answers them: a fix pushes a new head, and a refusal replies. Then an approval that is newer
+/// than the change request lets the ticket go on.
+pub struct ChangeRequests {
+    /// The lowercase logins that GitHub lists as requested reviewers.
+    pub requested: BTreeSet<String>,
+    /// The apps whose change request is on an older commit than the head while the app has no
+    /// review of the head: the ticket waits for that review.
+    pub rereview: Vec<String>,
+    /// The reviewers whose change request gives the review state `changes`: each person of
+    /// [`Approval::asked`] that GitHub does not list as requested. A round of comments answers
+    /// the person, and `review.rerequest` asks the person again.
+    pub changes: Vec<String>,
+    /// The apps of [`Approval::asked`] that have a review of the head, by the lowercase login,
+    /// with the time of the change request.
+    reviewed_head: BTreeMap<String, Option<String>>,
+}
+
+impl ChangeRequests {
+    /// The change requests of the pull request `pr`, from its `reviews` and the reviewers
+    /// `asked` of [`Approval`].
+    pub fn of(pr: &Value, reviews: &[Value], asked: &[String]) -> ChangeRequests {
+        let requested: BTreeSet<String> = match truthy(pr.get("requested_reviewers")) {
+            Some(Value::Array(users)) => users
+                .iter()
+                .map(|u| login(Some(u)).to_lowercase())
+                .collect(),
+            _ => BTreeSet::new(),
+        };
+        let head_sha = pr
+            .get("head")
+            .and_then(|h| h.get("sha"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let (state_commit, reviewed) = review_commits(reviews);
+        let has_head = |key: &str| {
+            !head_sha.is_empty() && reviewed.get(key).is_some_and(|set| set.contains(head_sha))
+        };
+        let rereview: Vec<String> = asked
+            .iter()
+            .filter(|n| {
+                let key = n.to_lowercase();
+                is_app(n)
+                    && !head_sha.is_empty()
+                    && state_commit.get(&key).is_some_and(|c| c != head_sha)
+                    && !has_head(&key)
+            })
+            .cloned()
+            .collect();
+        let changes: Vec<String> = asked
+            .iter()
+            .filter(|n| !is_app(n) && !requested.contains(&n.to_lowercase()))
+            .cloned()
+            .collect();
+        let times = last_state_times(reviews);
+        let reviewed_head = asked
+            .iter()
+            .map(|n| n.to_lowercase())
+            .filter(|key| is_app(key) && has_head(key))
+            .map(|key| {
+                let time = times.get(&key).cloned();
+                (key, time)
+            })
+            .collect();
+        ChangeRequests {
+            requested,
+            rereview,
+            changes,
+            reviewed_head,
+        }
+    }
+
+    /// True when the change request of the reviewer `name` stops an approval of the time
+    /// `approved_at`. Each change request does, except the one of an app that reviewed the head
+    /// before that approval: the app reviews again only after a push, and the approver saw its
+    /// request and the replies of the round. A request of the same second as the approval still
+    /// stops it, because GitHub gives whole seconds.
+    pub fn stops(&self, name: &str, approved_at: Option<&str>) -> bool {
+        match (self.reviewed_head.get(&name.to_lowercase()), approved_at) {
+            (Some(Some(asked_at)), Some(approved_at)) => asked_at.as_str() >= approved_at,
+            _ => true,
+        }
+    }
+}
+
 /// The pull request facts of design 11.1, with the review state of the in-review step.
 ///
 /// The review state is the first of these that holds: `merged`, `closed`, `comments` (a comment
-/// waits), `changes` (a reviewer asks for changes and is not asked again), `conflict` (the open
+/// waits), `changes` (a person asks for changes and is not asked again), `conflict` (the open
 /// pull request conflicts with its base), `approved`, and `waiting`.
 ///
 /// A comment whose mark is in `seen` does not wait: a finished round of comments read it, and
 /// it got nothing new since then. So a note that needs no reply, such as a summary of a review
 /// or a note of a bot, makes one round and not a loop.
 ///
-/// With enough approvals and no change request, a comment from before the newest approval does
-/// not wait either: the approver saw it, so the ticket goes on. A comment after the approval
-/// still waits, such as a finding of a review of a later push. A change request counts from an
-/// approver and from each other reviewer who is not one of `own_logins` and whose comments
-/// `ignore_logins` does not skip in full.
+/// With enough approvals and no change request that stops them, a comment from before the
+/// newest approval does not wait either: the approver saw it, so the ticket goes on. A comment
+/// after the approval still waits, such as a finding of a review of a later push. A change
+/// request counts from an approver and from each other reviewer who is not one of `own_logins`
+/// and whose comments `ignore_logins` does not skip in full.
 ///
 /// A GitHub App reviews each push by itself, and GitHub never lists an app as a requested
-/// reviewer. So the change request of an app on an older commit than the head is not `changes`
-/// while the app has no review of the head: the ticket waits for that review. `rereview_by`
-/// names each such app.
+/// reviewer. So the change request of an app never gives `changes` (see [`ChangeRequests`]).
+/// On an older commit than the head, the ticket waits while the app has no review of the head,
+/// and `rereview_by` names each such app. After the app reviewed the head, its comments wait
+/// until a round answers them, and an approval newer than its change request lets the ticket go
+/// on.
 pub fn pr_facts(
     gh: &GitHub,
     pr: &Value,
@@ -1036,34 +1182,9 @@ pub fn pr_facts(
     let own = config.logins("own_logins")?;
     let ignore = Ignore::new(&config.logins("ignore_logins")?)?;
     let reviews = gh.reviews(number)?;
-    let approval = Approval::of(config, &reviews)?;
+    let approval = Approval::of(config, pr, &reviews)?;
     let (approved_by, asked) = (approval.by.clone(), approval.asked.clone());
-    let requested: BTreeSet<String> = match truthy(pr.get("requested_reviewers")) {
-        Some(Value::Array(users)) => users
-            .iter()
-            .map(|u| login(Some(u)).to_lowercase())
-            .collect(),
-        _ => BTreeSet::new(),
-    };
-    // An app reviews each push by itself, and no request can ask it again. So a change request of
-    // an app on an older commit than the head waits while the app has no review of the head.
-    let head_sha = pr
-        .get("head")
-        .and_then(|h| h.get("sha"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let (state_commit, reviewed) = review_commits(&reviews);
-    let rereview: Vec<String> = asked
-        .iter()
-        .filter(|n| {
-            let key = n.to_lowercase();
-            is_app(n)
-                && !head_sha.is_empty()
-                && state_commit.get(&key).is_some_and(|c| c != head_sha)
-                && !reviewed.get(&key).is_some_and(|set| set.contains(head_sha))
-        })
-        .cloned()
-        .collect();
+    let requests = &approval.requests;
     // Each comment that waits, of each kind: the same rows as the job comments gives.
     let waiting: Vec<Value> = waiting_rows(
         &reviews,
@@ -1103,8 +1224,8 @@ pub fn pr_facts(
     facts.insert("approved_by".into(), json!(approved_by));
     facts.insert("changes_requested".into(), json!(!asked.is_empty()));
     facts.insert("changes_by".into(), json!(asked));
-    facts.insert("requested".into(), json!(requested));
-    facts.insert("rereview_by".into(), json!(rereview));
+    facts.insert("requested".into(), json!(requests.requested));
+    facts.insert("rereview_by".into(), json!(requests.rereview));
     facts.insert("comments_waiting".into(), json!(waiting.len()));
     facts.insert(
         "url".into(),
@@ -1116,10 +1237,7 @@ pub fn pr_facts(
         "closed"
     } else if !waiting.is_empty() {
         "comments"
-    } else if asked
-        .iter()
-        .any(|n| !requested.contains(&n.to_lowercase()) && !rereview.contains(n))
-    {
+    } else if !requests.changes.is_empty() {
         "changes"
     } else if conflict {
         "conflict"

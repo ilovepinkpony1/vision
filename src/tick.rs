@@ -7,7 +7,8 @@
 //!    tickets that need one: [`pipeline::slots::tick`].
 //! 5. For each ticket, test the end fact of its step: [`pipeline::test_end_facts`].
 //! 6. Select the next action of each ticket: [`pipeline::select_actions`].
-//! 7. Do each action that its mode and the limits allow: [`act`].
+//! 7. Do each action that its mode and the budget allow: [`act`]. A tick with no action and
+//!    no other work moves one ticket by `idle` of its wait step: [`pipeline::idle_move`].
 //! 8. Write the snapshot. Release the lock.
 //!
 //! The steps 3 to 7 are hooks in the modules of later milestones. Each hook must be safe to run
@@ -27,7 +28,7 @@ use crate::snapshot::{collect_needs, LimitsView, Outcome, Snapshot, TickReport, 
 use crate::turn::TurnKind;
 use crate::util::fs::atomic_write;
 use crate::util::time;
-use crate::{curator, escapes, executor, journal, pipeline, questions, turn};
+use crate::{curator, escapes, executor, explainer, journal, pipeline, questions, turn};
 
 /// What the steps 3 to 7 of one tick share.
 #[derive(Debug)]
@@ -211,17 +212,25 @@ fn run_steps(pass: &mut Pass, done: &mut Vec<String>) -> Result<()> {
     done.push("end-facts".into());
     let actions = pipeline::select_actions(pass).context("step 6, select the next actions")?;
     done.push("select".into());
+    let quiet = actions.is_empty();
     act(pass, actions).context("step 7, act")?;
+    if quiet {
+        pipeline::idle_move(pass);
+    }
     done.push("act".into());
     curator::tick(pass).context("step 7, the Curator")?;
-    // The escape check and the journal never fail the tick: each problem goes to the log.
+    // The Explainer, the escape check, the journal, and the wiki never fail the tick: each
+    // problem goes to the log. The wiki goes last, so that it sees the entries that this tick
+    // wrote.
+    explainer::tick(pass);
     escapes::tick(pass);
     journal::tick(pass);
+    crate::wiki::tick(pass);
     Ok(())
 }
 
 /// Step 7: hands each action to the module that owns it. The owner tests the mode of the verb
-/// or the limits before it acts. The `off` file stops the remaining actions at once. A failed
+/// or the budget before it acts. The `off` file stops the remaining actions at once. A failed
 /// action does not stop the actions of other tickets, but the tick then ends as failed.
 pub fn act(pass: &mut Pass, actions: Vec<Action>) -> Result<()> {
     let mut failed = 0;
@@ -255,13 +264,12 @@ pub fn act(pass: &mut Pass, actions: Vec<Action>) -> Result<()> {
 }
 
 fn write_snapshot(ctx: &Ctx, ledger: &Ledger, mut report: TickReport, off: bool) -> Result<()> {
-    let config = ctx.config()?;
     report.ended = time::now_rfc3339();
     let snapshot = Snapshot {
         format: FORMAT,
         written: report.ended.clone(),
         off,
-        limits: LimitsView::new(&config.limits, ledger.latest_limits()?),
+        limits: LimitsView::new(ledger.latest_limits()?),
         needs: collect_needs(ctx, ledger)?,
         tickets: ledger.tickets()?,
         tick: report,

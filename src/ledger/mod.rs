@@ -420,6 +420,36 @@ mod tests {
         assert!(ledger.session_rows().unwrap().is_empty());
     }
 
+    #[test]
+    fn migration_9_keeps_a_filed_entry_filed() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for migration in MIGRATIONS.iter().filter(|m| m.version <= 8) {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 8).unwrap();
+        conn.execute_batch(
+            "INSERT INTO journal (turn, ticket, path, hash, filed_hash)
+                 VALUES ('T1', 'DEMO-1', 'journal/DEMO-1/T1.md', 'h', 'h'),
+                        ('T2', 'DEMO-1', 'journal/DEMO-1/T2.md', 'h2', NULL)",
+        )
+        .unwrap();
+        assert_eq!(migrate(&mut conn).unwrap(), Some(8));
+        let ledger = Ledger {
+            conn,
+            migrated_from: Some(8),
+        };
+        let row = ledger.journal_row("T1").unwrap().unwrap();
+        assert_eq!(row.wiki_hash, None);
+        assert!(!row.waits_for_wiki());
+        let waiting: Vec<String> = ledger
+            .journal_rows_to_file()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.turn)
+            .collect();
+        assert_eq!(waiting, ["T2"]);
+    }
+
     /// The indexes of migration 8.
     const READ_INDEXES: [&str; 11] = [
         "turns_ticket_step",

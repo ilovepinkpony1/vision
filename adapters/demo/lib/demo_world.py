@@ -440,11 +440,34 @@ def git_push(world, request, reconcile):
         args.append("--force")
     proc = git(args + [world.remote, "%s:refs/heads/%s" % (head, branch)], cwd=clone, check=False)
     if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
+        text = proc.stderr.decode("utf-8", "replace")
+        if any(word in text for word in ("[rejected]", "non-fast-forward", "fetch first")):
+            return push_hand_off(world, clone, branch)
+        err = text.strip().splitlines()[-3:]
         return failed("git push failed: %s" % " ".join(err))
     if world.branch_head(branch) != head:
         return {"state": "uncertain", "detail": "git push ended, but %s is not at %s on the remote" % (branch, short(head))}
     return pushed
+
+
+def push_hand_off(world, clone, branch):
+    """The remote branch has commits that the clone lacks: its tip goes to the clone as
+    refs/vision/push/<branch>, and the agent of the step merges it, as in jira-github. The
+    demo has no check of a rewritten branch."""
+    ref = "refs/vision/push/" + branch
+    git(["fetch", "--quiet", world.remote, "+refs/heads/%s:%s" % (branch, ref)], cwd=clone)
+    tip = git(["rev-parse", ref], cwd=clone).stdout.decode("utf-8").strip()
+    content = (
+        "# The push stopped: the remote branch has commits that the clone does not have\n\n"
+        "Run `git merge --no-ff %s` in the clone, resolve each conflict, and commit the merge. "
+        "Do not push: Vision pushes the branch after the turn.\n" % ref
+    )
+    return {
+        "state": "failed",
+        "conflict": True,
+        "detail": "the remote %s has commits that the clone does not have: its tip %s waits as %s" % (branch, short(tip), ref),
+        "documents": [{"name": "push-merge.md", "content": content}],
+    }
 
 
 def pr_open(world, request, reconcile):

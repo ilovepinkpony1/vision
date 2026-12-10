@@ -39,6 +39,11 @@ pub enum NeedItem {
     Notice(NoticeRow),
 }
 
+/// The key of the own Claude Code session of the person about each ticket that waits, to
+/// unblock them (`vision unblock`): on Home, where the bar "needs you" shows it as a button, and
+/// on the card of the things that wait.
+pub const UNBLOCK: char = 'U';
+
 impl NeedItem {
     /// The name of the item, which stays the same over loads.
     pub fn id(&self) -> String {
@@ -52,6 +57,12 @@ impl NeedItem {
             NeedItem::Proposal(proposal) => format!("proposal:{}", proposal.name),
             NeedItem::Notice(notice) => format!("notice:{}", notice.name()),
         }
+    }
+
+    /// True for a thing that keeps its ticket from going on until the person or a fix acts.
+    /// A notice and a proposal of the Curator never stop a ticket.
+    pub fn blocks(&self) -> bool {
+        !matches!(self, NeedItem::Notice(_) | NeedItem::Proposal(_))
     }
 
     /// The ticket of the item; a proposal of the Curator has none.
@@ -358,6 +369,103 @@ pub struct FlagItem {
     /// ([`crate::pipeline::facts::StateFacts::writes_only`]).
     pub writes_only: bool,
     pub stopped: bool,
+    /// The other tickets whose flag has the same reason ([`link_same`]), each with no `same` of
+    /// its own. `R` tries the step of each of them again, as `r` does for one ticket.
+    pub same: Vec<FlagItem>,
+    /// The text of the Explainer for the reason of the flag `needs-you`, while it holds for
+    /// that reason ([`crate::explainer::current`]).
+    pub explained: Option<crate::explainer::Explained>,
+}
+
+/// The reason of a flag without what belongs to its ticket: the key becomes `KEY`, a commit
+/// hash becomes `#`, and each run of digits becomes `#`. So the flags of two tickets that stop
+/// for one cause have the same shape, such as a job whose server does not answer while the work
+/// VPN is off, or a turn that failed on the same error of a tool.
+pub fn reason_shape(reason: &str, key: &str) -> String {
+    let text = if key.is_empty() {
+        reason.trim().to_string()
+    } else {
+        reason.trim().replace(key, "KEY")
+    };
+    let mut shape = String::with_capacity(text.len());
+    let mut word = String::new();
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() {
+            word.push(c);
+        } else {
+            shape.push_str(&word_shape(&word));
+            word.clear();
+            shape.push(c);
+        }
+    }
+    shape.push_str(&word_shape(&word));
+    shape
+}
+
+/// One word of a reason: a commit hash, at least 7 hex digits with a digit among them,
+/// becomes `#`. In another word, each run of digits becomes `#`.
+fn word_shape(word: &str) -> String {
+    if !word.bytes().any(|b| b.is_ascii_digit()) {
+        return word.to_string();
+    }
+    if word.len() >= 7 && word.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return "#".to_string();
+    }
+    let mut shape = String::with_capacity(word.len());
+    let mut digits = false;
+    for c in word.chars() {
+        if c.is_ascii_digit() {
+            if !digits {
+                shape.push('#');
+            }
+            digits = true;
+        } else {
+            shape.push(c);
+            digits = false;
+        }
+    }
+    shape
+}
+
+/// Gives each flag of the items the other flags whose reason has the same shape
+/// ([`reason_shape`]). A stopped ticket gets none and joins none, because `r` does not act on
+/// it. A ticket that the person took over, which also has a paused item, gets none and joins
+/// none, because its retry would end the pause. A flag with no stored reason shows a default
+/// text that says nothing of its cause, so it gets none and joins none too.
+pub fn link_same(items: &mut [NeedItem]) {
+    let paused: Vec<String> = items
+        .iter()
+        .filter_map(|item| match item {
+            NeedItem::Paused(flag) => Some(flag.ticket.clone()),
+            _ => None,
+        })
+        .collect();
+    let joins =
+        |flag: &FlagItem| !flag.stopped && flag.since.is_some() && !paused.contains(&flag.ticket);
+    // The flags as the load read them, so each one has an empty `same`.
+    let flags: Vec<(String, FlagItem)> = items
+        .iter()
+        .filter_map(|item| match item {
+            NeedItem::Flag(flag) if joins(flag) => {
+                Some((reason_shape(&flag.reason, &flag.ticket), flag.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    for item in items.iter_mut() {
+        let NeedItem::Flag(flag) = item else {
+            continue;
+        };
+        if !joins(flag) {
+            continue;
+        }
+        let shape = reason_shape(&flag.reason, &flag.ticket);
+        flag.same = flags
+            .iter()
+            .filter(|(other, peer)| *other == shape && peer.ticket != flag.ticket)
+            .map(|(_, peer)| peer.clone())
+            .collect();
+    }
 }
 
 /// A proposal of the Curator with open changes.
@@ -602,6 +710,92 @@ mod tests {
         let text = "no answer was recorded, because the answer to Q-0002 was refused: Q-0002 already has an answer";
         assert_eq!(one.named_in(text), Some(1));
         assert_eq!(one.named_in("Q-00012 is not here"), None);
+    }
+
+    #[test]
+    fn a_reason_shape_leaves_out_the_key_the_numbers_and_the_commit_hashes() {
+        let vpn = "the job regression before the step regression did not pass: the command of the job regression failed with the exit code 1. The last lines of its standard error:\n  VPN: http://ci.internal does not answer. Turn on the work VPN. ([Errno 8] nodename nor servname provided, or not known)";
+        assert_eq!(
+            reason_shape(vpn, "DEMO-12"),
+            reason_shape(vpn, "DEMO-7"),
+            "the same text is the same shape"
+        );
+        let turn = |key: &str, at: &str| {
+            format!("the turn {at}-{key}-comments-6 failed: error: the pane did not open a window for vision/{key}")
+        };
+        assert_eq!(
+            reason_shape(&turn("DEMO-12", "20261125T085925Z"), "DEMO-12"),
+            reason_shape(&turn("OTHER-4", "20261125T090252Z"), "OTHER-4"),
+            "the key, the time, and the counter of a turn id leave"
+        );
+        assert_eq!(
+            reason_shape("the precheck failed at cdf597ca69e1: jest failed", "DEMO-1"),
+            reason_shape("the precheck failed at b21675c178cb: jest failed", "DEMO-2"),
+            "a commit hash is one mark, whatever its letters"
+        );
+        assert_eq!(
+            reason_shape("ISSUE-001 medium `Not t`", "DEMO-1"),
+            "ISSUE-# medium `Not t`"
+        );
+        assert_ne!(
+            reason_shape("ISSUE-001 medium `Not t`", "DEMO-1"),
+            reason_shape("ISSUE-001 high `Persona`", "DEMO-1"),
+            "other words are another reason"
+        );
+        assert_eq!(
+            reason_shape("the defaced page at abc12", ""),
+            "the defaced page at abc#",
+            "a word with no digit stays, also when each letter is a hex digit, and a short word keeps its letters"
+        );
+    }
+
+    #[test]
+    fn each_flag_names_the_other_flags_with_the_same_reason() {
+        let flag = |key: &str, reason: &str| FlagItem {
+            ticket: key.into(),
+            step: "regression".into(),
+            reason: reason.into(),
+            since: Some("2026-11-28T14:30:50Z".into()),
+            ..FlagItem::default()
+        };
+        let vpn = "VPN: http://ci.internal does not answer";
+        let mut stopped = flag("DEMO-4", vpn);
+        stopped.stopped = true;
+        let mut unknown = flag("DEMO-5", vpn);
+        unknown.since = None;
+        // DEMO-6 waits with the same reason, and the person took over its session.
+        let mut items = vec![
+            NeedItem::Flag(flag("DEMO-1", vpn)),
+            NeedItem::Flag(flag("DEMO-2", "the end fact job:precheck did not hold")),
+            NeedItem::Paused(flag("DEMO-6", vpn)),
+            NeedItem::Flag(flag("DEMO-3", vpn)),
+            NeedItem::Flag(stopped),
+            NeedItem::Flag(unknown),
+            NeedItem::Flag(flag("DEMO-6", vpn)),
+        ];
+        link_same(&mut items);
+        let same = |i: usize| -> Vec<String> {
+            match &items[i] {
+                NeedItem::Flag(f) | NeedItem::Paused(f) => {
+                    f.same.iter().map(|p| p.ticket.clone()).collect()
+                }
+                _ => panic!("not a flag"),
+            }
+        };
+        assert_eq!(same(0), ["DEMO-3"]);
+        assert_eq!(same(3), ["DEMO-1"]);
+        assert!(same(1).is_empty(), "another reason");
+        assert!(same(2).is_empty(), "a pause is no flag of a rule");
+        assert!(same(4).is_empty(), "a stopped ticket gets none");
+        assert!(same(5).is_empty(), "a flag with no stored reason gets none");
+        assert!(
+            same(6).is_empty(),
+            "a ticket that the person took over gets none"
+        );
+        match &items[0] {
+            NeedItem::Flag(f) => assert!(f.same[0].same.is_empty(), "a peer has no peers"),
+            _ => unreachable!(),
+        }
     }
 
     #[test]

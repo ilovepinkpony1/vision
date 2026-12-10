@@ -166,22 +166,17 @@ pub fn build(ctx: &Ctx, ledger: &Ledger, start: &TurnStart) -> Result<LaunchRequ
         .map(|p| json!({"id": p.id.to_string(), "version": p.version}))
         .collect();
 
-    // The journal: its folder, which the turn can read, and the entries that are near the step.
+    // The memory of the agents: the journal and the wiki, which the turn can read, and the
+    // pages of the wiki that are near the step.
     let journal_dir = crate::journal::turn_dir(&ctx.paths)?;
-    let related = match related_input(
-        ctx,
-        ledger,
-        &adapter,
-        &ticket,
-        start,
-        &clone,
-        base.as_deref(),
-        &turn.reads,
-    )
-    .and_then(|input| {
-        crate::journal::search::related_text(ctx, &input, config.journal.related as usize)
-    }) {
-        Ok(found) => found,
+    let wiki_dir = crate::wiki::turn_dir(&ctx.paths)?;
+    let related = match related_input(ctx, &adapter, &ticket, &clone, base.as_deref(), &turn.reads)
+    {
+        Ok(input) => crate::journal::search::related_text(
+            &ctx.paths,
+            &input,
+            config.journal.related as usize,
+        ),
         Err(e) => {
             ctx.log(&format!(
                 "journal: no related.md for {} at the step {}: {e:#}",
@@ -216,6 +211,7 @@ pub fn build(ctx: &Ctx, ledger: &Ledger, start: &TurnStart) -> Result<LaunchRequ
         "skills": {},
         "related": related_value,
         "journal": journal_dir.display().to_string(),
+        "wiki": wiki_dir.display().to_string(),
         "sensitive_topics": config.judge.always_ask,
         "sensitive_paths": config.gates.sensitive,
     });
@@ -244,17 +240,13 @@ pub fn build(ctx: &Ctx, ledger: &Ledger, start: &TurnStart) -> Result<LaunchRequ
     Ok(request)
 }
 
-/// What a work turn searches the journal with: the title of its ticket, the paths of its diff
-/// or else of its approved plan, and the error lines of the documents that it reads, such as
-/// a CI log or the report of a gate. The turns of the session that it resumes are left out,
-/// because the session already knows them.
-#[allow(clippy::too_many_arguments)]
+/// What a work turn searches the wiki with: the title of its ticket, the paths of its diff or
+/// else of its approved plan, and the error lines of the documents that it reads, such as a CI
+/// log or the report of a gate.
 fn related_input(
     ctx: &Ctx,
-    ledger: &Ledger,
     adapter: &crate::adapter::Adapter,
     ticket: &Ticket,
-    start: &crate::tick::TurnStart,
     clone: &std::path::Path,
     base: Option<&str>,
     reads: &[String],
@@ -262,6 +254,7 @@ fn related_input(
     use crate::journal::search::{diff_paths, error_lines, plan_paths};
     let key = &ticket.key;
     let mut input = RelatedInput {
+        ticket: Some(key.as_str().to_string()),
         title: ticket.row.title.clone().filter(|t| !t.trim().is_empty()),
         ..RelatedInput::default()
     };
@@ -306,14 +299,6 @@ fn related_input(
                 }
             }
         }
-    }
-    if let Some(session) = &start.resumes {
-        input.exclude = ledger
-            .turns_of_ticket(key.as_str())?
-            .into_iter()
-            .filter(|t| t.session.as_deref() == Some(session.as_str()))
-            .map(|t| t.id)
-            .collect();
     }
     Ok(input)
 }

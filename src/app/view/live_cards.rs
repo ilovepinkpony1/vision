@@ -4,8 +4,9 @@
 //! chain runs, the card shows its steps.
 
 use super::canvas::{ink, Canvas};
-use super::cards::{action_rows, show, Rows};
+use super::cards::{action_rows, action_rows_with, show, Rows};
 use super::chain_rows;
+use super::need_card::DISCUSS;
 use super::theme::T;
 use crate::app::chain::Owner;
 use crate::app::model::{App, OpenCard, OpenedCard, RetryCard, StopCard};
@@ -58,18 +59,28 @@ pub fn retry(app: &App, card: &RetryCard, c: &mut Canvas) {
     };
     rows.text(3, head, ink(T.fg).bold());
     rows.blank();
-    if let Some(reason) = &card.reason {
-        let friendly = crate::friendly::explain(reason);
-        rows.para(
-            3,
-            &format!("A rule stopped it: {}.", friendly.inline()),
-            68,
-            ink(T.warn),
-        );
-        if let Some(action) = &friendly.action {
-            rows.para(3, action, 68, ink(T.dim));
+    // The plain text of the Explainer first, and the rule last; with no such text, the rule in
+    // friendly words.
+    let explained = card.reason.as_ref().and(card.explained.as_ref());
+    match (&card.reason, explained) {
+        (Some(_), Some(explained)) => {
+            rows.explained(3, explained, 68);
+            rows.blank();
         }
-        rows.blank();
+        (Some(reason), None) => {
+            let friendly = crate::friendly::explain(reason);
+            rows.para(
+                3,
+                &format!("A rule stopped it: {}.", friendly.inline()),
+                68,
+                ink(T.warn),
+            );
+            if let Some(action) = &friendly.action {
+                rows.para(3, action, 68, ink(T.dim));
+            }
+            rows.blank();
+        }
+        (None, _) => {}
     }
     let agent = card.agent.as_deref().unwrap_or("the agent");
     let what = if card.paused {
@@ -77,28 +88,42 @@ pub fn retry(app: &App, card: &RetryCard, c: &mut Canvas) {
             "Vision clears the pause. The next turn of {agent} resumes the session that you worked in, and it gets a note that you worked there."
         )
     } else if card.act {
-        "The step runs no turn, so no agent starts. Vision clears the flag and runs the writes of the step again, the ones that are not done.".to_string()
+        "Vision runs the writes of the step again that are not done. No agent starts.".to_string()
     } else if card.held {
-        "The turn of the step already gave a result that held, so no new turn starts. Vision runs the writes of the step again, the ones that waited.".to_string()
+        "Vision runs the writes of the step again that waited. Its turn already gave a result, so no agent starts.".to_string()
     } else if let Some(doc) = &card.check {
         format!(
-            "The step runs no turn, so no agent starts. Vision clears the flag and reads {doc} again, so the same flag comes back unless {doc} changed."
+            "Vision reads {doc} again. No agent starts, so the ticket stops again unless {doc} changed."
         )
     } else {
         format!(
-            "Vision clears the flag, and the step {} starts again with a new turn of {agent}. Its message says why the step stopped.",
+            "The step {} starts again with a new turn of {agent}. Its message says why the step stopped.",
             card.step
         )
     };
     rows.para(3, &what, 68, ink(T.dim));
+    rows.para(
+        3,
+        &format!(
+            "C opens Claude Code in a new Herdr tab, with a brief about {}. The ticket stays as it is.",
+            card.key
+        ),
+        68,
+        ink(T.dim),
+    );
+    if let (Some(reason), Some(_)) = (&card.reason, explained) {
+        rows.blank();
+        rows.rule(3, reason, 68);
+    }
     rows.blank();
     let go = if card.paused { "continue" } else { "retry" };
-    action_rows(
+    action_rows_with(
         app,
         &mut rows,
         &card.run,
         go,
         &format!("retries {}", card.key),
+        &[DISCUSS],
     );
     show(c, 76, &format!("Retry {}", card.key), T.primary, rows);
 }
@@ -280,6 +305,7 @@ pub fn help(c: &mut Canvas) {
         ("", "Enter on a turn of the log shows its tool calls"),
         ("x", "stop the ticket"),
         ("r", "start the step again, or continue at it"),
+        ("R", "retry each ticket that stopped for the same reason"),
         ("enter", "continue a stopped or paused ticket"),
         ("↑↓  j k", "scroll the activity"),
         ("pgup pgdn", "scroll the activity by a page"),

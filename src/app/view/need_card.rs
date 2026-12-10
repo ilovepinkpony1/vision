@@ -4,6 +4,9 @@
 //! types in, the steps of a chain with their marks, and the keys. Each kind of item builds its
 //! own head, body, and foot.
 //!
+//! While a thing keeps a ticket from going on, the bottom line of the frame holds the button
+//! `U unblock all` ([`unblock_button`]).
+//!
 //! [`place`] puts the card in the window for the draw. The rows of the head, the body, and the
 //! foot hold the parts that a click can hit, and [`placed`] gives their places in the window
 //! from the same placement: the draw records them, and [`hits`] gives the parts of a form.
@@ -17,9 +20,10 @@ use super::other_cards;
 use super::theme::T;
 use super::write_card;
 use crate::app::chain::Owner;
-use crate::app::hits::Act;
+use crate::app::hits::{hint, Act};
 use crate::app::model::App;
-use crate::app::needs::{NeedItem, NeedsCard, Target};
+use crate::app::msg::Key;
+use crate::app::needs::{NeedItem, NeedsCard, Target, UNBLOCK};
 use crate::app::text::cut;
 
 /// The width of the card.
@@ -29,6 +33,9 @@ pub const TEXT: usize = 86;
 /// The hint of `C` on each card of a thing of a ticket: the own Claude Code session of the
 /// person about the ticket, in a new tab of Herdr.app.
 pub const DISCUSS: (&str, &str) = ("C", "discuss with Claude");
+/// The label of the button `U`: the own Claude Code session of the person about each ticket that
+/// waits, to unblock them.
+const UNBLOCK_LABEL: &str = "unblock all";
 /// The lines that one step of the wheel scrolls in the body of a card.
 const WHEEL_LINES: usize = 3;
 
@@ -266,4 +273,33 @@ pub fn draw(app: &App, card: &NeedsCard, c: &mut Canvas) {
             ink(T.dim),
         );
     }
+    // `U` acts on each ticket that waits, not only on the item that shows, so its button sits
+    // on the bottom line of the frame, the same on each card.
+    if app.needs().iter().any(|n| n.kind.blocks()) {
+        let row = y + h - 1;
+        c.put(x + w - 3, row, " ", ink(T.fg));
+        let left = unblock_button(app, c, x + w - 4, row);
+        c.put(left, row, " ", ink(T.fg));
+    }
+}
+
+/// The button `U unblock all` that ends at the column `end` of the row `y`, on the bar "needs
+/// you" of Home and on the frame of this card: the own Claude Code session of the person about
+/// each ticket that waits. The session acts, so a first click arms the button, its label says to
+/// click again, and a second click acts as `U`. Gives the column before it, as
+/// [`Canvas::right`] does.
+pub fn unblock_button(app: &App, c: &mut Canvas, end: i32, y: i32) -> i32 {
+    let key = UNBLOCK.to_string();
+    let decide = [Key::Char(UNBLOCK)];
+    let shown = hint(0, &key, UNBLOCK_LABEL, &decide, app.armed_act());
+    let look = if shown.armed {
+        ink(T.bg).on(T.warn).bold()
+    } else {
+        ink(T.warn).bold()
+    };
+    let x = c.right(end, y, &format!("{key} {}", shown.label), look);
+    for (hx, hw, act) in hint(x + 1, &key, &shown.label, &decide, app.armed_act()).parts {
+        c.click(hx, y, hw, 1, act);
+    }
+    x
 }

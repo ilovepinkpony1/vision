@@ -9,3 +9,6 @@ pub mod log;
 pub mod process;
 pub mod regex;
 pub mod time;
+// The build script includes this file, and the library only tests it.
+#[cfg(test)]
+mod version;

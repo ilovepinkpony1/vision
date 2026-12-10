@@ -23,6 +23,6 @@
     │                                                                                          │
   TH│  y a n choose    C discuss with Claude    esc later                                      │
     │                                                                                          │
-    ╰──────────────────────────────────────────────────────────────────────────────────────────╯
+    ╰────────────────────────────────────────────────────────────────────────── U unblock all ─╯
  ↑↓ move   enter open or start   tab tabs   n needs   m models   s stats   p pause   q quit
 

@@ -404,6 +404,30 @@ fn r_retries_a_ticket_that_waits_for_the_person() {
 }
 
 #[test]
+fn c_on_the_retry_card_opens_the_session_of_the_person_and_the_card_stays() {
+    let mut app = resting_live("build", &[("needs-you", "the proof did not pass")]);
+    key(&mut app, 3.0, Key::Char('r'));
+    let fx = key(&mut app, 3.1, Key::Char('C'));
+    assert_eq!(fx, [Effect::Discuss("DEMO-12".into())]);
+    assert!(matches!(&app.card, Some(Card::Retry(_))), "{:?}", app.card);
+    assert_eq!(
+        notice(&app),
+        "Vision writes a brief of DEMO-12 and opens your session about it in Herdr."
+    );
+    // A second C while the session opens starts nothing.
+    assert!(key(&mut app, 3.2, Key::Char('C')).is_empty());
+    assert_eq!(notice(&app), "Your session about DEMO-12 opens already.");
+    // The retry itself still runs with Enter.
+    let started = actions(&key(&mut app, 3.3, Key::Enter));
+    assert_eq!(
+        started[0].1,
+        Action::Retry {
+            key: "DEMO-12".into()
+        }
+    );
+}
+
+#[test]
 fn enter_on_a_stopped_ticket_opens_the_continue_card() {
     let mut app = working_live(SIZE);
     assert!(actions(&key(&mut app, 3.0, Key::Enter)).is_empty());

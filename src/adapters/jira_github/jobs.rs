@@ -968,8 +968,9 @@ const BASE_MERGE_DOC: &str = "base-merge.md";
 
 /// The ref that the job base-merge fetches the base branch into: the base ref of the adapter,
 /// such as `refs/remotes/origin/main` for `origin/main`, so that the gates, the precheck, and
-/// the review diff read the change of the ticket against the new base. A base ref of another
-/// form gets `refs/vision/base`.
+/// the review diff read the change of the ticket against the new base. Another base, such as the
+/// branch of another ticket that a stacked pull request merges into, and a base ref of another
+/// form get `refs/vision/base`.
 fn base_target(config: &Config, base: &str) -> String {
     match config
         .base_ref
@@ -991,13 +992,36 @@ fn base_target(config: &Config, base: &str) -> String {
     }
 }
 
+/// The branch that the pull request of the call merges into, as the forge gives it: the base
+/// branch of the adapter, or the branch of another ticket for a stacked pull request. The base
+/// branch of the adapter when the call names no pull request.
+fn pr_base(config: &Config, call: &Map<String, Value>, why: &str) -> Res<String> {
+    let Some(number) = pr_number(call.get("pr")) else {
+        return config.base_branch();
+    };
+    let pull = GitHub::new(config, why, None)?.pull(number)?;
+    match pull
+        .get("base")
+        .and_then(|b| b.get("ref"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        Some(name) if !name.is_empty() => Ok(name.to_string()),
+        _ => fail(format!(
+            "{why} cannot read the base branch of the pull request #{number}"
+        )),
+    }
+}
+
 /// Starts the merge of the base branch into the branch of the ticket, in the clone itself, for
-/// a pull request that conflicts with its base. It fetches the base branch from the forge into
-/// the base ref of the adapter (see [`base_target`]), then runs `git merge` with no commit. The
-/// merge waits in the clone with its conflicts, and Merger resolves them and commits the merge.
-/// The job never commits and never pushes, and git runs no hook of the project. A merge that
-/// waits from an earlier run goes first. The job refuses a clone with other changes that no
-/// commit holds, and a branch that holds the tip of the base already.
+/// a pull request that conflicts with its base, or whose branch lacks old work of its base (the
+/// idle move of a wait step). The base branch is the one that the pull request
+/// merges into (see [`pr_base`]). The job fetches it from the forge (see [`base_target`]), then
+/// runs `git merge` with no commit. The merge waits in the clone with its conflicts, and Merger
+/// resolves them and commits the merge. The job never commits and never pushes, and git runs no
+/// hook of the project. A merge that waits from an earlier run goes first. The job refuses a
+/// clone with other changes that no commit holds, and a branch that holds the tip of the base
+/// already.
 fn base_merge(config: &Config, call: &Map<String, Value>) -> Res<Value> {
     let why = "the job base-merge";
     let clone = match call.get("clone") {
@@ -1005,7 +1029,7 @@ fn base_merge(config: &Config, call: &Map<String, Value>) -> Res<Value> {
         _ => return fail(format!("{why} needs the clone of the ticket")),
     };
     let key = check_key(call.get("key"), "the ticket key")?;
-    let base = config.base_branch()?;
+    let base = pr_base(config, call, why)?;
     if super::act::bad_ref(&base) {
         return fail(format!(
             "{why} cannot fetch the base branch {}: it is not a valid branch name",
@@ -1110,9 +1134,14 @@ fn base_merge(config: &Config, call: &Map<String, Value>) -> Res<Value> {
             .collect::<Vec<_>>()
             .join("\n")
     };
+    let why_merge = if files.is_empty() {
+        format!("The branch of {key} lacks work of its base branch, and git merged each file with no conflict.")
+    } else {
+        format!("The pull request of {key} conflicts with its base branch.")
+    };
     let content = format!(
         "# The merge of {base} into the branch of {key}\n\n\
-         The pull request of {key} conflicts with its base branch. Vision fetched the base branch and started its merge into the branch of the ticket, in the clone itself. The merge waits there.\n\n\
+         {why_merge} Vision fetched the base branch and started its merge into the branch of the ticket, in the clone itself. The merge waits there.\n\n\
          - Base branch: `{base}`\n\
          - Tip of the base branch: `{tip}`\n\
          - Branch of the ticket: `{branch}`\n\
@@ -1227,7 +1256,7 @@ fn comments(config: &Config, call: &Map<String, Value>) -> Res<Value> {
     // A comment from before the newest approval does not wait, as in the review state of
     // observe: the approver saw it, so the ticket goes on.
     let reviews = gh.reviews(number)?;
-    let approval = forge::Approval::of(config, &reviews)?;
+    let approval = forge::Approval::of(config, &pull, &reviews)?;
     let rows: Vec<Value> = forge::waiting_rows(
         &reviews,
         &gh.review_comments(number)?,

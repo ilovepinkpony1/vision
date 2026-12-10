@@ -21,7 +21,7 @@ use serde_json::{json, Map, Value};
 use crate::adapter::AdapterAgent;
 use crate::config::{CodexPrice, Config, Effort, Runner};
 use crate::ctx::Ctx;
-use crate::ledger::turns::{NewTurn, Window};
+use crate::ledger::turns::NewTurn;
 use crate::ledger::{Event, Ledger};
 use crate::models;
 use crate::paths::{TicketKey, TurnId, TurnPaths, HOME_ENV};
@@ -173,8 +173,8 @@ pub struct Plan {
     /// The names of `claude.env_pass`.
     pub env_pass: Vec<String>,
     /// The fixed values of `claude.env` with the `env` of the clone of the ticket over them,
-    /// and the values that the runner sets: `CLAUDE_CONFIG_DIR`, and `GIT_CONFIG_GLOBAL` of a
-    /// worker.
+    /// and the values that the runner sets: `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR`,
+    /// `CLAUDE_CONFIG_DIR`, and `GIT_CONFIG_GLOBAL` of a worker.
     pub env_set: BTreeMap<String, String>,
     pub first_message: String,
     pub time_limit_secs: u64,
@@ -250,36 +250,24 @@ pub enum Refusal {
     },
     #[error("refused by budget.week: the turns of the last 7 days cost ${spent:.2} of ${budget}. Wait, or raise budget.week in config.toml")]
     WeekBudget { spent: f64, budget: f64 },
-    #[error("refused by limits.{window}: the {window} window is at {part_percent:.0}%, and new turns stop at {stop_percent:.0}%. {resets}")]
-    Limit {
-        window: &'static str,
-        part_percent: f64,
-        stop_percent: f64,
-        resets: String,
-    },
 }
 
 impl Refusal {
-    /// The rule, such as `off`, `budget.ticket`, or `limits.five_hour`.
+    /// The rule, such as `off` or `budget.ticket`.
     pub fn rule(&self) -> String {
         match self {
             Refusal::Off => "off".into(),
             Refusal::TurnBudget { kind, .. } => format!("budget.{kind}"),
             Refusal::TicketBudget { .. } => "budget.ticket".into(),
             Refusal::WeekBudget { .. } => "budget.week".into(),
-            Refusal::Limit { window, .. } => format!("limits.{window}"),
         }
-    }
-
-    /// True for a subscription window, which frees itself at its reset time.
-    pub fn is_limit(&self) -> bool {
-        matches!(self, Refusal::Limit { .. })
     }
 }
 
 /// The rule that refuses a new turn of `kind` for `ticket` now, or `None`. In this order: the
-/// kill switch, the budget of one turn, of the ticket (not for a reserved key), of the week,
-/// and the subscription windows. A reading after its reset time does not count.
+/// kill switch, the budget of one turn, of the ticket (not for a reserved key), and of the
+/// week. The subscription windows refuse no turn here: only Claude refuses a turn when a window
+/// is full (2026-12-08, the person: Vision has no limit of its own).
 pub fn refusal(
     ctx: &Ctx,
     ledger: &Ledger,
@@ -312,25 +300,6 @@ pub fn refusal(
             spent,
             budget: config.budget.week,
         }));
-    }
-    let now_text = time::rfc3339(now);
-    for (window, stop) in [
-        (Window::FiveHour, config.limits.five_hour),
-        (Window::SevenDay, config.limits.seven_day),
-    ] {
-        if let Some(reading) = ledger.active_reading(window, &now_text)? {
-            if reading.part >= stop {
-                return Ok(Some(Refusal::Limit {
-                    window: window.column(),
-                    part_percent: reading.part * 100.0,
-                    stop_percent: stop * 100.0,
-                    resets: match reading.resets {
-                        Some(at) => format!("It resets at {at}"),
-                        None => "The next turn that reports the window updates it".into(),
-                    },
-                }));
-            }
-        }
     }
     Ok(None)
 }
@@ -412,12 +381,17 @@ pub fn prepare(ctx: &Ctx, ledger: &Ledger, request: &LaunchRequest) -> Result<La
         plugins::resolve(&config.claude.plugins)?
     };
     // Each folder that a turn reads and never writes: the plugins, and for a work turn of a
-    // ticket the journal (section 16), so that the agent can search it with Grep.
+    // ticket the journal (section 16) and the wiki (section 17), so that the agent can search
+    // them with Grep.
     let mut protect = plugins.read.clone();
     if !alone && !request.ticket.is_reserved() {
-        let journal = crate::journal::turn_dir(paths)?;
-        if !protect.contains(&journal) {
-            protect.push(journal);
+        for dir in [
+            crate::journal::turn_dir(paths)?,
+            crate::wiki::turn_dir(paths)?,
+        ] {
+            if !protect.contains(&dir) {
+                protect.push(dir);
+            }
         }
     }
     for dir in &protect {
@@ -517,6 +491,10 @@ pub fn prepare(ctx: &Ctx, ledger: &Ledger, request: &LaunchRequest) -> Result<La
 
         let mut own = Vec::new();
         if runner == Runner::Claude {
+            // Each Bash call starts in the working folder. Without this, a `cd` into a folder of
+            // `--add-dir`, such as the wiki, moves each later call out of the clone. The session
+            // reads no settings file of the person (`--restricted`), so it gets the value here.
+            own.push(("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR", "1".to_string()));
             if let Some(dir) = config.claude_config_dir(paths)? {
                 own.push(("CLAUDE_CONFIG_DIR", dir.display().to_string()));
             }
@@ -1117,22 +1095,11 @@ mod tests {
 
     #[test]
     fn each_refusal_names_its_rule() {
-        let limit = Refusal::Limit {
-            window: "five_hour",
-            part_percent: 75.0,
-            stop_percent: 60.0,
-            resets: "It resets at 2026-11-16T18:00:00Z".into(),
-        };
-        assert_eq!(limit.rule(), "limits.five_hour");
-        assert!(limit
-            .to_string()
-            .starts_with("refused by limits.five_hour: the five_hour window is at 75%"));
-        assert!(limit.is_limit());
         let turn = Refusal::TurnBudget {
             kind: TurnKind::Reader,
             budget: 0.0,
         };
         assert_eq!(turn.rule(), "budget.reader");
-        assert!(!Refusal::Off.is_limit());
+        assert_eq!(Refusal::Off.rule(), "off");
     }
 }

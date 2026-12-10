@@ -11,15 +11,13 @@ use serde::Serialize;
 
 use super::decide::OpFact;
 use super::machine::{op_facts, visit_turns, Ticket};
-use super::state::{Visit, WAITS_FOR_LIMIT};
+use super::state::{Visit, NEEDS_YOU, PAUSED, STOPPED};
 use crate::adapter::{Adapter, EntryKind, StepKind};
 use crate::ctx::Ctx;
 use crate::executor::{self, short, CiFacts, Outcome, PrFacts};
 use crate::ledger::questions::STATE_JUDGING;
-use crate::ledger::turns::Window;
 use crate::ledger::{Ledger, TicketRow};
 use crate::turn::{RunningTurn, TurnStatus};
-use crate::util::time;
 
 /// The facts of one ticket.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -58,8 +56,6 @@ pub struct StateFacts {
     pub uncertain: Option<String>,
     /// A wait step: what it watches and what it saw.
     pub wait: Option<WaitFacts>,
-    /// The window that holds the ticket back, when it has the flag `waits-for-limit`.
-    pub limit: Option<LimitFact>,
     /// The end step finished the ticket.
     pub finished: bool,
     /// The pull request that was merged, when the ticket finished with one.
@@ -79,6 +75,10 @@ pub struct StateFacts {
     /// A team step: each member whose `when` holds, with its state: `done`, `runs`, `waits`,
     /// `failed`, or `not started`.
     pub team: Vec<(String, String)>,
+    /// What the Explainer wrote about the reason of the flag `needs-you`, while the flag has
+    /// the step and the reason that it explains (section 11.7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explained: Option<crate::explainer::Explained>,
 }
 
 impl StateFacts {
@@ -171,18 +171,6 @@ impl Checks {
             _ => self.running += 1,
         }
     }
-}
-
-/// A subscription window that holds a ticket back.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct LimitFact {
-    /// `five_hour` or `seven_day`.
-    pub window: String,
-    pub part: f64,
-    /// The part at which new turns stop.
-    pub stop: f64,
-    /// When the window resets, RFC 3339 UTC, when the ledger has it.
-    pub resets: Option<String>,
 }
 
 /// The facts of each ticket that is not reserved, by key.
@@ -350,8 +338,14 @@ fn facts_of(
             break;
         }
     }
-    if ticket.flags.iter().any(|f| f == WAITS_FOR_LIMIT) {
-        facts.limit = limit_fact(ctx, ledger)?;
+    // The text of the Explainer is for a ticket that a rule stopped and that `r` retries. A
+    // stopped or paused ticket goes on with other keys, so its options would not fit.
+    let held_back = ticket.flags.iter().any(|f| f == STOPPED || f == PAUSED);
+    if !held_back && ticket.flags.iter().any(|f| f == NEEDS_YOU) {
+        if let Some(note) = ticket.counts.reasons.get(NEEDS_YOU) {
+            facts.explained =
+                crate::explainer::current(&ctx.paths, &ticket.key, ticket.state(), &note.reason);
+        }
     }
     if visit.kind == "turn" && !visit.step.is_empty() {
         let visit_rows = visit_turns(ledger, &ticket.key, &visit.step, visit.turns)?;
@@ -596,36 +590,6 @@ fn wait_facts(
         }),
         checks,
     })
-}
-
-/// The window that is at or above its stop value, else the fullest one with a reading.
-fn limit_fact(ctx: &Ctx, ledger: &Ledger) -> Result<Option<LimitFact>> {
-    let config = ctx.config()?;
-    let now = time::now_rfc3339();
-    let mut best: Option<LimitFact> = None;
-    for (window, stop) in [
-        (Window::FiveHour, config.limits.five_hour),
-        (Window::SevenDay, config.limits.seven_day),
-    ] {
-        let Some(reading) = ledger.active_reading(window, &now)? else {
-            continue;
-        };
-        let fact = LimitFact {
-            window: window.column().to_string(),
-            part: reading.part,
-            stop,
-            resets: reading.resets,
-        };
-        let above = fact.part >= fact.stop;
-        let better = match &best {
-            None => true,
-            Some(old) => above && old.part < old.stop,
-        };
-        if better {
-            best = Some(fact);
-        }
-    }
-    Ok(best)
 }
 
 #[cfg(test)]

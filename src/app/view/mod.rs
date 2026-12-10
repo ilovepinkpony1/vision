@@ -29,6 +29,7 @@ pub mod need_card;
 mod other_cards;
 pub mod pager;
 pub mod picture;
+mod retry_all_card;
 pub mod stats;
 pub mod theme;
 mod write_card;

@@ -25,7 +25,7 @@
          │                                                                                          │
          │  y a n choose    C discuss with Claude    esc later                                      │
          │                                                                                          │
-  THIS WE╰──────────────────────────────────────────────────────────────────────────────────────────╯
+  THIS WE╰────────────────────────────────────────────────────────────────────────── U unblock all ─╯
 
 
  ↑↓ move   enter open or start   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit

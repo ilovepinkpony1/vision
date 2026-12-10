@@ -434,17 +434,24 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
 
 // ----- Scenarios -------------------------------------------------------------------------
 
-/// The steps of one turn that ends with a result object.
+/// The steps of one turn that ends with a result object. The fake session ends right after its
+/// result, so that no test waits for the grace of the supervisor.
 pub fn ends_with(object: Value) -> Value {
-    json!([{"do": "init"}, {"do": "result", "structured_output": object, "cost": 0.25}])
+    json!([
+        {"do": "init"},
+        {"do": "result", "structured_output": object, "cost": 0.25},
+        {"do": "exit", "code": 0}
+    ])
 }
 
-/// The steps of one turn that runs a shell command in the clone, then ends with a result.
+/// The steps of one turn that runs a shell command in the clone, then ends with a result. The
+/// fake session ends right after its result, as in [`ends_with`].
 pub fn runs_then(command: &str, object: Value) -> Value {
     json!([
         {"do": "init"},
         {"do": "run", "command": command},
-        {"do": "result", "structured_output": object, "cost": 0.5}
+        {"do": "result", "structured_output": object, "cost": 0.5},
+        {"do": "exit", "code": 0}
     ])
 }
 

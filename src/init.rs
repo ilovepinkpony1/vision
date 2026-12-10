@@ -1,5 +1,6 @@
 //! `vision init`: writes the home folder of section 3, `config.toml` with the defaults and the
-//! comments of section 4, the ledger, and the memory repo with one first commit.
+//! comments of section 4, the ledger, the memory repo with one first commit, and the wiki repo
+//! of section 17 with one first commit.
 //!
 //! Each part is made only when it is missing, so a second run changes nothing and says so,
 //! and a run on a damaged home makes only the missing parts.
@@ -48,6 +49,9 @@ pub fn run(ctx: &Ctx) -> Result<()> {
     if !paths.memory_dir().join(".git").exists() {
         make_memory_repo(paths)?;
         made.push("memory/ as a git repo with one commit".into());
+    }
+    if crate::wiki::ensure(paths)? {
+        made.push("wiki/ as a git repo with one commit".into());
     }
 
     let home = paths.home().display();

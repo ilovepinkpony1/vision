@@ -214,6 +214,14 @@ pub fn explain(raw: &str) -> Friendly {
             raw,
         );
     }
+    // A turn in a pane that showed the setup of Claude Code (crate::turn::pane::LOGGED_OUT).
+    if text.contains("Claude Code is logged out: its setup screen waits in the pane") {
+        return Friendly::new(
+            "Claude Code is logged out: its setup screen waited in the pane, so the turn did not start",
+            Some("Run `claude` in a terminal and log in. Then press r to try the step again".into()),
+            raw,
+        );
+    }
     if text.contains("Request timed out") {
         return Friendly::new(
             "The Claude API did not answer in time",
@@ -320,6 +328,9 @@ fn job_before_step(text: &str) -> Option<(&str, &str, &str)> {
 /// Why a job failed, as a phrase for the end of a sentence, and an action when a rule knows
 /// one: a missing secret, a time limit, the last line of its error, or what the job said.
 fn job_cause(job: &str, text: &str) -> (String, Option<String>) {
+    if let Some(inner) = adapter_job_text(text) {
+        return job_cause(job, &inner);
+    }
     if let Some(name) = missing_secret_name(text) {
         return (
             format!("it needs the secret {name}, and Vision cannot get it"),
@@ -370,6 +381,16 @@ fn job_cause(job: &str, text: &str) -> (String, Option<String>) {
         .map_or(text, |(_, cause)| cause);
     let cause = cause.split(". ").next().unwrap_or(cause).trim();
     (trim_period(cause).to_string(), None)
+}
+
+/// The text of a job of the adapter that failed, such as `X already holds main at abc, so there
+/// is nothing to merge`. The script of the adapter writes the text to its standard error and
+/// exits with a failure, so the reason wraps the text: `bin/job failed with exit code 1. The last
+/// lines of its standard error:` and the lines. The last line is the text of the job.
+fn adapter_job_text(text: &str) -> Option<String> {
+    let (_, rest) = text.split_once(" failed with exit code ")?;
+    let (_, err) = rest.split_once(". The last lines of its standard error:")?;
+    Some(last_error_line(err)).filter(|l| !l.is_empty())
 }
 
 /// `the step S reached its cap NAME = V: this is entry N. ...`.
@@ -526,8 +547,16 @@ fn stop_line(text: &str, raw: &str) -> Option<Friendly> {
 }
 
 /// `the session about KEY opens only in a tab of Herdr.app, and [herdr] enabled is false in
-/// config.toml`: `C` of a card, or `vision discuss KEY --herdr`, with Herdr off.
+/// config.toml`: `C` of a card, or `vision discuss KEY --herdr`, with Herdr off. The same for
+/// the session to unblock the tickets: `U`, or `vision unblock --herdr`.
 fn discuss_off(text: &str, raw: &str) -> Option<Friendly> {
+    if text.starts_with("the session to unblock the tickets opens only in a tab of Herdr.app") {
+        return Some(Friendly::new(
+            "Your session to unblock the tickets opens only in a tab of Herdr.app, and Herdr is off in config.toml",
+            Some("Set enabled = true under [herdr] in config.toml, or run `vision unblock` in a terminal".into()),
+            raw,
+        ));
+    }
     let rest = text.strip_prefix("the session about ")?;
     let (key, _) = rest.split_once(" opens only in a tab of Herdr.app")?;
     Some(Friendly::new(
@@ -708,6 +737,41 @@ mod tests {
         assert_eq!(
             f.action.as_deref(),
             Some("GitHub can show an old conflict for a few minutes after a push. Wait a few minutes, then press r.")
+        );
+        // The script of the adapter wraps the text of the job in the reason.
+        let wrapped = explain("needs-you at the step merge-base-review: the job base-merge before the step merge-base-review did not pass: bin/job failed with exit code 1. The last lines of its standard error:\n  vision-DEMO-3 already holds main at 0123456789ab, so there is nothing to merge. If the pull request still shows a conflict, GitHub did not see the last push yet: run the step again in a few minutes");
+        assert_eq!(wrapped.headline, f.headline);
+        assert_eq!(wrapped.action, f.action);
+        assert_eq!(
+            explain("the job ci-log before the step fix-ci-review did not pass: bin/job failed with exit code 1. The last lines of its standard error:\n  unexpected error: TimeoutError: timed out").headline,
+            "Before the step fix-ci-review, the job ci-log failed: unexpected error: TimeoutError: timed out."
+        );
+        // A script that crashed: the last line of its standard error says why.
+        assert_eq!(
+            explain("the job ci-log before the step fix-ci-review did not pass: bin/job failed with exit code 1. The last lines of its standard error:\n  Traceback (most recent call last):\n    File \"/x/bin/job\", line 9, in <module>\n  TimeoutError: timed out").headline,
+            "Before the step fix-ci-review, the job ci-log failed: TimeoutError: timed out."
+        );
+        // A script that failed with no standard error keeps the words of the script.
+        assert_eq!(
+            explain("the job ci-log before the step fix-ci-review did not pass: bin/job failed with exit code 1").headline,
+            "Before the step fix-ci-review, the job ci-log failed: bin/job failed with exit code 1."
+        );
+    }
+
+    #[test]
+    fn a_turn_at_the_setup_of_claude_code_says_to_log_in() {
+        let raw = format!(
+            "the turn 20261202T225822Z-DEMO-3-comments-136 failed: error: {}",
+            crate::turn::pane::LOGGED_OUT
+        );
+        let f = explain(&raw);
+        assert_eq!(
+            f.headline,
+            "Claude Code is logged out: its setup screen waited in the pane, so the turn did not start."
+        );
+        assert_eq!(
+            f.action_for_command_line("DEMO-3").as_deref(),
+            Some("Run `claude` in a terminal and log in. Then run `vision retry DEMO-3` to try the step again.")
         );
     }
 
@@ -927,6 +991,31 @@ mod tests {
             f.action.as_deref(),
             Some("Set enabled = true under [herdr] in config.toml, or run `vision discuss DEMO-12` in a terminal.")
         );
+    }
+
+    #[test]
+    fn a_session_to_unblock_with_herdr_off_says_how_to_open_it() {
+        let raw = "error: the session to unblock the tickets opens only in a tab of Herdr.app, and [herdr] enabled is false in config.toml";
+        let f = explain(raw);
+        assert_eq!(
+            f.headline,
+            "Your session to unblock the tickets opens only in a tab of Herdr.app, and Herdr is off in config.toml."
+        );
+        assert_eq!(
+            f.action.as_deref(),
+            Some("Set enabled = true under [herdr] in config.toml, or run `vision unblock` in a terminal.")
+        );
+    }
+
+    #[test]
+    fn a_session_to_unblock_with_nothing_that_waits_says_where_to_look() {
+        let f = explain("error: no ticket waits for you now, so the session to unblock the tickets did not open. Run `vision needs` to see what waits");
+        // A short reason of one line reads well as it is: it says what to do too.
+        assert_eq!(
+            f.headline,
+            "No ticket waits for you now, so the session to unblock the tickets did not open. Run `vision needs` to see what waits."
+        );
+        assert_eq!(f.action, None);
     }
 
     #[test]

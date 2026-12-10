@@ -32,7 +32,7 @@ fn a_tick_runs_each_step_and_writes_the_heartbeat_and_the_snapshot() {
     let snapshot = home.snapshot();
     assert_eq!(snapshot["tick"]["outcome"], "done");
     assert_eq!(snapshot["off"], false);
-    assert_eq!(snapshot["limits"]["five_hour"]["stop_at"], 0.6);
+    assert!(snapshot["limits"]["five_hour"]["reading"].is_null());
 }
 
 #[test]

@@ -12,13 +12,14 @@ use super::hits::{card_place, Act, Armed, HitMap};
 use super::model_table::ModelsState;
 use super::msg::{Job, JobKind};
 use super::nav::{Nav, Place};
-use super::needs::NeedsCard;
+use super::needs::{link_same, FlagItem, NeedItem, NeedsCard};
 use super::now::{self, Now, Pass};
 use super::picture::{Fitted, Picture};
 use super::stats::StatsState;
 use super::view::theme::ColorMode;
 use crate::pipeline::commands::PickRow;
 use crate::pipeline::facts::StateFacts;
+use crate::pipeline::state::{NEEDS_YOU, PAUSED};
 use crate::pipeline::TicketView;
 use crate::running::Running;
 use crate::snapshot::{LimitsView, Need};
@@ -110,6 +111,19 @@ pub enum Card {
     /// After the session of `vision open` ended: continue the ticket, or keep it paused. Enter
     /// opens the continue card.
     Opened(OpenedCard),
+    /// `R` on Home or in the live view: the tickets that a rule stopped for the same reason,
+    /// and the retry of each one.
+    RetryAll(RetryAllCard),
+}
+
+/// The card of `R`, as it showed: the ticket of the row or of the live view, and the flags of
+/// the tickets of its group.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RetryAllCard {
+    /// The ticket whose row or live view opened the card.
+    pub key: String,
+    /// The flag of that ticket, with the flags of the other tickets in `same`.
+    pub flag: FlagItem,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -139,6 +153,8 @@ pub struct RetryCard {
     pub check: Option<String>,
     /// Why a rule stopped the ticket.
     pub reason: Option<String>,
+    /// The text of the Explainer for that reason, while it holds for it.
+    pub explained: Option<crate::explainer::Explained>,
     pub run: Run,
 }
 
@@ -414,6 +430,32 @@ pub struct Held {
     pub needs_you: bool,
 }
 
+/// The flag `needs-you` of a ticket in progress as an item of the card of `n`, when a rule set
+/// it and the ticket can join a group of [`link_same`]: a stopped ticket and the first write of
+/// a verb give none, as the card of `n` shows no flag item for them. A ticket that the person
+/// took over gives none either, because its retry would end the pause.
+fn rule_flag(held: &Held) -> Option<FlagItem> {
+    let paused = held.view.flags.iter().any(|f| f.flag == PAUSED);
+    if held.stopped || paused || held.facts.first_write.is_some() {
+        return None;
+    }
+    let flag = held.view.flags.iter().find(|f| f.flag == NEEDS_YOU)?;
+    Some(FlagItem {
+        ticket: held.view.key.clone(),
+        step: held.view.step.clone().unwrap_or_default(),
+        reason: flag.reason.clone(),
+        since: flag.since.clone(),
+        agent: held.facts.agent.clone(),
+        branch: held.view.branch.clone(),
+        held: held.facts.held,
+        act: held.facts.act,
+        check: held.facts.check.clone(),
+        writes_only: held.facts.writes_only(),
+        explained: held.facts.explained.clone(),
+        ..FlagItem::default()
+    })
+}
+
 /// The numbers of the last 7 days.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Week {
@@ -619,6 +661,9 @@ pub struct App {
     /// The tickets whose own session of the person opens now (`vision discuss`), so that a
     /// second `C` opens no second tab.
     pub discussing: Vec<String>,
+    /// True while the session of the person to unblock the tickets opens (`vision unblock`),
+    /// so that a second `U` opens no second tab.
+    pub unblocking: bool,
     /// The picture of the loader: `None` while it loads, `Some(None)` for the android.
     pub picture: Option<Option<Picture>>,
     /// The picture of the loader fit to the room that the window leaves for it. The update
@@ -663,6 +708,7 @@ impl App {
             stats: StatsState::default(),
             chain: None,
             discussing: Vec::new(),
+            unblocking: false,
             picture: None,
             picture_fit: None,
             seq: 0,
@@ -714,6 +760,30 @@ impl App {
 
     pub fn held_ticket(&self, key: &str) -> Option<&Held> {
         self.held().iter().find(|h| h.view.key == key)
+    }
+
+    /// The flag of `key` with the flags of the other tickets in progress that a rule stopped
+    /// for the same reason, for the card of `R`. The groups are the groups of the card of `n`
+    /// ([`link_same`]). `None` when no other ticket stopped for the reason of `key`.
+    pub fn retry_group(&self, key: &str) -> Option<FlagItem> {
+        let mut items: Vec<NeedItem> = self
+            .held()
+            .iter()
+            .filter_map(rule_flag)
+            .map(NeedItem::Flag)
+            .collect();
+        link_same(&mut items);
+        items.into_iter().find_map(|item| match item {
+            NeedItem::Flag(flag) if flag.ticket == key && !flag.same.is_empty() => Some(flag),
+            _ => None,
+        })
+    }
+
+    /// The keys of the other tickets in [`App::retry_group`] of `key`.
+    pub fn same_reason(&self, key: &str) -> Vec<String> {
+        self.retry_group(key).map_or_else(Vec::new, |flag| {
+            flag.same.into_iter().map(|peer| peer.ticket).collect()
+        })
     }
 
     /// The title of a ticket in progress: the one of the ledger, else the one of the queue of
@@ -912,6 +982,7 @@ impl App {
             .data
             .as_ref()
             .map_or(&[][..], |l| l.jobs.as_slice());
+        let same = self.same_reason(&view.key);
         now::now(&now::Input {
             view,
             facts,
@@ -921,6 +992,7 @@ impl App {
             pass: self.pass(),
             wall: self.clock.wall,
             offset_seconds: self.clock.offset_seconds,
+            same: &same,
         })
     }
 

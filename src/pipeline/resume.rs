@@ -109,7 +109,8 @@ impl PathOrder {
     }
 }
 
-/// The steps that one step links to, also the steps of the interrupts of a wait step.
+/// The steps that one step links to, also the steps of the interrupts and the idle moves of a
+/// wait step.
 fn links_of(step: &Step) -> impl Iterator<Item = &str> {
     let check = match &step.kind {
         StepKind::Check(check) => Some(check.fail.as_str()),
@@ -119,6 +120,7 @@ fn links_of(step: &Step) -> impl Iterator<Item = &str> {
         StepKind::Wait(wait) => wait
             .interrupt
             .values()
+            .chain(wait.idle.values())
             .flat_map(|values| values.values().map(String::as_str))
             .collect(),
         _ => Vec::new(),

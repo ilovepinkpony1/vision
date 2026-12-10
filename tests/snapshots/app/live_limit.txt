@@ -1,10 +1,10 @@
  ‹  ›  ◆ VISION ▸ DEMO-12  Export the report of the mont…   engine ● on   5h ━━━━━━ 31%  7d ━━━━━━ 71%  14:30
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
  PATH                      │ NOW                                                    │ TICKET
- ✓ refine          4m $0.21│   ▀▀▀▀▀▀▀  waits for the 5-hour limit                  │ cost              $1.03
- ✓ plan            9m $0.88│   ▀▀▀▀▀▀▀  The 5-hour window is at 64%, and new turns  │ time                38m
- ✓ plan-ready      2m      │   ▀▀▀▀▀▀▀  stop at 60%.                                │ turns                 3
- ◉ build              waits│   ▀▀▀▀▀▀▀  It resets at 18:00.                         │ commits    none to push
+ ✓ refine          4m $0.21│   ▀▀▀▀▀▀▀  the next pass goes on with the ticket       │ cost              $1.03
+ ✓ plan            9m $0.88│   ▀▀▀▀▀▀▀  An older Vision held the ticket at a full   │ time                38m
+ ✓ plan-ready      2m      │   ▀▀▀▀▀▀▀  window of the subscription.                 │ turns                 3
+ ◉ build              waits│   ▀▀▀▀▀▀▀  The next pass clears this flag.             │ commits    none to push
  ○ review                  │                                                        │
  ○ open-pr                 │ ACTIVITY ───────────────────────────────────────────── │ QUESTIONS
  ○ ci                      │ All 13  Agents 7  Questions 0  Steps 3  Writes 1     › │ to you                0
@@ -18,9 +18,9 @@
  TEAM                      │ 14:05:31 step  moves from plan to plan-ready           │ PR                    -
  ✓ scout     fable-5-2 high│ 14:20:00 you   approved the plan                       │
  ✓ builder   opus-5-5 xhigh│ 14:20:01 step  moves from plan-ready to build          │ LIMITS
- · reviewer  opus-5-5 max  │ 14:24:00 turn  builder starts a turn at the step buil… │ 5h ━━━━━━━━━━ 31% of 60
+ · reviewer  opus-5-5 max  │ 14:24:00 turn  builder starts a turn at the step buil… │ 5h ━━━━━━━━━━       31%
  · tester    opus-5-5 high │ 14:24:20 says  The export writes each row by hand. I   │    resets at 18:00
- · shepherd  opus-5-5 high │                add a CSV writer and keep the order of  │ 7d ━━━━━━━━━━ 71% of 85
+ · shepherd  opus-5-5 high │                add a CSV writer and keep the order of  │ 7d ━━━━━━━━━━       71%
  · judge     fable-5-2 high│                the columns that the plan names.        │
  · curator   fable-5-2 high│ 14:25:03 says  3 tests pass. I add a test for an empty │ ENGINE
                            │                month next.                             │ ● on   last pass 2s ago

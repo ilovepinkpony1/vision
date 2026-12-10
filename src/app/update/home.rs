@@ -8,7 +8,9 @@
 //! start, and opens the continue card of a stopped or paused ticket; `n` opens the card of the
 //! first thing that waits; `m` opens
 //! Models and `s` opens Stats; `p` pauses the engine; `r` loads the queue again; `K` opens the
-//! kill switch card; `?` shows the keys; `q` and Ctrl-C leave.
+//! kill switch card; `?` shows the keys; `q` and Ctrl-C leave. `R` opens the card that retries
+//! each ticket that a rule stopped for the same reason as the selected ticket. `U` opens the own
+//! Claude Code session of the person about each ticket that waits, to unblock them.
 //!
 //! A click on a ticket selects it, and a click on the selected ticket opens it as Enter does.
 
@@ -16,7 +18,8 @@ use super::super::model::{
     App, Card, HomeTab, Item, KillCard, Outside, Run, Screen, StartCard, Tone,
 };
 use super::super::msg::{Effect, Key};
-use super::{ask_quit, data, engine, models, needs, notice, resume, stats};
+use super::super::needs::UNBLOCK;
+use super::{ask_quit, cards, data, engine, models, needs, notice, resume, stats};
 
 pub fn on_key(app: &mut App, key: Key, fx: &mut Vec<Effect>) {
     match key {
@@ -25,7 +28,21 @@ pub fn on_key(app: &mut App, key: Key, fx: &mut Vec<Effect>) {
         Key::Enter => open(app, fx),
         Key::Tab => open_tab(app, app.home.tab.next(), fx),
         Key::Char(c @ '1'..='3') => open_tab(app, HomeTab::ALL[(c as u8 - b'1') as usize], fx),
+        Key::Char('R') => retry_all(app),
+        Key::Char(UNBLOCK) => needs::start_unblock(app, fx),
         _ => common(app, key, fx),
+    }
+}
+
+/// `R`: the card that retries each ticket that a rule stopped for the same reason as the
+/// selected ticket in progress. A row of the queue has no flag, so it does nothing.
+fn retry_all(app: &mut App) {
+    let key = app.selected_index().and_then(|i| match &app.items()[i] {
+        Item::Held(held) => Some(held.view.key.clone()),
+        Item::Queue(_) => None,
+    });
+    if let Some(key) = key {
+        cards::open_retry_all(app, &key);
     }
 }
 

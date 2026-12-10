@@ -65,7 +65,8 @@ fn doctor_writes_each_result_to_the_health_table() {
             "journal",
             "ledger",
             "memory",
-            "sessions"
+            "sessions",
+            "wiki"
         ]
     );
     assert!(rows.iter().all(|r| r.ok));

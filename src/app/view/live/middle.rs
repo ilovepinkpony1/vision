@@ -7,7 +7,8 @@
 //! that needs the person gets a box in the warning color with a badge and the key. Each other
 //! state gets the resting head and its lines.
 //!
-//! A click on the box of a ticket that needs the person acts as its key, and a click on a tab
+//! A click on the box of a ticket that needs the person acts as its key, a click on the hint of
+//! a second key, such as `R`, acts as that key, and a click on a tab
 //! shows that tab. The marks `‹` and `›` show the tab before and after, as `F` and `f` do, the
 //! mark of the lines below acts as `G`, a click on a line of a turn opens the events of that
 //! turn, and the wheel over the activity scrolls it as the arrows do. While the line of `t` is
@@ -59,6 +60,18 @@ pub fn now(app: &App, c: &mut Canvas, l: &Layout, data: &TicketData, now: &Now, 
             let mut r = x + w - 3;
             if let Some((key, label)) = now.key {
                 r = c.right(r, 4, &format!("{key} {label}"), ink(T.warn).bold()) - 2;
+            }
+            // A second key, such as `R` of the tickets that stopped for the same reason: its
+            // hint is a part of its own, over the part of the box.
+            if let Some((key, label)) = &now.also {
+                let text = format!("{key} {label}");
+                let before = c.right(r, 4, &text, ink(T.warn).bold());
+                if live.tell.is_none() {
+                    if let [(_, _, k)] = keys_of(key).as_slice() {
+                        c.click(before + 1, 4, width(&text) as i32, 1, Act::Key(*k));
+                    }
+                }
+                r = before - 2;
             }
             c.put(
                 bx + 1,

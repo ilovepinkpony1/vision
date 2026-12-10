@@ -18,9 +18,9 @@
  TEAM                      │                                                        │ PR                    -
  ✓ scout     fable-5-2 high│                                                        │
  ● builder   opus-5-5 xhigh│                                                        │ LIMITS
- · reviewer  opus-5-5 max  │                                                        │ 5h ━━━━━━━━━━ 31% of 60
+ · reviewer  opus-5-5 max  │                                                        │ 5h ━━━━━━━━━━       31%
  · tester    opus-5-5 high │                                                        │    resets at 18:00
- · shepherd  opus-5-5 high │                                                        │ 7d ━━━━━━━━━━ 71% of 85
+ · shepherd  opus-5-5 high │                                                        │ 7d ━━━━━━━━━━       71%
  · judge     fable-5-2 high│                                                        │
  · curator   fable-5-2 high│                                                        │ ENGINE
                            │                                                        │ ● on   last pass 2s ago

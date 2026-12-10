@@ -177,10 +177,22 @@ pub fn on_checked(app: &mut App, id: u64, facts: Result<CheckFacts, String>, fx:
         Verdict::Go => next(app, fx),
         Verdict::Again => again(app, &check, &facts, fx),
         Verdict::Stop(text) => fail(app, text, fx),
-        Verdict::Changed { select, note } => {
-            app.chain = None;
-            needs::changed(app, select, note, fx);
-        }
+        Verdict::Changed { select, note } => match app.chain.take().map(|c| c.owner) {
+            // The card of `R` showed tickets that no longer all wait: it closes, and Home
+            // shows what waits now.
+            Some(Owner::RetryAll(key)) => {
+                close_retry_all(app, &key);
+                notice(app, note, Tone::Info);
+            }
+            _ => needs::changed(app, select, note, fx),
+        },
+    }
+}
+
+/// Closes the card of `R` of the ticket `key`, when it shows.
+fn close_retry_all(app: &mut App, key: &str) {
+    if matches!(&app.card, Some(Card::RetryAll(card)) if card.key == key) {
+        app.card = None;
     }
 }
 
@@ -247,6 +259,17 @@ fn finish(app: &mut App, fx: &mut Vec<Effect>) {
                     needs::sent(app, ticket, ids, fx);
                 }
             }
+            // The retries of `R`: the flags of the other tickets go with the item.
+            let others: Vec<String> = chain
+                .steps
+                .iter()
+                .filter_map(|step| match &step.work {
+                    Work::Act(Action::Retry { key }) => Some(format!("flag:{key}")),
+                    _ => None,
+                })
+                .filter(|id| id != item)
+                .collect();
+            needs::retried(app, &others);
             needs::done(app, item, &chain.done, Tone::Ok, fx)
         }
         Owner::TakeOver { .. } => {}
@@ -260,6 +283,10 @@ fn finish(app: &mut App, fx: &mut Vec<Effect>) {
             notice(app, chain.done.clone(), Tone::Ok);
         }
         Owner::Models(agent) => models::changed(app, agent, &chain.done, fx),
+        Owner::RetryAll(key) => {
+            close_retry_all(app, key);
+            notice(app, chain.done.clone(), Tone::Ok);
+        }
     }
 }
 
@@ -327,6 +354,7 @@ pub fn shown(app: &App, owner: &Owner) -> bool {
         (Owner::TakeOver { key, .. }, Some(Card::Open(card))) => card.key == *key,
         (Owner::Resume(key), Some(Card::Continue(card))) => card.key == *key,
         (Owner::Models(_), None) => app.screen == Screen::Models,
+        (Owner::RetryAll(key), Some(Card::RetryAll(card))) => card.key == *key,
         _ => false,
     }
 }

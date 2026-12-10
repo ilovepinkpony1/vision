@@ -1,7 +1,7 @@
 //! The right column of the live view: TICKET (the cost, the time since the take, the turns, and
 //! the commits that the forge does not have), QUESTIONS (to you, by the memory, by the Judge),
 //! MARKS (the plan, each job, CI, the pull request, and each env; a dash for a mark that does not
-//! exist yet), LIMITS (the two windows as bars with the part, the stop value, and the reset
+//! exist yet), LIMITS (the two windows as bars with the part and the reset
 //! time), and ENGINE (on, paused, or off, and the time since the last pass). When the window is
 //! short, the free rows between the parts go first.
 //!
@@ -220,7 +220,8 @@ fn rows(app: &App, data: &TicketData) -> Vec<Row> {
     out
 }
 
-/// One window: its label, a bar of 10 cells, and the part of the stop value.
+/// One window: its label, a bar of 10 cells, and its used part. Its color says how near the
+/// window is to full, where Claude refuses turns.
 fn bar(c: &mut Canvas, x: i32, end: i32, y: i32, label: &str, view: &LimitView) {
     let mut cx = c.put(x, y, &format!("{label} "), ink(T.dim));
     let Some(reading) = &view.reading else {
@@ -230,20 +231,16 @@ fn bar(c: &mut Canvas, x: i32, end: i32, y: i32, label: &str, view: &LimitView) 
     let part = reading.part.clamp(0.0, 1.0);
     let cells = 10;
     let filled = (part * f64::from(cells)).round() as i32;
-    let color = if reading.part >= view.stop_at {
+    let color = if reading.part >= 1.0 {
         T.bad
-    } else if reading.part >= view.stop_at - 0.15 {
+    } else if reading.part >= 0.85 {
         T.warn
     } else {
         T.ok
     };
     cx = c.put(cx, y, &"━".repeat(filled as usize), ink(color));
     c.put(cx, y, &"━".repeat((cells - filled) as usize), ink(T.line));
-    let text = format!(
-        "{:.0}% of {:.0}",
-        reading.part * 100.0,
-        view.stop_at * 100.0
-    );
+    let text = format!("{:.0}%", reading.part * 100.0);
     c.right(end, y, &text, ink(T.fg));
 }
 

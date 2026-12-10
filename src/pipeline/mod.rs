@@ -2,7 +2,8 @@
 //! owns the ticket commands.
 //!
 //! - The tick hooks: [`test_end_facts`] (step 5), [`select_actions`] (step 6), [`set_flag`]
-//!   (step 7), and [`launch_request`], which turns a step into the request of a turn.
+//!   (step 7), [`idle_move`] (step 7, when the tick has no other work), and
+//!   [`launch_request`], which turns a step into the request of a turn.
 //! - [`decide`] holds the decisions as pure functions; the hooks only gather the facts and
 //!   apply the answer.
 //! - [`needs`] gives the plans that wait for approval and the tickets that need the person;
@@ -20,6 +21,7 @@ pub mod facts;
 pub mod follow;
 pub mod gates;
 pub mod git_verbs;
+mod idle;
 pub mod kind;
 mod machine;
 pub mod refusals;
@@ -83,6 +85,12 @@ pub fn select_actions(pass: &mut Pass) -> Result<Vec<Action>> {
 /// Tick step 7 for [`Action::SetFlag`]: set the flag on the ticket.
 pub fn set_flag(pass: &mut Pass, flag: &FlagSet) -> Result<()> {
     machine::set_flag(pass, flag)
+}
+
+/// Tick step 7, after a tick that started no action: when no ticket works, one ticket moves by
+/// `idle` of its wait step. A failure goes to the log and never fails the tick.
+pub fn idle_move(pass: &mut Pass) {
+    idle::tick(pass)
 }
 
 /// The launch request of a turn step: the working folder, the facts of the step, the session

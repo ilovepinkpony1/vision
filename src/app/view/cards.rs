@@ -13,7 +13,9 @@ use super::theme::{agent_color, Rgb, T};
 use crate::app::hits::{hint, keys_of, Act};
 use crate::app::model::{App, Card, KillCard, Run, StartCard};
 use crate::app::msg::Key;
+use crate::app::needs::UNBLOCK;
 use crate::app::text::{cut, width, wrap};
+use crate::explainer::Explained;
 
 /// A part of a row of a card that a click can hit: its row, its column in the card, its
 /// width, and what a click does.
@@ -101,6 +103,37 @@ impl Rows {
         for line in wrap(text, w) {
             self.text(dx, line, ink);
         }
+    }
+
+    /// The text of the Explainer for the reason of a flag: the headline, what happened, and each
+    /// thing that the person can do, on a row that starts with `·`. No line is wider than `w`.
+    pub(super) fn explained(&mut self, dx: i32, explained: &Explained, w: usize) {
+        self.para(dx, &explained.headline, w, ink(T.warn).bold());
+        self.para(dx, &explained.what, w, ink(T.fg));
+        if !explained.options.is_empty() {
+            self.blank();
+        }
+        for option in &explained.options {
+            for (i, line) in wrap(option, w.saturating_sub(2)).into_iter().enumerate() {
+                let mut row = Vec::new();
+                if i == 0 {
+                    row.push((dx, "·".to_string(), ink(T.dim)));
+                }
+                row.push((dx + 2, line, ink(T.fg)));
+                self.rows.push(row);
+            }
+        }
+    }
+
+    /// The rule that stopped a ticket, faint, under the text of the Explainer.
+    pub(super) fn rule(&mut self, dx: i32, reason: &str, w: usize) {
+        let friendly = crate::friendly::explain(reason);
+        self.para(
+            dx,
+            &format!("The rule: {}.", friendly.inline()),
+            w,
+            ink(T.faint),
+        );
     }
 
     /// A name and a value, as `kv` of the start card.
@@ -275,15 +308,43 @@ pub fn draw(app: &App, card: &Card, c: &mut Canvas) {
         Card::Retry(card) => super::live_cards::retry(app, card, c),
         Card::Open(card) => super::live_cards::open(app, card, c),
         Card::Opened(card) => super::live_cards::opened(card, c),
+        Card::RetryAll(card) => super::retry_all_card::draw(app, card, c),
     }
 }
 
 /// The last rows of a card with an action: its keys, or what the action does now. Enter does
 /// the action, so a click on it arms first.
 pub(super) fn action_rows(app: &App, rows: &mut Rows, run: &Run, go: &str, running: &str) {
+    action_rows_with(app, rows, run, go, running, &[]);
+}
+
+/// [`action_rows`] with more keys between Enter and Esc, such as `C` of the retry card. They
+/// show while the card shows its keys.
+pub(super) fn action_rows_with(
+    app: &App,
+    rows: &mut Rows,
+    run: &Run,
+    go: &str,
+    running: &str,
+    more: &[(&str, &str)],
+) {
     let armed = app.armed_act();
+    fn keys<'a>(
+        first: (&'a str, &'a str),
+        more: &[(&'a str, &'a str)],
+        last: (&'a str, &'a str),
+    ) -> Vec<(&'a str, &'a str)> {
+        let mut keys = vec![first];
+        keys.extend_from_slice(more);
+        keys.push(last);
+        keys
+    }
     match run {
-        Run::Idle => rows.keys_with(&[("enter", go), ("esc", "cancel")], &[Key::Enter], armed),
+        Run::Idle => rows.keys_with(
+            &keys(("enter", go), more, ("esc", "cancel")),
+            &[Key::Enter],
+            armed,
+        ),
         Run::Waiting { .. } => {
             rows.busy(app, "waits for the job of the engine that runs now");
             rows.blank();
@@ -312,7 +373,7 @@ pub(super) fn action_rows(app: &App, rows: &mut Rows, run: &Run, go: &str, runni
             }
             rows.blank();
             rows.keys_with(
-                &[("enter", "try again"), ("esc", "close")],
+                &keys(("enter", "try again"), more, ("esc", "close")),
                 &[Key::Enter],
                 armed,
             );
@@ -493,6 +554,8 @@ fn help(c: &mut Canvas) {
         ("tab", "the next tab"),
         ("1 2 3", "in progress, to take, ready to merge"),
         ("n", "answer what waits for you"),
+        ("R", "retry each ticket that stopped for the same reason"),
+        ("U", "a Claude session to unblock each ticket that waits"),
         ("m", "the model of each agent"),
         ("s", "the stats"),
         ("p", "pause the engine, or start it again"),
@@ -502,7 +565,8 @@ fn help(c: &mut Canvas) {
         ("esc", "go back, or close a card"),
         ("q", "quit"),
     ];
-    keys_card(c, &list, &[]);
+    // `U` opens a session that changes things, so its row is no part: its button arms first.
+    keys_card(c, &list, &[Key::Char(UNBLOCK)]);
 }
 
 fn error(c: &mut Canvas, title: &str, text: &str) {

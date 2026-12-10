@@ -177,6 +177,10 @@ pub struct OperationResult {
     /// The answer failed on a merge conflict that an agent can resolve (section 11.1). A wait
     /// step with `conflict` sends the ticket to the step that resolves it.
     pub conflict: bool,
+    /// The answer failed because the branch of its push moved after its work started, so the
+    /// work is gone (section 11.1). A step with `moved` sends the ticket to the step that
+    /// starts the work again.
+    pub moved: bool,
     /// The sensitive paths that wait for the approval of the person.
     pub held: Vec<String>,
     /// The size of a diff above `gates.max_diff_lines` that waits for the approval of the
@@ -203,6 +207,9 @@ struct Stored {
     /// The failed answer named a merge conflict.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     conflict: bool,
+    /// The failed answer said that the branch of its push moved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    moved: bool,
     /// The gate that refused the operation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gate: Option<String>,
@@ -694,7 +701,7 @@ fn reconcile_one(
                 call.clone.as_deref().map(Path::new),
             );
             let pr = ledger.ticket(&row.ticket)?.and_then(|r| r.pr);
-            let input = act_input(row, &call, pr, true);
+            let input = act_input(row, &call, pr, None, true);
             let record = crate::running::start(&ctx.paths, "reconcile", &row.verb, &row.ticket);
             let answer = runner.act(input, timeout_of(verb));
             drop(record);
@@ -704,6 +711,7 @@ fn reconcile_one(
                     stored.detail = format!("reconcile: {}", answer.detail);
                     stored.set = answer.set;
                     stored.conflict = answer.conflict;
+                    stored.moved = answer.moved;
                     if answer.state == OpState::Confirmed || answer.conflict {
                         stored.documents = act_documents(ctx, row, &answer.documents, &secrets)?;
                     }
@@ -1107,7 +1115,8 @@ fn execute(
             .ok_or_else(|| anyhow!("the operation {} is gone", row.id));
     }
     let pr = ledger.ticket(&row.ticket)?.and_then(|r| r.pr);
-    let input = act_input(row, call, pr, false);
+    let last = last_head(ledger, row, call)?;
+    let input = act_input(row, call, pr, last.as_deref(), false);
     stored.held.clear();
     stored.oversize = None;
     let record = crate::running::start(&ctx.paths, "operation", &row.verb, &row.ticket);
@@ -1119,6 +1128,7 @@ fn execute(
             stored.detail = answer.detail;
             stored.set = answer.set;
             stored.conflict = answer.conflict;
+            stored.moved = answer.moved;
             if answer.state == OpState::Confirmed || answer.conflict {
                 stored.documents = act_documents(ctx, row, &answer.documents, secrets)?;
             }
@@ -1146,8 +1156,15 @@ fn execute(
     finish(ctx, ledger, row, state, external_id, stored)
 }
 
-/// The call object of `act` (section 11.1).
-fn act_input(row: &OperationRow, call: &CallRecord, pr: Option<i64>, reconcile: bool) -> Value {
+/// The call object of `act` (section 11.1). `last` is the head of the last confirmed operation
+/// of the same verb ([`last_head`]).
+fn act_input(
+    row: &OperationRow,
+    call: &CallRecord,
+    pr: Option<i64>,
+    last: Option<&str>,
+    reconcile: bool,
+) -> Value {
     let mut input = json!({
         "verb": row.verb,
         "op": row.id,
@@ -1158,6 +1175,9 @@ fn act_input(row: &OperationRow, call: &CallRecord, pr: Option<i64>, reconcile: 
         "pr": pr,
         "args": call.args,
     });
+    if let Some(last) = last {
+        input["last_head"] = json!(last);
+    }
     if reconcile {
         // The facts of the first call, so that the script needs no guess: the external id that
         // its answer stored, if any, and the time of the call.
@@ -1166,6 +1186,22 @@ fn act_input(row: &OperationRow, call: &CallRecord, pr: Option<i64>, reconcile: 
         input["started"] = json!(row.started);
     }
     input
+}
+
+/// The head of the last confirmed operation of the verb of `row` for its ticket, with the same
+/// branch and arguments: the head that its answer set, else the head of its call. For
+/// `git.push`, it is the last head that Vision pushed, so the verb can see that someone rewrote
+/// the branch on the remote after it.
+fn last_head(ledger: &Ledger, row: &OperationRow, call: &CallRecord) -> Result<Option<String>> {
+    let rows = ledger.operations_of(&row.ticket, Some(&row.verb))?;
+    Ok(rows
+        .iter()
+        .rev()
+        .filter(|r| r.id != row.id && r.state == STATE_CONFIRMED)
+        .map(|r| (call_of(r), stored_of(r)))
+        .find(|(old, _)| old.branch == call.branch && old.args == call.args)
+        .and_then(|(old, stored)| stored.set.head.or(Some(old.head)))
+        .filter(|head| !head.is_empty()))
 }
 
 /// Writes the documents of a confirmed answer, or of an answer that failed on a merge
@@ -1201,6 +1237,8 @@ struct ActAnswer {
     documents: Vec<Document>,
     /// A failed answer with `"conflict": true`: a merge conflict that an agent can resolve.
     conflict: bool,
+    /// A failed answer with `"moved": true`: the branch of the push moved, so the work is gone.
+    moved: bool,
 }
 
 fn act_answer(map: &Map<String, Value>) -> ActAnswer {
@@ -1246,6 +1284,7 @@ fn act_answer(map: &Map<String, Value>) -> ActAnswer {
         detail.push_str(&note);
     }
     let conflict = state == OpState::Failed && map.get("conflict") == Some(&Value::Bool(true));
+    let moved = state == OpState::Failed && map.get("moved") == Some(&Value::Bool(true));
     ActAnswer {
         state,
         detail,
@@ -1253,6 +1292,7 @@ fn act_answer(map: &Map<String, Value>) -> ActAnswer {
         set,
         documents,
         conflict,
+        moved,
     }
 }
 
@@ -1426,6 +1466,7 @@ fn result_of(row: &OperationRow) -> Result<OperationResult> {
         set: stored.set,
         documents: stored.documents,
         conflict: stored.conflict,
+        moved: stored.moved,
         held: stored.held,
         oversize: stored.oversize,
         intent: stored.intent,
@@ -1550,6 +1591,29 @@ mod tests {
         let old: Stored = serde_json::from_str("{\"detail\":\"x\"}").unwrap();
         assert!(!old.conflict);
         assert!(!serde_json::to_string(&old).unwrap().contains("conflict"));
+    }
+
+    #[test]
+    fn only_a_failed_answer_names_a_branch_that_moved() {
+        let answer = |value: Value| act_answer(value.as_object().unwrap());
+        let moved = answer(json!({"state": "failed", "detail": "staging moved", "moved": true}));
+        assert!(moved.moved);
+        assert!(!moved.conflict);
+        assert_eq!(moved.state, OpState::Failed);
+        // A confirmed answer, a text in the place of true, and a plain failure name no move.
+        assert!(!answer(json!({"state": "confirmed", "moved": true})).moved);
+        assert!(!answer(json!({"state": "failed", "moved": "true"})).moved);
+        assert!(!answer(json!({"state": "failed"})).moved);
+        // The flag goes into the stored result, and an old result without it reads as false.
+        let stored = Stored {
+            moved: true,
+            ..Stored::default()
+        };
+        let text = serde_json::to_string(&stored).unwrap();
+        assert!(text.contains("\"moved\":true"), "{text}");
+        let old: Stored = serde_json::from_str("{\"detail\":\"x\"}").unwrap();
+        assert!(!old.moved);
+        assert!(!serde_json::to_string(&old).unwrap().contains("moved"));
     }
 
     #[test]

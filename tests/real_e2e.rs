@@ -7,8 +7,7 @@
 //!
 //! It makes a temporary `VISION_HOME` and a demo world (`adapters/demo/bin/world`), and it uses
 //! the `claude` of the `PATH` with the default login of the person (`claude.config_dir = ""`).
-//! Each agent is pinned to the model `haiku` with the effort `low`, and `[limits]` of the home
-//! is raised to 1.0, so that a full subscription window of the person does not stop the test.
+//! Each agent is pinned to the model `haiku` with the effort `low`.
 //! It costs some dollars and takes many minutes.
 //!
 //! It takes `DEMO-12` and ticks until the ticket ends, with real sessions. It plays the person:
@@ -188,8 +187,6 @@ fn a_real_ticket_goes_through_the_whole_demo_path() {
     world.edit_config(|doc| {
         doc["claude"]["bin"] = toml_edit::value("claude");
         doc["claude"]["config_dir"] = toml_edit::value("");
-        doc["limits"]["five_hour"] = toml_edit::value(1.0);
-        doc["limits"]["seven_day"] = toml_edit::value(1.0);
     });
     for agent in AGENTS {
         world

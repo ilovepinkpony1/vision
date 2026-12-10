@@ -145,7 +145,8 @@ fn a_worker_turn_gets_the_sandbox_and_the_worker_git_configuration() {
         json!([[
             {"do": "init"},
             {"do": "args"},
-            {"do": "env", "show": ["GIT_CONFIG_GLOBAL", "CLAUDE_CONFIG_DIR"]},
+            {"do": "env", "show": ["GIT_CONFIG_GLOBAL", "CLAUDE_CONFIG_DIR",
+                "CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR"]},
             {"do": "result", "structured_output": result_object("Built.")}
         ]]),
     );
@@ -155,23 +156,28 @@ fn a_worker_turn_gets_the_sandbox_and_the_worker_git_configuration() {
     assert_eq!(state.reason, Some(Reason::Result), "{state:?}");
 
     let gitconfig = home.vision.join("worker.gitconfig");
-    // A work turn of a ticket reads the journal and never writes it (section 16).
-    let journal = std::fs::canonicalize(home.vision.join("journal"))
-        .unwrap()
-        .display()
-        .to_string();
+    // A work turn of a ticket reads the journal and the wiki and never writes them (sections 16
+    // and 17).
+    let real = |name: &str| {
+        std::fs::canonicalize(home.vision.join(name))
+            .unwrap()
+            .display()
+            .to_string()
+    };
+    let (journal, wiki) = (real("journal"), real("wiki"));
     let settings: Value =
         serde_json::from_str(&home.turn_file(&launched, "settings.json")).unwrap();
     assert_eq!(
         settings,
         json!({"permissions": {"allow": ["Bash"],
-                "deny": [format!("Edit(/{journal}/**)"), format!("Write(/{journal}/**)")]},
+                "deny": [format!("Edit(/{journal}/**)"), format!("Write(/{journal}/**)"),
+                    format!("Edit(/{wiki}/**)"), format!("Write(/{wiki}/**)")]},
             "sandbox": {"enabled": true, "autoAllowBashIfSandboxed": true,
             "allowUnsandboxedCommands": false, "failIfUnavailable": true,
             "filesystem": {"denyRead": ["~/"], "allowRead": [
-                home.work.display().to_string(), journal.clone(), "/opt/tool chain",
+                home.work.display().to_string(), journal.clone(), wiki.clone(), "/opt/tool chain",
                 gitconfig.display().to_string()],
-                "denyWrite": [journal.clone()]},
+                "denyWrite": [journal.clone(), wiki.clone()]},
             "network": {"allowedDomains": ["localhost", "127.0.0.1"], "strictAllowlist": true,
                 "allowLocalBinding": true, "allowUnixSockets": []}}})
     );
@@ -193,6 +199,11 @@ fn a_worker_turn_gets_the_sandbox_and_the_worker_git_configuration() {
     assert_eq!(
         env["values"]["CLAUDE_CONFIG_DIR"],
         home.vision.join("claude").display().to_string()
+    );
+    // A `cd` into the wiki or the journal does not move the later Bash calls of the session.
+    assert_eq!(
+        env["values"]["CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR"],
+        "1"
     );
 
     let args = &home.events(&launched, "system", Some("fake_args"))[0];
@@ -493,13 +504,16 @@ fn a_work_turn_loads_the_plugins_and_no_turn_can_change_them() {
     );
     let launched =
         home.launch(&home.request("DEMO-12", "tester", "qa", TurnKind::Tester, &scenario));
-    // A work turn of a ticket also reads the journal and never writes it (section 16).
-    protected.push(
-        std::fs::canonicalize(home.vision.join("journal"))
-            .unwrap()
-            .display()
-            .to_string(),
-    );
+    // A work turn of a ticket also reads the journal and the wiki and never writes them
+    // (sections 16 and 17).
+    for name in ["journal", "wiki"] {
+        protected.push(
+            std::fs::canonicalize(home.vision.join(name))
+                .unwrap()
+                .display()
+                .to_string(),
+        );
+    }
     let state = home.wait_ended(&launched);
     assert_eq!(
         state.reason,
@@ -956,41 +970,12 @@ fn each_rule_refuses_a_new_turn_and_names_itself() {
     insert("t-week", "DEMO-14", 60.0);
     let week = refusal("DEMO-15", TurnKind::Reader).unwrap();
     assert_eq!(week.rule(), "budget.week");
-    ledger.conn().execute("DELETE FROM turns", []).unwrap();
-
-    let reading = |id: &str, column: &str, part: f64, resets: &str| {
-        let sql = format!(
-            "INSERT INTO turns (id, ticket, started, ended, status, {column}, {column}_resets) VALUES (?1, 'DEMO-9', ?2, ?2, 'done', ?3, ?4)"
-        );
-        ledger
-            .conn()
-            .execute(&sql, rusqlite::params![id, now, part, resets])
-            .unwrap();
-    };
-    reading("t-five", "five_hour", 0.7, "2100-01-01T00:00:00Z");
-    let limit = refusal("DEMO-12", TurnKind::Reader).unwrap();
-    assert_eq!(limit.rule(), "limits.five_hour");
-    assert!(limit.is_limit());
-    assert!(
-        limit
-            .to_string()
-            .contains("at 70%, and new turns stop at 60%"),
-        "{limit}"
-    );
-    assert!(
-        limit.to_string().contains("resets at 2100-01-01T00:00:00Z"),
-        "{limit}"
-    );
-    ledger.conn().execute("DELETE FROM turns", []).unwrap();
-    reading("t-seven", "seven_day", 0.9, "2100-01-01T00:00:00Z");
-    assert_eq!(
-        refusal("DEMO-12", TurnKind::Reader).unwrap().rule(),
-        "limits.seven_day"
-    );
 }
 
+/// Vision has no limit of its own: a full subscription window refuses no turn, and only Claude
+/// refuses one (2026-12-08, the person).
 #[test]
-fn a_limit_reading_after_its_reset_time_does_not_block() {
+fn a_full_subscription_window_does_not_block() {
     let home = TestHome::new();
     let ledger = home.ledger();
     let now = vision::util::time::now_rfc3339();
@@ -998,7 +983,7 @@ fn a_limit_reading_after_its_reset_time_does_not_block() {
         .conn()
         .execute(
             "INSERT INTO turns (id, ticket, started, ended, status, five_hour, five_hour_resets, seven_day, seven_day_resets)
-             VALUES ('t-old', 'DEMO-9', ?1, ?1, 'done', 0.99, '2020-01-01T00:00:00Z', 0.99, '2020-01-01T00:00:00Z')",
+             VALUES ('t-full', 'DEMO-9', ?1, ?1, 'done', 1.0, '2100-01-01T00:00:00Z', 1.0, '2100-01-01T00:00:00Z')",
             [now],
         )
         .unwrap();
@@ -1007,7 +992,7 @@ fn a_limit_reading_after_its_reset_time_does_not_block() {
         None
     );
     let scenario = home.scenario(
-        "after-reset",
+        "full-window",
         json!([[{"do": "init"}, {"do": "result", "structured_output": result_object("ok")}]]),
     );
     let launched =

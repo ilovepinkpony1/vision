@@ -18,9 +18,9 @@
  TEAM            │  ⠴ stop the turn of builder                                              │               -
  ✓ scout     fabl│  · open the session of builder in this terminal                          │
  ● builder   opus│                                                                          │
- · reviewer  opus│  esc close this card; the action goes on                                 │━━━━━━ 31% of 60
+ · reviewer  opus│  esc close this card; the action goes on                                 │━━━━━━       31%
  · tester    opus│                                                                          │ts at 18:00
- · shepherd  opus╰──────────────────────────────────────────────────────────────────────────╯━━━━━━ 71% of 85
+ · shepherd  opus╰──────────────────────────────────────────────────────────────────────────╯━━━━━━       71%
  · judge     fable-5-2 high│                the columns that the plan names.        │
  · curator   fable-5-2 high│ 14:25:03 says  3 tests pass. I add a test for an empty │ ENGINE
                            │                month next.                             │ ● on   last pass 3s ago

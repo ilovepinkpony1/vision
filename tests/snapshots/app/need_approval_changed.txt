@@ -1,7 +1,7 @@
  ‹  ›  ◆ VISION                                             engine ● on   5h ━━━━━━ 31%  7d ━━━━━━ 71%  14:30
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-    needs you   DEMO-12 · builder asks: Must the export keep the order of the columns?              n needs
+    needs you   DEMO-12 at build · builder asks: Must the export keep the order o…   U unblock all  n needs
          ╭─ DEMO-12 · the write tracker.describe waits for your approval ───────────────────────────╮
    In pro│                                                                                          │
  ╭───────│  The write tracker.describe that waits now is not the one that the card showed: its      │───────╮
@@ -25,7 +25,7 @@
          │                                                                                          │
          │  y approve    a approve, then auto    C discuss with Claude    esc later                 │
          │                                                                                          │
-  THIS WE╰──────────────────────────────────────────────────────────────────────────────────────────╯
+  THIS WE╰────────────────────────────────────────────────────────────────────────── U unblock all ─╯
 
 
  ↑↓ move   enter open or start   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit

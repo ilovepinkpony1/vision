@@ -12,7 +12,8 @@ use super::decide::{cap_exceeded, cap_text, decide, ops_next, List, Next};
 use super::kind::words_hold;
 use super::machine::{
     agent_turns, cap_value, clear_limit, fall_back, flag_action, gather, move_to, op_facts,
-    open_items, request_action, run_before, serve, start_action, write_issue, Before, Ticket,
+    open_items, request_action, run_before, serve, start_action, sync_head, write_issue, Before,
+    Ticket,
 };
 use super::state::NEEDS_YOU;
 use crate::adapter::when::Holds;
@@ -119,12 +120,14 @@ pub(crate) fn select(
                 }
             }
             Next::ClearLimit => limit_cleared = true,
-            // A member is a turn, and only a wait step gives a late flag.
+            // A member is a turn, and only a wait step gives a late flag. The view of a member
+            // has no `after` entries, so it never gets a merge.
             Next::Nothing(_)
             | Next::Request { .. }
             | Next::RunJob
             | Next::Finish
-            | Next::Late { .. } => {}
+            | Next::Late { .. }
+            | Next::Merge { .. } => {}
         }
     }
     if limit_cleared {
@@ -160,9 +163,10 @@ pub(crate) fn select(
         };
     }
     let mut actions = Vec::new();
-    // The entry of the step: its `before` entries and `observe` run once, before the first
-    // member starts.
+    // The entry of the step: the head of the pull request, its `before` entries, and `observe`
+    // run once, before the first member starts.
     if fresh && !starts.is_empty() {
+        sync_head(ctx, ledger, ticket)?;
         match run_before(ctx, ledger, ticket, step)? {
             Before::Done => {}
             Before::Wait => return Ok(Vec::new()),

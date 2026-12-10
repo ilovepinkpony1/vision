@@ -18,9 +18,9 @@
  TEAM            │  goes on.                                                                │               -
  ✓ scout     fabl│                                                                          │
  ✓ builder   opus│  enter open    esc cancel                                                │
- · reviewer  opus│                                                                          │━━━━━━ 31% of 60
+ · reviewer  opus│                                                                          │━━━━━━       31%
  · tester    opus╰──────────────────────────────────────────────────────────────────────────╯ts at 18:00
- · shepherd  opus-5-5 high │                add a CSV writer and keep the order of  │ 7d ━━━━━━━━━━ 71% of 85
+ · shepherd  opus-5-5 high │                add a CSV writer and keep the order of  │ 7d ━━━━━━━━━━       71%
  · judge     fable-5-2 high│                the columns that the plan names.        │
  · curator   fable-5-2 high│ 14:25:03 says  3 tests pass. I add a test for an empty │ ENGINE
                            │                month next.                             │ ● on   last pass 2s ago

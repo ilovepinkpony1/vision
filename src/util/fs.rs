@@ -103,6 +103,36 @@ pub fn ensure_dir(path: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Takes an exclusive lock of the file `path`, made when it is missing, and waits up to `wait`
+/// for it. `what` names the locked thing in the error, such as "the memory". The system
+/// releases the lock when the file closes or the process ends.
+pub fn lock_exclusive(path: &Path, wait: std::time::Duration, what: &str) -> Result<fs::File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .with_context(|| format!("could not open the lock file {}", path.display()))?;
+    let start = std::time::Instant::now();
+    loop {
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return Ok(file),
+            Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                if start.elapsed() > wait {
+                    anyhow::bail!(
+                        "a different vision process held the lock of {what} ({}) for {} seconds. Try again later",
+                        path.display(),
+                        wait.as_secs()
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(e).with_context(|| format!("could not lock {}", path.display())),
+        }
+    }
+}
+
 /// Reads a file as text, or gives `None` when it does not exist.
 pub fn read_optional(path: &Path) -> Result<Option<String>> {
     match fs::read_to_string(path) {

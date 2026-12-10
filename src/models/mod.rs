@@ -34,7 +34,8 @@ pub struct AgentSpec {
     pub model: &'static str,
     pub effort: Effort,
     pub reason: &'static str,
-    /// True for the Judge and the Curator: the system prompt is only their own role file.
+    /// True for the Judge, the Curator, and the Librarian: the system prompt is only their own
+    /// role file.
     /// A work agent gets `agents/common.md` followed by its role file.
     pub alone: bool,
     /// The result schema in `agents/`.
@@ -51,7 +52,7 @@ pub struct AgentSpec {
 pub const TURN_SCHEMA: &str = "turn.schema.json";
 
 /// The agents and their defaults (section 10).
-pub const AGENTS: [AgentSpec; 16] = [
+pub const AGENTS: [AgentSpec; 18] = [
     AgentSpec {
         name: "scout",
         model: "claude-fable-5-2",
@@ -139,6 +140,28 @@ pub const AGENTS: [AgentSpec; 16] = [
         runner: Runner::Claude,
         fallback: None,
         role: "curator",
+    },
+    AgentSpec {
+        name: "librarian",
+        model: "claude-opus-5-5",
+        effort: Effort::High,
+        reason: "Each later turn reads the wiki that it writes, so a wrong merge misleads many turns. It runs in the background, one turn at a time.",
+        alone: true,
+        schema: "librarian.schema.json",
+        runner: Runner::Claude,
+        fallback: None,
+        role: "librarian",
+    },
+    AgentSpec {
+        name: "explainer",
+        model: "claude-sonnet-5-5",
+        effort: Effort::Medium,
+        reason: "It turns the rule that stopped a ticket into a few plain sentences for the person. A small model is enough, and its turns are short.",
+        alone: true,
+        schema: "explainer.schema.json",
+        runner: Runner::Claude,
+        fallback: None,
+        role: "explainer",
     },
     AgentSpec {
         name: "repro",

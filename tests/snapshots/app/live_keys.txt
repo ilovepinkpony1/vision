@@ -11,22 +11,22 @@
  ○ fix-ci           │               Enter on a turn of the log shows its tool calls      │emory             1
  ○ ready            │  x            stop the ticket                                      │he Judge          0
  ○ comments         │  r            start the step again, or continue at it              │
- ○ ci-review        │  enter        continue a stopped or paused ticket                  │S
- ○ ready-to-merge   │  ↑↓  j k      scroll the activity                                  │          3f2a1b4 ✓
- ○ done             │  pgup pgdn    scroll the activity by a page                        │f                 -
-                    │  G  end       back to the end of the activity                      │                  -
- TEAM               │  f  F  1-7    the next tab of the activity, the one before, a tab  │                  -
- ✓ scout     fable-5│  ?            this list of keys                                    │
- ● builder   opus-5-│  q            quit                                                 │TS
- · reviewer  opus-5-│  click        a key acts as that key; a row selects, then opens    │━━━━━━━━━ 31% of 60
- · tester    opus-5-│  2 clicks     a key that sends something or records a decision     │esets at 18:00
- · shepherd  opus-5-│  ‹  ›         back and forward; a name at the top goes there       │━━━━━━━━━ 71% of 85
- · judge     fable-5│  shift drag   selects text; some terminals use Option              │
- · curator   fable-5│                                                                    │NE
-                    │  esc closes this list                                              │   last pass 2s ago
+ ○ ci-review        │  R            retry each ticket that stopped for the same reason   │S
+ ○ ready-to-merge   │  enter        continue a stopped or paused ticket                  │          3f2a1b4 ✓
+ ○ done             │  ↑↓  j k      scroll the activity                                  │f                 -
+                    │  pgup pgdn    scroll the activity by a page                        │                  -
+ TEAM               │  G  end       back to the end of the activity                      │                  -
+ ✓ scout     fable-5│  f  F  1-7    the next tab of the activity, the one before, a tab  │
+ ● builder   opus-5-│  ?            this list of keys                                    │TS
+ · reviewer  opus-5-│  q            quit                                                 │━━━━━━━━━       31%
+ · tester    opus-5-│  click        a key acts as that key; a row selects, then opens    │esets at 18:00
+ · shepherd  opus-5-│  2 clicks     a key that sends something or records a decision     │━━━━━━━━━       71%
+ · judge     fable-5│  ‹  ›         back and forward; a name at the top goes there       │
+ · curator   fable-5│  shift drag   selects text; some terminals use Option              │NE
+                    │                                                                    │   last pass 2s ago
+                    │  esc closes this list                                              │
                     │                                                                    │
                     ╰────────────────────────────────────────────────────────────────────╯
-                           │                                                        │
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
  t tell builder   o open session   x stop   esc home   l log and tool calls   f filter   p plan   ? keys
 

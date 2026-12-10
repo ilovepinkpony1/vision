@@ -127,6 +127,8 @@ pub enum Msg {
         key: String,
         result: ChildResult,
     },
+    /// `vision unblock --herdr` ended.
+    Unblocked(ChildResult),
     /// The review of a proposal of the Curator ended, and the app has the terminal again.
     ReviewEnded {
         proposal: String,
@@ -195,6 +197,10 @@ pub enum Effect {
     /// about the ticket opens in a new tab of Herdr.app. It changes no state, so it never waits
     /// for a pass.
     Discuss(String),
+    /// Run `vision unblock --herdr` in a thread of its own: the own session of the person about
+    /// each ticket that waits opens in a new tab of Herdr.app. It changes no state, so it never
+    /// waits for a pass.
+    Unblock,
     /// Read the things that wait for the person. The number names the load.
     LoadNeeds(u64),
     /// Read the facts of the check of a chain.

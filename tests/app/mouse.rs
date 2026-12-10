@@ -417,6 +417,30 @@ fn each_other_key_that_decides_arms_on_the_first_click_and_acts_on_the_second() 
 }
 
 #[test]
+fn two_clicks_on_the_button_unblock_all_open_the_session_to_unblock() {
+    // On the bar "needs you" of Home, over the part of the bar that acts as `n`.
+    let home = home_with(
+        SIZE,
+        local(two_tickets(), vec![card_need("DEMO-12")]),
+        Some(queue()),
+    );
+    let (_, fx) = two_clicks_are_key(&home, "U unblock all", "U click again", Key::Char('U'));
+    assert!(fx.contains(&Effect::Unblock), "{fx:?}");
+    // On the bottom line of the frame of the card of the things that wait.
+    let card = open_with(SIZE, vec![flag(false)]);
+    let (_, fx) = two_clicks_are_key(&card, "U unblock all", "U click again", Key::Char('U'));
+    assert!(fx.contains(&Effect::Unblock), "{fx:?}");
+    // The row of `U` in the keys card of Home is no part, so one click there opens nothing.
+    let mut keys = home;
+    send(&mut keys, 1.5, Msg::Key(Key::Char('?')));
+    let buf = draw(&mut keys);
+    let (x, y) = find(&buf, "a Claude session to unblock each ticket that waits");
+    for col in x - 13..x + 50 {
+        assert_eq!(keys.hits.click_at(col, y), None, "the column {col}");
+    }
+}
+
+#[test]
 fn a_click_elsewhere_a_key_a_paste_a_step_of_the_wheel_and_three_seconds_take_the_arm_away() {
     let mut app = open_with(SIZE, vec![first_write("shadow")]);
     let buf = draw(&mut app);
@@ -579,11 +603,11 @@ fn the_wheel_and_a_click_on_models_with_more_agents_than_rows_follow_the_window(
     }
     assert_eq!(app.models.selected, 10);
     // A part of a row holds the index of its agent in the table, not the row in the window:
-    // `cause` is the sixth row of the window and the tenth agent.
+    // `explainer` is the sixth row of the window and the tenth agent.
     let buf = draw(&mut app);
-    click(&mut app, 3.0, find(&buf, "cause"));
+    click(&mut app, 3.0, find(&buf, "explainer"));
     assert_eq!(app.models.selected, 9);
-    assert_eq!(app.models.lines()[9].agent, "cause");
+    assert_eq!(app.models.lines()[9].agent, "explainer");
     // The box of the recommendation does not scroll.
     let buf = draw(&mut app);
     let before = ticked(&app);
@@ -1143,6 +1167,55 @@ fn a_click_on_the_box_of_a_ticket_that_needs_the_person_acts_as_its_key() {
 }
 
 #[test]
+fn a_click_on_the_hint_of_r_acts_as_r_on_home_and_in_now() {
+    // DEMO-12 and DEMO-7 stopped for the same reason.
+    let ticket = |key: &str| {
+        let mut held = super::live_support::resting("regression");
+        held.view.key = key.into();
+        held.facts.key = key.into();
+        held.view
+            .flags
+            .push(super::live_support::flag("needs-you", VPN));
+        held.needs_you = true;
+        held
+    };
+    let tickets = vec![ticket("DEMO-12"), ticket("DEMO-7")];
+    let same_as_key = |app: &App, at: f64, find: fn(&Buffer, &str) -> (u16, u16)| {
+        let mut clicked = app.clone();
+        let buf = draw(&mut clicked);
+        let cell = find(&buf, "R retry all 2");
+        let mut pressed = clicked.clone();
+        let by_click = click(&mut clicked, at, cell);
+        let by_key = send(&mut pressed, at, Msg::Key(Key::Char('R')));
+        assert_eq!(by_click, by_key);
+        assert_eq!(clicked, pressed);
+        assert!(
+            matches!(&clicked.card, Some(Card::RetryAll(c)) if c.key == "DEMO-12"),
+            "{:?}",
+            clicked.card
+        );
+    };
+    // The hint in the footer of Home.
+    let home = home_with(SIZE, local(tickets.clone(), Vec::new()), Some(queue()));
+    same_as_key(&home, 1.5, find_last);
+    // The hint in NOW of the live view. The rest of the box still acts as r.
+    let app = live(SIZE, tickets, Vec::new(), Vec::new());
+    same_as_key(&app, 3.0, find);
+    let mut clicked = app.clone();
+    let buf = draw(&mut clicked);
+    click(
+        &mut clicked,
+        3.0,
+        find(&buf, "The same reason stops DEMO-7"),
+    );
+    assert!(
+        matches!(&clicked.card, Some(Card::Retry(_))),
+        "{:?}",
+        clicked.card
+    );
+}
+
+#[test]
 fn a_click_on_the_bar_that_needs_you_acts_as_n() {
     let app = home_with(
         SIZE,
@@ -1489,7 +1562,7 @@ fn a_click_on_a_mark_of_more_rows_selects_the_next_row_out_of_view() {
     let buf = draw(&mut app);
     let shown = app.models.selected;
     assert_eq!(shown, 0);
-    click(&mut app, 3.0, find(&buf, "▼ 9 more"));
+    click(&mut app, 3.0, find(&buf, "▼ 11 more"));
     let next = app.models.selected;
     assert!(next > 0, "an agent below the window is selected");
     let buf = draw(&mut app);

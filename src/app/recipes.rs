@@ -11,6 +11,7 @@ use super::chain::{commit_text, Chain, Check, Owner, Step, Work};
 use super::model::ContinueView;
 use super::msg::{Action, Handoff};
 use super::needs::{Draft, FlagItem, PlanItem, ProposalItem, QuestionSet, WriteItem};
+use super::text::join_and;
 use crate::config::Mode;
 use crate::executor::{commit_arg, promoted, LADDER};
 use crate::ledger::notices::NoticeRow;
@@ -344,14 +345,9 @@ pub fn retry(id: u64, item: &FlagItem, paused: bool) -> Chain {
             format!("{key} is still paused."),
         )
     } else {
-        let label = if item.writes_only {
-            format!("run the writes of the step {step} of {key} again")
-        } else {
-            format!("start the step {step} of {key} again")
-        };
         (
             format!("flag:{key}"),
-            label,
+            retry_label(item),
             format!("{key} goes on at the step {step}."),
             format!("{key} still waits for you at the step {step}."),
         )
@@ -366,6 +362,76 @@ pub fn retry(id: u64, item: &FlagItem, paused: bool) -> Chain {
         )],
         before,
         after,
+    )
+}
+
+/// What the retry of a ticket that a rule stopped does: only the writes of its step, or the
+/// whole step.
+fn retry_label(item: &FlagItem) -> String {
+    let (key, step) = (&item.ticket, &item.step);
+    if item.writes_only {
+        format!("run the writes of the step {step} of {key} again")
+    } else {
+        format!("start the step {step} of {key} again")
+    }
+}
+
+/// `R` on the card of a flag, on Home, or in the live view: `vision retry KEY` for its ticket
+/// and for each other ticket whose flag has the same reason, as `r` does for one ticket. A
+/// check of each ticket comes before the first retry, so a ticket that changed after the card
+/// showed it stops the chain before anything changes. The owner is the card that showed the
+/// tickets.
+pub fn retry_all(id: u64, item: &FlagItem, owner: Owner) -> Chain {
+    let all: Vec<&FlagItem> = std::iter::once(item).chain(&item.same).collect();
+    let keys: Vec<String> = all.iter().map(|f| f.ticket.clone()).collect();
+    let waits = |keys: &[String]| match keys {
+        [one] => format!("{one} still waits for you."),
+        many => format!("{} still wait for you.", join_and(many)),
+    };
+    let before = waits(&keys);
+    let mut steps: Vec<Step> = all
+        .iter()
+        .map(|f| {
+            Step::new(
+                Work::Check(Check::Flag {
+                    ticket: f.ticket.clone(),
+                    step: f.step.clone(),
+                    reason: f.reason.clone(),
+                }),
+                format!("check that {} still waits for the same reason", f.ticket),
+                before.clone(),
+            )
+            .hidden()
+        })
+        .collect();
+    for (i, f) in all.iter().enumerate() {
+        let moved = match &keys[..=i] {
+            [one] => format!("{one} goes on."),
+            many => format!("{} go on.", join_and(many)),
+        };
+        let after = match &keys[i + 1..] {
+            [] => moved,
+            rest => format!("{moved} {}", waits(rest)),
+        };
+        steps.push(Step::new(
+            Work::Act(Action::Retry {
+                key: f.ticket.clone(),
+            }),
+            retry_label(f),
+            after,
+        ));
+    }
+    let at = if all.iter().all(|f| f.step == item.step) {
+        format!("at the step {}", item.step)
+    } else {
+        "at their steps".to_string()
+    };
+    Chain::new(
+        id,
+        owner,
+        steps,
+        before,
+        format!("{} go on {at}.", join_and(&keys)),
     )
 }
 

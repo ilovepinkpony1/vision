@@ -7,13 +7,12 @@ use anyhow::{bail, Result};
 use serde::Serialize;
 
 use super::summary::{self, SessionEntry};
-use super::{archive, file_waiting, plan, record_run, session_key, summary_entries};
+use super::{archive, plan, record_run, session_key, summary_entries};
 use crate::cli::SessionsCommand;
 use crate::ctx::Ctx;
 use crate::journal::archive::Store;
 use crate::journal::errors::cut;
-use crate::journal::search::{words, Source};
-use crate::journal::{index, mcp};
+use crate::journal::search::words;
 
 /// The hits of `vision sessions search` with no `--limit`.
 const DEFAULT_LIMIT: usize = 10;
@@ -61,19 +60,6 @@ fn archive_command(ctx: &Ctx, dry_run: bool) -> Result<()> {
         report.summaries,
         plan.changing + report.moved
     );
-    if config.journal.index_on() {
-        let filed = file_waiting(ctx, &ledger, None)?;
-        match &filed.error {
-            Some(why) => println!(
-                "MemPalace does not answer, so {} summar(y/ies) wait for the index: {why}",
-                filed.waiting
-            ),
-            None => println!(
-                "{} summar(y/ies) filed in MemPalace, {} still wait",
-                filed.filed, filed.waiting
-            ),
-        }
-    }
     for failure in &report.failed {
         println!("failed: {failure}");
     }
@@ -100,13 +86,6 @@ struct Hit {
     entry: PathBuf,
 }
 
-#[derive(Serialize)]
-struct Found {
-    source: Source,
-    note: Option<String>,
-    hits: Vec<Hit>,
-}
-
 fn hit_of(entry: SessionEntry) -> Hit {
     Hit {
         date: entry
@@ -129,24 +108,20 @@ fn search_command(ctx: &Ctx, text: &str, json: bool, limit: Option<usize>) -> Re
         bail!("give a text to search for, such as `vision sessions search \"export\"`");
     }
     let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, 100);
-    let found = search(ctx, text, limit)?;
+    let hits = local_search(&ctx.paths.session_journal_dir(), text, limit);
     if json {
-        println!("{}", serde_json::to_string_pretty(&found)?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({ "hits": hits }))?
+        );
         return Ok(());
     }
-    let source = match found.source {
-        Source::Mempalace => "MemPalace",
-        Source::Local => "the summary files",
-    };
-    if let Some(note) = &found.note {
-        println!("MemPalace did not answer, so the search read the summary files: {note}");
-    }
-    if found.hits.is_empty() {
-        println!("No session fits. The search read {source}.");
+    if hits.is_empty() {
+        println!("No session fits.");
         return Ok(());
     }
-    println!("{} session(s) from {source}:", found.hits.len());
-    for hit in &found.hits {
+    println!("{} session(s):", hits.len());
+    for hit in &hits {
         println!("{}  {}  {}", hit.session, hit.date, hit.project);
         if let Some(ask) = &hit.first_ask {
             println!("    {}", cut(ask, 160));
@@ -157,65 +132,6 @@ fn search_command(ctx: &Ctx, text: &str, json: bool, limit: Option<usize>) -> Re
     }
     println!("Bring one back with `vision sessions fetch SESSION-ID --to DIR`.");
     Ok(())
-}
-
-fn search(ctx: &Ctx, text: &str, limit: usize) -> Result<Found> {
-    let config = ctx.config()?;
-    let mut note = None;
-    if config.journal.index_on() {
-        match search_index(ctx, text, limit) {
-            Ok(hits) => {
-                return Ok(Found {
-                    source: Source::Mempalace,
-                    note: None,
-                    hits,
-                })
-            }
-            Err(e) => note = Some(format!("{e:#}")),
-        }
-    }
-    Ok(Found {
-        source: Source::Local,
-        note,
-        hits: local_search(&ctx.paths.session_journal_dir(), text, limit),
-    })
-}
-
-fn search_index(ctx: &Ctx, text: &str, limit: usize) -> Result<Vec<Hit>> {
-    let config = ctx.config()?;
-    let mut client = mcp::connect_config(&config.journal)?;
-    let found = index::search(
-        &mut client,
-        &config.sessions.wing,
-        &[text.to_string()],
-        limit,
-    )?;
-    let journal = ctx.paths.session_journal_dir();
-    let mut hits = Vec::new();
-    for hit in found {
-        // The local file is the source of truth: the hit only names it. The text of the hit
-        // serves when the file is not on this machine.
-        let source = Path::new(&hit.source);
-        let id = source
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let entry = summary::read_entry(source)
-            .or_else(|| {
-                summary_entries(&journal)
-                    .into_iter()
-                    .find(|p| p.file_stem().is_some_and(|s| s.to_string_lossy() == id))
-                    .and_then(|p| summary::read_entry(&p))
-            })
-            .or_else(|| summary::parse(&hit.text, source));
-        if let Some(entry) = entry {
-            hits.push(hit_of(entry));
-        }
-        if hits.len() >= limit {
-            break;
-        }
-    }
-    Ok(hits)
 }
 
 /// The plain search over the summary files: more words of the query first, the newest

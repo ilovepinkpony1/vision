@@ -264,6 +264,181 @@ fn a_base_that_cannot_run_specs_leaves_each_red_spec_ours() {
     );
 }
 
+/// A spec file that fails in its first run and passes in each later run, as an example does
+/// that fails only in a run of many files on a busy machine. Its mark is outside the clone.
+const UNSTABLE: &str = "test -e ../unstable-ran || { : > ../unstable-ran; exit 1; }\n";
+
+#[test]
+fn a_red_spec_that_passes_in_a_second_run_alone_is_not_stable_and_passes() {
+    let r = Repo::new();
+    r.write(&[
+        ("spec/unstable_spec.rb", UNSTABLE),
+        ("spec/green_spec.rb", "true\n"),
+    ]);
+    let head = r.commit("work");
+    let table = json!({"specs": "sh bin/spec {files}"});
+    let answer = r.precheck(&head, table, json!({}));
+    let text = doc(&answer);
+    assert!(ok(&answer), "{text}");
+    for part in [
+        "- the red specs again at the head: `sh bin/spec 'spec/unstable_spec.rb:1'`: pass",
+        "- spec/unstable_spec.rb:1: red in the first run, and green in a second run alone, so it is not stable: it passes",
+        "1 spec(s) failed in the first run and passed in a second run alone: spec/unstable_spec.rb:1",
+    ] {
+        assert!(text.contains(part), "{part}:\n{text}");
+    }
+    assert!(!text.contains("red at the head "), "{text}");
+    assert_eq!(
+        kinds(&answer),
+        [
+            ("precheck-specs".into(), "fail".into()),
+            ("precheck-specs".into(), "pass".into())
+        ]
+    );
+    assert_eq!(answer["checks"][0]["cause"], "flaky", "{answer}");
+}
+
+#[test]
+fn a_red_spec_that_fails_in_the_second_run_too_stays_red() {
+    let r = Repo::new();
+    r.write(&[
+        ("spec/unstable_spec.rb", UNSTABLE),
+        ("spec/new_spec.rb", "exit 1\n"),
+    ]);
+    let head = r.commit("work");
+    let table = json!({"specs": "sh bin/spec {files}"});
+    let answer = r.precheck(&head, table, json!({}));
+    let text = doc(&answer);
+    assert!(!ok(&answer), "{text}");
+    let detail = answer["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("1 spec(s) fail at the head: spec/new_spec.rb:1"),
+        "{detail}"
+    );
+    for part in [
+        "- spec/new_spec.rb:1: red at the head",
+        "- spec/unstable_spec.rb:1: red in the first run, and green in a second run alone",
+    ] {
+        assert!(text.contains(part), "{part}:\n{text}");
+    }
+    assert_eq!(
+        kinds(&answer),
+        [
+            ("precheck-specs".into(), "fail".into()),
+            ("precheck-specs".into(), "fail".into())
+        ]
+    );
+    assert_eq!(answer["checks"][0]["cause"], "code", "{answer}");
+}
+
+/// Runs the precheck with the parts that the executor gives as passed at this commit.
+fn precheck_after(r: &Repo, head: &str, table: &Value, passed: Value) -> Value {
+    r.t.job("precheck")
+        .config(r.t.config(json!({})))
+        .field("table", table.clone())
+        .field("clone", json!(r.clone.display().to_string()))
+        .field("base", json!(r.base))
+        .field("head", json!(head))
+        .field("passed", passed)
+        .run()
+        .json
+}
+
+/// How many times a command of the project ran: each run adds one line to a file next to the
+/// clone.
+fn runs(r: &Repo, file: &str) -> usize {
+    std::fs::read_to_string(r.t.path(file))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+#[test]
+fn the_specs_and_jest_that_passed_at_this_commit_in_an_earlier_run_do_not_run_again() {
+    let r = Repo::new();
+    r.write(&[
+        ("app/models/user.rb", "def name\n  :x\nend\n"),
+        // The spec and the jest command pass, and each one counts its runs.
+        ("spec/counted_spec.rb", "echo ran >> ../spec-runs\n"),
+        ("app/ui.js", "export const ui = 1;\n"),
+    ]);
+    let head = r.commit("work");
+    let table = json!({
+        "lint": ["sh bin/lint {files}"],
+        "specs": "sh bin/spec {files}",
+        "jest": {"run": "echo {files} >> ../jest-runs", "globs": ["**/*.js"]},
+    });
+    let counts = || (runs(&r, "spec-runs"), runs(&r, "jest-runs"));
+    let first = precheck_after(&r, &head, &table, json!([]));
+    assert!(ok(&first), "{first}");
+    assert_eq!(
+        kinds(&first),
+        [
+            ("precheck-lint".into(), "pass".into()),
+            ("precheck-specs".into(), "pass".into()),
+            ("precheck-jest".into(), "pass".into())
+        ]
+    );
+    assert_eq!(counts(), (1, 1));
+
+    // The executor gives the checks that passed at this commit. The specs and jest do not run
+    // again. The lint always runs: its result is also a result of the changed lines.
+    let passed: Vec<Value> = first["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| json!({"kind": c["kind"], "command": c["command"]}))
+        .collect();
+    let second = precheck_after(&r, &head, &table, json!(passed));
+    let text = doc(&second);
+    assert!(ok(&second), "{text}");
+    for line in [
+        "- specs: `sh bin/spec 'spec/counted_spec.rb'`: not run again, because it passed at this commit in an earlier run",
+        "- jest: `echo 'app/ui.js' >> ../jest-runs`: not run again, because it passed at this commit in an earlier run",
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
+    assert_eq!(kinds(&second), [("precheck-lint".into(), "pass".into())]);
+    assert_eq!(counts(), (1, 1), "each one ran one time only");
+
+    // A pass of a different command, such as with different files, is no pass of this one.
+    let other = json!([
+        {"kind": "precheck-specs", "command": "sh bin/spec 'spec/other_spec.rb'"},
+        {"kind": "precheck-jest", "command": "echo 'app/other.js' >> ../jest-runs"},
+    ]);
+    precheck_after(&r, &head, &table, other);
+    assert_eq!(counts(), (2, 2));
+}
+
+#[test]
+fn a_long_command_is_the_same_part_only_when_its_full_text_is_the_same() {
+    let r = Repo::new();
+    r.write(&[("spec/counted_spec.rb", "echo ran >> ../spec-runs\n")]);
+    let head = r.commit("work");
+    // Two commands of more than 500 characters that differ only in their last word.
+    let long =
+        |end: &str| json!({"specs": format!("sh bin/spec {{files}} # {} {end}", "x".repeat(600))});
+    let first = precheck_after(&r, &head, &long("one"), json!([]));
+    assert!(ok(&first), "{first}");
+    // The ledger keeps 500 characters of a command, so a longer one ends with a digest.
+    let command = first["checks"][0]["command"].as_str().unwrap();
+    assert!(command.chars().count() <= 500, "{command}");
+    assert!(command.contains(" [cut, sha256 "), "{command}");
+    let passed = json!([{"kind": "precheck-specs", "command": command}]);
+    precheck_after(&r, &head, &long("one"), passed.clone());
+    assert_eq!(
+        runs(&r, "spec-runs"),
+        1,
+        "the same command does not run again"
+    );
+    precheck_after(&r, &head, &long("two"), passed);
+    assert_eq!(
+        runs(&r, "spec-runs"),
+        2,
+        "a command with a different end runs"
+    );
+}
+
 #[test]
 fn the_cap_stops_the_specs_with_a_note_and_the_lint_as_a_hang() {
     let r = Repo::new();
@@ -295,6 +470,10 @@ fn the_cap_stops_the_specs_with_a_note_and_the_lint_as_a_hang() {
             .contains("with a note: unfinished"),
         "{answer}"
     );
+    // The specs hold, but they did not run to their end: the check keeps its cause, so that a
+    // later run at this commit runs them again.
+    assert_eq!(kinds(&answer), [("precheck-specs".into(), "pass".into())]);
+    assert_eq!(answer["checks"][0]["cause"], "infra", "{answer}");
 
     let mut table = cap;
     table["lint"] = json!(["sleep 30"]);

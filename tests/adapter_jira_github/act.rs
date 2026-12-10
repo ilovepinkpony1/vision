@@ -543,6 +543,28 @@ fn push_a_branch_without_the_key_needs_its_open_pull_request_with_the_key_in_the
 fn push_a_branch_that_moved_on_the_remote_is_never_forced() {
     let p = Push::new();
     assert_eq!(p.push(false, json!({}), &[]).state(), "confirmed");
+    let other = person_clone(&p);
+    let theirs = push_by_hand(&other, &[("x.txt", "x\n")], "someone else");
+    p.repos.write(&[("y.txt", "y\n")]);
+    let mine = p.repos.commit("mine");
+    // The call has no last_head: no push of Vision shows that nobody rewrote the branch.
+    let result = p.push(false, json!({}), &[("head", json!(mine))]);
+    assert_eq!(result.state(), "failed", "{result:?}");
+    assert!(has(&result, "never forces a push"));
+    assert!(
+        has(&result, "Vision never pushed this branch before"),
+        "{result:?}"
+    );
+    assert!(result.json.get("conflict").is_none(), "no agent merges it");
+    assert_eq!(
+        p.repos.remote_head(BRANCH).as_deref(),
+        Some(theirs.as_str())
+    );
+    assert_eq!(git(&["rev-parse", "HEAD"], &p.repos.clone), mine);
+}
+
+/// A clone of the remote on the branch of the ticket, as the checkout of a person.
+fn person_clone(p: &Push) -> std::path::PathBuf {
     let other = p.t.path("other");
     git(
         &[
@@ -555,17 +577,217 @@ fn push_a_branch_that_moved_on_the_remote_is_never_forced() {
         ],
         p.t.tmp.path(),
     );
-    std::fs::write(other.join("x.txt"), "x\n").unwrap();
-    git(&["add", "-A"], &other);
-    git(&["commit", "--quiet", "-m", "someone else"], &other);
-    git(&["push", "--quiet", "origin", BRANCH], &other);
-    let theirs = p.repos.remote_head(BRANCH);
+    other
+}
+
+/// A commit of the person in `dir` with `files`, and its push: a push by hand.
+fn push_by_hand(dir: &std::path::Path, files: &[(&str, &str)], message: &str) -> String {
+    for (name, text) in files {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    git(&["add", "-A"], dir);
+    git(&["commit", "--quiet", "-m", message], dir);
+    git(&["push", "--quiet", "origin", BRANCH], dir);
+    git(&["rev-parse", "HEAD"], dir)
+}
+
+#[test]
+fn push_a_branch_with_a_push_by_hand_gives_its_tip_to_the_agent_of_the_step() {
+    let p = Push::new();
+    let first = p.repos.head.clone();
+    assert_eq!(p.push(false, json!({}), &[]).state(), "confirmed");
+    let other = person_clone(&p);
+    let theirs = push_by_hand(&other, &[("x.txt", "x\n")], "someone else");
     p.repos.write(&[("y.txt", "y\n")]);
     let mine = p.repos.commit("mine");
-    let result = p.push(false, json!({}), &[("head", json!(mine))]);
+    let fields = [("head", json!(mine)), ("last_head", json!(first))];
+
+    // A change in the work tree keeps a plain failure, and nothing moves.
+    p.repos.write(&[("app.py", "changed\n")]);
+    let dirty = p.push(false, json!({}), &fields);
+    assert_eq!(dirty.state(), "failed", "{dirty:?}");
+    assert!(has(&dirty, "never forces a push"), "{dirty:?}");
+    assert!(
+        has(&dirty, "The work tree of the clone has 1 change(s)"),
+        "{dirty:?}"
+    );
+    assert!(dirty.json.get("conflict").is_none(), "{dirty:?}");
+    git(&["checkout", "--quiet", "--", "app.py"], &p.repos.clone);
+
+    let result = p.push(false, json!({}), &fields);
     assert_eq!(result.state(), "failed", "{result:?}");
+    assert_eq!(
+        result.json["conflict"], true,
+        "the agent of the step merges it"
+    );
+    assert!(
+        has(&result, "has 1 commit that the clone does not have"),
+        "{result:?}"
+    );
+    let reference = format!("refs/vision/push/{BRANCH}");
+    assert_eq!(
+        git(&["rev-parse", &reference], &p.repos.clone),
+        theirs,
+        "the tip waits in the clone, so the agent needs no network"
+    );
+    let doc = &result.json["documents"][0];
+    assert_eq!(doc["name"], "push-merge.md");
+    let text = doc["content"].as_str().unwrap();
+    for part in [
+        format!("git merge --no-ff {reference}"),
+        format!("The last head that Vision pushed: `{first}`"),
+        "someone else".to_string(),
+        "None, so git can probably merge with no conflict.".to_string(),
+        "- `x.txt`".to_string(),
+    ] {
+        assert!(text.contains(&part), "{part}: {text}");
+    }
+    // Nothing moved: the remote, the branch of the clone, and its work tree.
+    assert_eq!(
+        p.repos.remote_head(BRANCH).as_deref(),
+        Some(theirs.as_str())
+    );
+    assert_eq!(git(&["rev-parse", "HEAD"], &p.repos.clone), mine);
+    assert_eq!(git(&["status", "--porcelain"], &p.repos.clone), "");
+    // The fetch of the tip keeps the token off each command line and off the files of the clone.
+    for call in read_calls(&p.log) {
+        assert!(call.args.iter().any(|a| a == "core.hooksPath=/dev/null"));
+        assert!(
+            !call
+                .args
+                .iter()
+                .any(|a| a.contains("extraheader") || a.contains("Authorization")),
+            "{:?}",
+            call.args
+        );
+    }
+    assert_no_secret_in_files(&[&p.repos.clone, &p.repos.remote, &p.t.home, &p.t.scratch]);
+
+    // The agent merges the tip and commits, as the document says. The next push holds the tip,
+    // so it is a fast-forward, and no push has a `+` or a force.
+    git(
+        &["merge", "--quiet", "--no-ff", "--no-edit", &reference],
+        &p.repos.clone,
+    );
+    let merge = git(&["rev-parse", "HEAD"], &p.repos.clone);
+    let pushed = p.push(
+        false,
+        json!({}),
+        &[("head", json!(merge)), ("last_head", json!(first))],
+    );
+    assert_eq!(pushed.state(), "confirmed", "{pushed:?}");
+    assert_eq!(p.repos.remote_head(BRANCH).as_deref(), Some(merge.as_str()));
+    for call in read_calls(&p.log)
+        .iter()
+        .filter(|c| c.args.iter().any(|a| a == "push"))
+    {
+        assert_eq!(
+            call.args.last().unwrap(),
+            &format!("refs/heads/{BRANCH}:refs/heads/{BRANCH}")
+        );
+        assert!(!call.args.iter().any(|a| a.starts_with("--force")));
+    }
+}
+
+#[test]
+fn push_the_document_for_the_agent_names_the_files_that_both_sides_changed() {
+    let p = Push::new();
+    let first = p.repos.head.clone();
+    assert_eq!(p.push(false, json!({}), &[]).state(), "confirmed");
+    let other = person_clone(&p);
+    push_by_hand(
+        &other,
+        &[("app.py", "def add(a, b):\n    return b + a\n")],
+        "theirs",
+    );
+    p.repos
+        .write(&[("app.py", "def add(a, b):\n    return a + b + 0\n")]);
+    let mine = p.repos.commit("mine");
+    let result = p.push(
+        false,
+        json!({}),
+        &[("head", json!(mine)), ("last_head", json!(first))],
+    );
+    assert_eq!(result.json["conflict"], true, "{result:?}");
+    let text = result.json["documents"][0]["content"].as_str().unwrap();
+    let both = text
+        .split("## Files that both sides changed since the merge base")
+        .nth(1)
+        .unwrap();
+    assert!(both.trim_start().starts_with("- `app.py`"), "{text}");
+    assert_eq!(git(&["rev-parse", "HEAD"], &p.repos.clone), mine);
+}
+
+#[test]
+fn push_a_branch_that_someone_rewrote_never_goes_to_the_agent() {
+    let p = Push::new();
+    let first = p.repos.head.clone();
+    assert_eq!(p.push(false, json!({}), &[]).state(), "confirmed");
+    // The person drops the commit of Vision and forces a new history.
+    let other = person_clone(&p);
+    git(&["reset", "--quiet", "--hard", &p.repos.base], &other);
+    std::fs::write(other.join("x.txt"), "x\n").unwrap();
+    git(&["add", "-A"], &other);
+    git(&["commit", "--quiet", "-m", "rewritten"], &other);
+    git(&["push", "--quiet", "--force", "origin", BRANCH], &other);
+    let rewritten = git(&["rev-parse", "HEAD"], &other);
+    p.repos.write(&[("y.txt", "y\n")]);
+    let mine = p.repos.commit("mine");
+    let result = p.push(
+        false,
+        json!({}),
+        &[("head", json!(mine)), ("last_head", json!(first))],
+    );
+    assert_eq!(result.state(), "failed", "{result:?}");
+    assert!(result.json.get("conflict").is_none(), "no agent merges it");
     assert!(has(&result, "never forces a push"));
-    assert_eq!(p.repos.remote_head(BRANCH), theirs);
+    assert!(
+        has(
+            &result,
+            &format!(
+                "does not hold {}, the last head that Vision pushed, so someone rewrote it",
+                &first[..12]
+            )
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        p.repos.remote_head(BRANCH).as_deref(),
+        Some(rewritten.as_str())
+    );
+    assert_eq!(git(&["rev-parse", "HEAD"], &p.repos.clone), mine);
+}
+
+#[test]
+fn push_with_no_commit_of_its_own_moves_the_clone_forward_and_the_reconcile_finds_it() {
+    let p = Push::new();
+    let first = p.repos.head.clone();
+    assert_eq!(p.push(false, json!({}), &[]).state(), "confirmed");
+    let other = person_clone(&p);
+    let theirs = push_by_hand(&other, &[("x.txt", "x\n")], "someone else");
+    let result = p.push(false, json!({}), &[("last_head", json!(first))]);
+    assert_eq!(result.state(), "confirmed", "{result:?}");
+    assert_eq!(result.json["set"], json!({"head": theirs}));
+    assert_eq!(git(&["rev-parse", "HEAD"], &p.repos.clone), theirs);
+    assert_eq!(
+        p.repos.remote_head(BRANCH).as_deref(),
+        Some(theirs.as_str())
+    );
+    assert_eq!(
+        git(&["log", "--merges", "--format=%H"], &p.repos.clone),
+        "",
+        "no merge commit"
+    );
+    // An executor that stopped during the call asks again with reconcile, with the head of the
+    // first call: the clone is at the tip, and the tip holds that head.
+    let again = p.push(true, json!({}), &[("head", json!(first))]);
+    assert_eq!(again.state(), "confirmed", "{again:?}");
+    assert_eq!(again.json["set"], json!({"head": theirs}));
+    // A clone at another commit is no proof.
+    git(&["reset", "--quiet", "--hard", &first], &p.repos.clone);
+    let back = p.push(true, json!({}), &[("head", json!(first))]);
+    assert_eq!(back.state(), "failed", "{back:?}");
+    assert!(has(&back, "the push did not happen"), "{back:?}");
 }
 
 #[test]
@@ -1843,6 +2065,9 @@ fn deploy_merge_refuses_no_merge_a_marker_a_change_with_no_conflict_and_a_branch
         has(&none, "no merge waits in .vision/merge/staging"),
         "{none:?}"
     );
+    // A move of the branch takes the merge folder away, so a merge that is gone is a moved
+    // branch too: the step of `moved` starts the merge again.
+    assert_eq!(none.json["moved"], json!(true), "{none:?}");
     c.call("deploy");
     let marked = std::fs::read_to_string(c.folder().join("app.py")).unwrap();
     // Merger left the markers in the file of the list: nothing is staged or committed.
@@ -1852,6 +2077,7 @@ fn deploy_merge_refuses_no_merge_a_marker_a_change_with_no_conflict_and_a_branch
         has(&open, "still holds a conflict marker at app.py:"),
         "{open:?}"
     );
+    assert_eq!(open.json.get("moved"), None, "{open:?}");
     assert_eq!(git(&["rev-parse", "MERGE_HEAD"], &c.folder()), c.repos.head);
     assert_eq!(git(&["rev-parse", "HEAD"], &c.folder()), c.tip);
     // Merger resolved the file, but it also changed a file with no conflict.
@@ -1893,6 +2119,7 @@ fn deploy_merge_refuses_no_merge_a_marker_a_change_with_no_conflict_and_a_branch
     let result = c.call("deploy.merge");
     assert_eq!(result.state(), "failed", "{result:?}");
     assert!(has(&result, "staging moved from"), "{result:?}");
+    assert_eq!(result.json["moved"], json!(true), "{result:?}");
     assert_eq!(
         c.repos.remote_head("staging").as_deref(),
         Some(other.as_str())
@@ -2192,6 +2419,9 @@ fn deploy_fix_refuses_no_folder_no_change_a_marker_a_branch_that_moved_and_the_b
         has(&none, "no fix waits in .vision/fix/staging"),
         "{none:?}"
     );
+    // A move of the branch takes the fix folder away, so a fix that is gone is a moved branch
+    // too: the step of `moved` lets the fix start again.
+    assert_eq!(none.json["moved"], json!(true), "{none:?}");
 
     assert_eq!(f.job(json!([])).code, 0);
     let same = f.fix("test: fix");
@@ -2200,6 +2430,7 @@ fn deploy_fix_refuses_no_folder_no_change_a_marker_a_branch_that_moved_and_the_b
         has(&same, "has no change, so nothing goes to staging"),
         "{same:?}"
     );
+    assert_eq!(same.json.get("moved"), None, "{same:?}");
 
     f.edit(
         "test_mul.py",
@@ -2234,6 +2465,7 @@ fn deploy_fix_refuses_no_folder_no_change_a_marker_a_branch_that_moved_and_the_b
     let moved = f.fix("test: fix");
     assert_eq!(moved.state(), "failed", "{moved:?}");
     assert!(has(&moved, "staging moved from"), "{moved:?}");
+    assert_eq!(moved.json["moved"], json!(true), "{moved:?}");
     assert_eq!(
         f.repos.remote_head("staging").as_deref(),
         Some(moved_to.as_str())

@@ -90,7 +90,6 @@ fn read_local(
     proposals: Vec<Need>,
     wall: OffsetDateTime,
 ) -> anyhow::Result<Local> {
-    let config = ctx.config()?;
     let needs = crate::snapshot::collect_needs_with(ctx, ledger, proposals)?;
     let rows = ledger.tickets()?;
     let running = crate::turn::running_turns(ctx, ledger)?;
@@ -140,7 +139,7 @@ fn read_local(
     let resets = [reset(Window::FiveHour)?, reset(Window::SevenDay)?];
     Ok(Local {
         off: ctx.paths.off().exists(),
-        limits: LimitsView::new(&config.limits, ledger.latest_limits()?),
+        limits: LimitsView::new(ledger.latest_limits()?),
         needs,
         tickets,
         turns: running.len(),

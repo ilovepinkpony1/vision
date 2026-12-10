@@ -1,19 +1,17 @@
 //! The journal of the turns (section 16): one Markdown entry for each turn of a ticket, the
-//! index of the entries in MemPalace, the search for a work turn and for the person, and the
-//! archive of the turn folders in an object store.
+//! search for a work turn and for the person, and the archive of the turn folders in an object
+//! store.
 //!
-//! The entry files are the source of truth. MemPalace is only an index over them, and it is
-//! never required: when it is off or does not answer, the search reads the files, and a later
-//! tick or `vision journal reindex` files what waits. The archive is off until the person names
-//! a local folder or a bucket.
+//! The entry files are the source of truth, and the raw layer of the wiki of the agents
+//! (section 17): the Librarian files what each entry learned and decided into the pages of the
+//! wiki. The search reads the files. The archive is off until the person names a local folder
+//! or a bucket.
 //!
 //! - [`tick`] is the hook at the end of each tick: it writes the entries of the turns that
-//!   ended, files the entries that wait for the index, and runs the upload of the archive at
-//!   most once an hour.
+//!   ended, and runs the upload of the archive at most once an hour.
 //! - [`write_entry`] writes the entry of one turn. A second run for the same turn writes the
 //!   same file.
-//! - [`search`] finds entries for a text, and [`search::related_for`] gives `related.md` of a
-//!   work turn.
+//! - [`search`] finds entries for a text.
 //! - [`sessions`] archives the session files of Claude Code of the person and writes a summary
 //!   of each session to `session-journal/`, which no work turn reads.
 
@@ -21,8 +19,6 @@ pub mod archive;
 mod commands;
 pub mod entry;
 pub mod errors;
-pub mod index;
-pub mod mcp;
 pub mod search;
 pub mod sessions;
 
@@ -47,9 +43,6 @@ use crate::util::{git, ids, time};
 /// The tick writes the entries of the turns that ended in this many days. `vision journal
 /// rebuild` writes the older ones.
 pub const RECENT_DAYS: i64 = 7;
-/// The most entries that one tick files in MemPalace. `vision journal reindex` files the rest
-/// at once.
-pub const INDEX_PER_TICK: usize = 20;
 
 /// What a write of one entry did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,44 +64,10 @@ pub fn tick(pass: &mut Pass) {
             "journal: the entries wait for the next tick: {e:#}"
         ));
     }
-    let mut answers = true;
-    match index::file_waiting(ctx, &pass.ledger, Some(INDEX_PER_TICK)) {
-        Ok(report) => {
-            if let Some(why) = &report.error {
-                answers = false;
-                // One line for each tick, however many entries wait.
-                ctx.log(&format!(
-                    "journal: {} entr(y/ies) wait for the index, because MemPalace does not answer: {why}",
-                    report.waiting
-                ));
-            }
-        }
-        Err(e) => ctx.log(&format!(
-            "journal: the index waits for the next tick: {e:#}"
-        )),
-    }
     if let Err(e) = archive::tick(ctx, &pass.ledger, pass.now) {
         ctx.log(&format!(
             "archive: the upload waits for the next run: {e:#}"
         ));
-    }
-    // The summaries of the sessions go after the archive run, which writes them. They wait
-    // when MemPalace did not answer in this tick, so that a dead server costs one time limit,
-    // not two.
-    if answers && ctx.config().is_ok_and(|c| c.sessions.enabled) {
-        match sessions::file_waiting(ctx, &pass.ledger, Some(INDEX_PER_TICK)) {
-            Ok(report) => {
-                if let Some(why) = &report.error {
-                    ctx.log(&format!(
-                        "sessions: {} summar(y/ies) wait for the index, because MemPalace does not answer: {why}",
-                        report.waiting
-                    ));
-                }
-            }
-            Err(e) => ctx.log(&format!(
-                "sessions: the index waits for the next tick: {e:#}"
-            )),
-        }
     }
 }
 
@@ -227,12 +186,14 @@ pub fn write_entry(
     let text =
         crate::executor::gates::mask_token_forms(&inputs.secrets()?.mask(&entry::render(&built)));
     let hash = ids::sha256_hex(text.as_bytes());
+    let wiki_hash = ids::sha256_hex(entry::filed_part(&text).as_bytes());
     let relative = relative_path(&key, &id);
     let now = time::now_rfc3339();
+    let old = read_optional(&path)?;
     let same_text = existing
         .as_ref()
         .is_some_and(|e| e.hash.as_deref() == Some(hash.as_str()))
-        && read_optional(&path)?.as_deref() == Some(text.as_str());
+        && old.as_deref() == Some(text.as_str());
     if same_text {
         ledger.set_entry_signature(&row.id, &signature)?;
         return Ok(Written::Unchanged);
@@ -246,10 +207,23 @@ pub fn write_entry(
         ticket: &row.ticket,
         path: &relative,
         hash: &hash,
+        wiki_hash: &wiki_hash,
         signature: &signature,
         head: head.as_deref(),
         written: &now,
     })?;
+    // A row of a write before migration 9 has no wiki_hash, and its filed_hash is the hash of
+    // the whole text. When the wiki got the text that this write replaces, and the parts that
+    // the Librarian files did not change, the wiki still holds the entry.
+    if let (Some(e), Some(old)) = (&existing, &old) {
+        let filed_whole = e.wiki_hash.is_none()
+            && e.filed_hash.is_some()
+            && e.filed_hash == e.hash
+            && e.hash.as_deref() == Some(ids::sha256_hex(old.as_bytes()).as_str());
+        if filed_whole && ids::sha256_hex(entry::filed_part(old).as_bytes()) == wiki_hash {
+            ledger.set_entry_filed(&row.id, &wiki_hash, e.filed.as_deref().unwrap_or(&now))?;
+        }
+    }
     Ok(Written::Written)
 }
 

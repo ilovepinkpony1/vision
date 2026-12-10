@@ -111,6 +111,7 @@ pub fn card_place(card: &Card) -> String {
         Card::Retry(c) => format!("retry {} {}", c.key, c.step),
         Card::Open(c) => format!("open {}", c.key),
         Card::Opened(c) => format!("opened {}", c.key),
+        Card::RetryAll(c) => format!("retry all {}", c.key),
     }
 }
 

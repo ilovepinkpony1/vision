@@ -1,7 +1,7 @@
 //! The `sessions` table (section 16): one row for each session file of Claude Code that the
-//! archive knows. It keeps what the archive holds of the file, the summary of a session, and
-//! what the index of MemPalace holds of the summary, so that a later run does only the work
-//! that waits.
+//! archive knows. It keeps what the archive holds of the file and the summary of a session, so
+//! that a later run does only the work that waits. The columns `filed_hash` and `filed` held
+//! the index of MemPalace, which Vision no longer has. They stay in the table, unread.
 
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension, Row};
@@ -35,9 +35,6 @@ pub struct SessionRow {
     pub summary_hash: Option<String>,
     /// The content hash that the summary was built from.
     pub summary_of: Option<String>,
-    /// The hash of the summary text that MemPalace holds.
-    pub filed_hash: Option<String>,
-    pub filed: Option<String>,
 }
 
 impl SessionRow {
@@ -46,15 +43,10 @@ impl SessionRow {
     pub fn summary_waits(&self) -> bool {
         self.main && self.archived.is_some() && self.summary_of != self.hash
     }
-
-    /// True when the summary waits for the index.
-    pub fn waits_for_index(&self) -> bool {
-        self.summary_hash.is_some() && self.filed_hash != self.summary_hash
-    }
 }
 
 const COLUMNS: &str = "path, project, session, main, hash, size, mtime, key, archived, \
-     archive_bytes, entry, summary_hash, summary_of, filed_hash, filed";
+     archive_bytes, entry, summary_hash, summary_of";
 
 fn session_row(row: &Row<'_>) -> rusqlite::Result<SessionRow> {
     Ok(SessionRow {
@@ -71,8 +63,6 @@ fn session_row(row: &Row<'_>) -> rusqlite::Result<SessionRow> {
         entry: row.get(10)?,
         summary_hash: row.get(11)?,
         summary_of: row.get(12)?,
-        filed_hash: row.get(13)?,
-        filed: row.get(14)?,
     })
 }
 
@@ -114,24 +104,13 @@ impl Ledger {
         )
     }
 
-    /// The rows whose summary waits for the index, by path.
-    pub fn session_rows_to_index(&self) -> Result<Vec<SessionRow>> {
-        self.session_query(
-            &format!(
-                "SELECT {COLUMNS} FROM sessions WHERE summary_hash IS NOT NULL
-                 AND (filed_hash IS NULL OR filed_hash <> summary_hash) ORDER BY path"
-            ),
-            [],
-        )
-    }
-
     fn session_query<P: rusqlite::Params>(&self, sql: &str, args: P) -> Result<Vec<SessionRow>> {
         let mut stmt = self.conn().prepare(sql)?;
         let rows = stmt.query_map(args, session_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Records a confirmed copy. The columns of the summary and of the index stay.
+    /// Records a confirmed copy. The columns of the summary stay.
     pub fn record_session_archived(&self, copy: &SessionArchived<'_>) -> Result<()> {
         self.conn().execute(
             "INSERT INTO sessions (path, project, session, main, hash, size, mtime, key, archived,
@@ -179,15 +158,6 @@ impl Ledger {
         )?;
         Ok(())
     }
-
-    /// Records that MemPalace holds the summary text with this hash.
-    pub fn set_session_filed(&self, path: &str, hash: &str, at: &str) -> Result<()> {
-        self.conn().execute(
-            "UPDATE sessions SET filed_hash = ?2, filed = ?3 WHERE path = ?1",
-            params![path, hash, at],
-        )?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -195,7 +165,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_copy_keeps_the_summary_and_the_index_until_they_change() {
+    fn a_copy_keeps_the_summary_until_it_changes() {
         let ledger = Ledger::open_in_memory().unwrap();
         let copy = SessionArchived {
             path: "-p/s1.jsonl",
@@ -212,18 +182,12 @@ mod tests {
         ledger.record_session_archived(&copy).unwrap();
         let row = ledger.session_row("-p/s1.jsonl").unwrap().unwrap();
         assert!(row.summary_waits());
-        assert!(!row.waits_for_index());
         ledger
             .set_session_summary("-p/s1.jsonl", "session-journal/-p/s1.md", "t1", "h1")
             .unwrap();
         let row = ledger.session_row("-p/s1.jsonl").unwrap().unwrap();
         assert!(!row.summary_waits());
-        assert!(row.waits_for_index());
-        assert_eq!(ledger.session_rows_to_index().unwrap(), [row]);
-        ledger
-            .set_session_filed("-p/s1.jsonl", "t1", "2026-11-16T14:31:00Z")
-            .unwrap();
-        assert!(ledger.session_rows_to_index().unwrap().is_empty());
+        assert_eq!(row.summary_hash.as_deref(), Some("t1"));
 
         // A file that grew: a new copy, and the summary waits again.
         ledger
@@ -235,7 +199,7 @@ mod tests {
             .unwrap();
         let row = ledger.session_row("-p/s1.jsonl").unwrap().unwrap();
         assert!(row.summary_waits());
-        assert_eq!(row.filed_hash.as_deref(), Some("t1"));
+        assert_eq!(row.summary_hash.as_deref(), Some("t1"));
         ledger.set_session_mtime("-p/s1.jsonl", 9).unwrap();
         assert_eq!(
             ledger.session_row("-p/s1.jsonl").unwrap().unwrap().mtime,

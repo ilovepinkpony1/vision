@@ -87,6 +87,7 @@ pub fn update(app: &mut App, msg: Msg) -> Vec<Effect> {
             }
         }
         Msg::Discussed { key, result } => needs::discussed(app, &key, &result),
+        Msg::Unblocked(result) => needs::unblocked(app, &result),
         Msg::ReviewEnded { proposal, result } => {
             app.dirty = true;
             chain::on_review_ended(app, &proposal, &result, &mut fx);

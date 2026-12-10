@@ -27,7 +27,7 @@ use crate::exit::Stop;
 use crate::ledger::questions::HumanRow;
 use crate::ledger::{Event, EventRow, Ledger, TicketRow};
 use crate::lock::TickLock;
-use crate::paths::TicketKey;
+use crate::paths::{TicketKey, TurnId};
 use crate::util::fs::atomic_write;
 use crate::util::{git, time};
 
@@ -1451,29 +1451,74 @@ pub fn retry(ctx: &Ctx, key: &TicketKey, to: Option<&str>, new_branch: bool) -> 
             }
         }
     }
+    // The turns of the visit that stopped, for a turn step with one agent. The last one says how
+    // the visit stopped.
+    let visit_rows = match &step.kind {
+        StepKind::Turn(turn) if turn.team.is_empty() && !paused && visit.step == step.id => {
+            visit_turns(&ledger, key, &step.id, visit.turns)?
+        }
+        _ => Vec::new(),
+    };
+    let last = visit_rows.last().cloned();
+    let last_end = last.as_ref().and_then(|t| t.end_fact.clone());
     let held = match &step.kind {
         StepKind::Turn(turn) if !turn.team.is_empty() => {
             !paused && turn.team.iter().all(|m| team_held.contains(&m.agent))
         }
-        StepKind::Turn(_) => {
-            !paused
-                && visit.step == step.id
-                && visit_turns(&ledger, key, &step.id, visit.turns)?
-                    .last()
-                    .is_some_and(|t| t.end_fact.as_deref() == Some("held"))
-        }
+        StepKind::Turn(_) => last_end.as_deref() == Some("held"),
         _ => false,
     };
+    // A turn that stopped with no result, such as at an API error or an expired login, left its
+    // work in the clone: commits, and changes that no commit holds. The retry goes on with that
+    // visit. The `before` entries that it passed do not run again on that work, because a job
+    // such as a merge of the base refuses a clone with changes. The visit keeps its base, so
+    // that the end fact `commits` counts the commits of that turn. The new turn resumes its
+    // session.
+    let stopped = last.filter(|t| t.status.as_deref() == Some("failed") && t.end_fact.is_none());
     let now = time::now_rfc3339();
     let mut new_visit = None;
     if !held {
         let ids = ledger.step_turn_ids(key.as_str(), &step.id)?;
         let turns = u32::try_from(ids.len())?;
-        let head = ticket.clone_dir().ok().and_then(|c| head_of(&c).ok());
+        // A job runs last of the end facts. So when only a job failed, the turn held the others,
+        // and its commits are the work of the step. The new visit keeps the base of the old one,
+        // so that the end fact `commits` still counts them: a job that failed on its environment
+        // must not ask the next turn for one more commit. A turn that stopped keeps it too.
+        let keeps_base = stopped.is_some()
+            || last_end
+                .as_deref()
+                .is_some_and(|e| e.starts_with("failed:job:"));
+        // A ticket that gave its slot while it waited has the head of the clone in its row.
+        let base = match (keeps_base, &visit.base) {
+            (true, Some(base)) => Some(base.clone()),
+            _ => ticket
+                .clone_dir()
+                .ok()
+                .and_then(|c| head_of(&c).ok())
+                .or_else(|| ticket.row.head.clone()),
+        };
         let mut next = ticket
             .counts
-            .enter(&step, "retry", &now, turns, head, false);
+            .enter(&step, "retry", &now, turns, base, false);
         next.team_held = team_held.clone();
+        if stopped.is_some() {
+            next.before_done = visit.before_done.clone();
+        }
+        // Each turn row has the session id of its plan, also when the session never started,
+        // such as in a pane that waited at a dialog. Such a session has nothing to resume, so
+        // the new turn then starts a new session. A turn of the visit started the session when
+        // its stream has the init event.
+        let session = stopped
+            .as_ref()
+            .and_then(|t| t.session.clone())
+            .filter(|s| !s.is_empty())
+            .filter(|s| {
+                visit_rows
+                    .iter()
+                    .filter(|t| t.session.as_deref() == Some(s.as_str()))
+                    .filter_map(|t| TurnId::parse(&t.id).ok())
+                    .any(|id| crate::turn::session_started(ctx, key, &id))
+            });
         if matches!(step.kind, StepKind::Turn(_)) {
             if paused {
                 let mut session = None;
@@ -1487,6 +1532,11 @@ pub fn retry(ctx: &Ctx, key: &TicketKey, to: Option<&str>, new_branch: bool) -> 
                 }
                 next.message = Some(BY_HAND.to_string());
                 next.resume = session;
+            } else if let (Some(session), Some(reason)) = (&session, &cleared.reason) {
+                next.message = Some(format!(
+                    "Your last turn of this step stopped with no result: {reason}. The person ran `vision retry`, and this turn resumes your session. Your work of that turn is in the clone. Read the state of the clone first, then finish the step."
+                ));
+                next.resume = Some(session.clone());
             } else if let Some(reason) = &cleared.reason {
                 next.message = Some(format!(
                     "This step starts again after it stopped: {reason}. The person ran `vision retry`. Read the state of the clone first, then do the step."
@@ -1562,6 +1612,10 @@ pub fn retry(ctx: &Ctx, key: &TicketKey, to: Option<&str>, new_branch: bool) -> 
         );
     } else if paused && new_visit.as_ref().is_some_and(|v| v.resume.is_some()) {
         text.push_str(". The next turn resumes the session that you worked in");
+    } else if new_visit.as_ref().is_some_and(|v| v.resume.is_some()) {
+        text.push_str(
+            ". The next turn resumes the session of the turn that stopped, on the work in the clone",
+        );
     } else {
         text.push_str(". The next tick enters the step again");
     }
@@ -1876,10 +1930,15 @@ pub fn event_entry(e: &EventRow) -> Option<LogEntry> {
             field("to")
         ),
         "slot" if detail.get("gave").is_some() => format!(
-            "{} gave the clone {} to {}: the ticket waits in the background at the step {}",
+            "{} gave the clone {} to {}: {} at the step {}",
             e.actor,
             field("gave"),
             field("to"),
+            if detail.get("waits_for_you").and_then(Value::as_bool) == Some(true) {
+                "the ticket waits for you"
+            } else {
+                "the ticket waits in the background"
+            },
             field("step")
         ),
         "slot" => format!(

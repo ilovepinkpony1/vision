@@ -20,8 +20,14 @@ Environment:
 Exit codes: 0 done, 1 error, 2 a gate refused, 3 not built yet.";
 
 /// Takes a ticket from a tracker to a pull request that is ready to merge.
+// The version of a release build names its commit, such as `0.1.0 (04868cd, dirty)`: build.rs.
 #[derive(Debug, Parser)]
-#[command(name = "vision", version, arg_required_else_help = true, after_help = AFTER_HELP)]
+#[command(
+    name = "vision",
+    version = env!("VISION_VERSION"),
+    arg_required_else_help = true,
+    after_help = AFTER_HELP
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
@@ -94,6 +100,15 @@ pub enum Command {
         herdr: bool,
     },
 
+    /// Open your own Claude Code session about each ticket that waits, with a brief: it finds
+    /// each cause, unblocks the tickets, and changes Vision so that the cause does not come back
+    #[command(display_order = 18)]
+    Unblock {
+        /// Only open it in a tab of Herdr.app, and fail when [herdr] is not enabled
+        #[arg(long)]
+        herdr: bool,
+    },
+
     #[command(flatten)]
     Questions(QuestionsCommand),
 
@@ -133,7 +148,7 @@ pub enum Command {
     #[command(display_order = 34, long_about = APP_TOKEN_ABOUT, args_override_self = true)]
     AppToken(AppTokenArgs),
 
-    /// Search and show the journal of the turns, or file it in MemPalace again
+    /// Search and show the journal of the turns
     #[command(display_order = 35, subcommand)]
     Journal(JournalCommand),
 
@@ -145,6 +160,10 @@ pub enum Command {
     /// Archive, search, and fetch the sessions of Claude Code of the person
     #[command(display_order = 37, subcommand)]
     Sessions(SessionsCommand),
+
+    /// Search and test the wiki of the agents, or start a run of the Librarian
+    #[command(display_order = 38, subcommand)]
+    Wiki(WikiCommand),
 
     /// Run one call of a built-in adapter: JSON on standard input, JSON on standard output
     #[command(hide = true)]
@@ -727,7 +746,7 @@ pub enum ModelCommand {
 /// `vision journal ...` (section 16).
 #[derive(Debug, Subcommand)]
 pub enum JournalCommand {
-    /// Search the journal: MemPalace when the index is on, else the entry files
+    /// Search the entry files of the journal
     Search {
         /// The text to search for, such as an error text or a path
         text: String,
@@ -745,15 +764,31 @@ pub enum JournalCommand {
         id: String,
     },
 
-    /// File each entry that MemPalace lacks
-    Reindex {
-        /// File each entry again, also the ones that MemPalace already holds
+    /// Write the entries again from the turn folders that still exist
+    Rebuild,
+}
+
+/// `vision wiki ...` (section 17).
+#[derive(Debug, Subcommand)]
+pub enum WikiCommand {
+    /// Start a run of the Librarian now, with the journal entries and the notes that wait
+    File {
+        /// Mark each journal entry as waiting, so that the tick files the whole journal again
         #[arg(long)]
         all: bool,
     },
 
-    /// Write the entries again from the turn folders that still exist
-    Rebuild,
+    /// Test the pages of the wiki
+    Lint,
+
+    /// Search the pages of the wiki
+    Search {
+        /// The text to search for, such as an error text or a path
+        text: String,
+        /// The most pages to show (default 10)
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+    },
 }
 
 /// `vision archive [--dry-run]`, or one of its subcommands (section 16).
@@ -804,7 +839,7 @@ pub enum SessionsCommand {
         dry_run: bool,
     },
 
-    /// Search the summaries of the sessions: MemPalace when the index is on, else the files
+    /// Search the summary files of the sessions
     Search {
         /// The text to search for, such as a path, an error text, or a commit
         text: String,
@@ -987,9 +1022,11 @@ mod tests {
                 "3",
             ],
             &["journal", "show", "20261116T143000Z-DEMO-12-build-1"],
-            &["journal", "reindex"],
-            &["journal", "reindex", "--all"],
             &["journal", "rebuild"],
+            &["wiki", "file"],
+            &["wiki", "file", "--all"],
+            &["wiki", "lint"],
+            &["wiki", "search", "ENOENT"],
             &["archive"],
             &["archive", "--dry-run"],
             &["archive", "fetch", "20261116T143000Z-DEMO-12-build-1"],

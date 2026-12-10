@@ -34,7 +34,7 @@ impl Ledger {
     fn latest_reading(&self, column: &str) -> Result<Option<LimitReading>> {
         // `column` is one of two fixed names, never input.
         // A reading that is past its reset time tells nothing about the window of today,
-        // so the view ignores it, as the limit gate of a new turn does.
+        // so the view ignores it.
         let sql = format!(
             "SELECT {column}, coalesce(ended, started, ''), id FROM turns WHERE {column} IS NOT NULL
              AND ({column}_resets IS NULL

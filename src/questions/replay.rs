@@ -215,6 +215,7 @@ pub fn replay_start(
         asking: Value::Null,
         documents: Vec::new(),
         memory: copy.clone(),
+        wiki: None,
     };
     let mut request = judge::request(config, &input)?;
     request.model = options.model.clone();

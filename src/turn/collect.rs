@@ -325,6 +325,12 @@ fn no_retry(
     None
 }
 
+/// True when the session of a turn started: its stream has the init event. A session that
+/// never started, such as one in a pane that waited at a dialog, has nothing to resume.
+pub fn session_started(ctx: &Ctx, key: &TicketKey, id: &TurnId) -> bool {
+    stream::summarize(&ctx.paths.turn(key, id).stream).is_ok_and(|summary| summary.init_seen)
+}
+
 /// The end of a turn whose supervisor holds no lock. The supervisor writes its end before it
 /// lets its lock go, so a supervisor that ended between the first read of `turn.json` and the
 /// test of the lock left its end there: a second read finds it. Only with no end there did

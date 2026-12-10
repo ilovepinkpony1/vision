@@ -15,9 +15,9 @@
  ○ ready                   │ 14:05:30 turn  the turn of builder ended: i… │ CI                    -
    ↓ 10 more               │ 14:05:31 step  moves from plan to plan-ready │ PR                    -
                            │ 14:20:00 you   approved the plan             │ LIMITS
- TEAM                      │ 14:20:01 step  moves from plan-ready to bui… │ 5h ━━━━━━━━━━ 31% of 60
+ TEAM                      │ 14:20:01 step  moves from plan-ready to bui… │ 5h ━━━━━━━━━━       31%
  ✓ scout     fable-5-2 high│ 14:24:00 turn  builder starts a turn at the… │    resets at 18:00
- ● builder   opus-5-5 xhigh│ 14:24:20 says  The export writes each row by │ 7d ━━━━━━━━━━ 71% of 85
+ ● builder   opus-5-5 xhigh│ 14:24:20 says  The export writes each row by │ 7d ━━━━━━━━━━       71%
  · reviewer  opus-5-5 max  │                hand. I add a CSV writer and  │ ENGINE
  · tester    opus-5-5 high │                keep the order of the columns │ ● on   last pass 2s ago
  · shepherd  opus-5-5 high │                that the plan names.          │

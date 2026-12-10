@@ -1,14 +1,14 @@
 //! The state of a ticket in the words of the app: one pure function from the facts of a ticket
-//! (its step, the turns that run, its flags, its needs, the record of what a pass runs, the
-//! facts of a wait, and the limits) to the kind of the state, a tone, a short line for Home,
-//! and the lines of the panel NOW of the live view.
+//! (its step, the turns that run, its flags, its needs, the record of what a pass runs, and the
+//! facts of a wait) to the kind of the state, a tone, a short line for Home, and the lines of
+//! the panel NOW of the live view.
 //!
 //! The texts name the keys of the app, never a command, and never a word of the code. The
 //! status view of the command line keeps its own line.
 
 use time::OffsetDateTime;
 
-use super::text::count;
+use super::text::{count, join_and};
 use crate::pipeline::facts::{EntryState, StateFacts, WaitFacts};
 use crate::pipeline::state::{NEEDS_YOU, PAUSED, STOPPED, WAITS_FOR_LIMIT, WAITS_FOR_SLOT};
 use crate::pipeline::TicketView;
@@ -83,6 +83,9 @@ pub struct Input<'a> {
     pub wall: OffsetDateTime,
     /// The offset of the local time from UTC, in seconds.
     pub offset_seconds: i32,
+    /// The other tickets in progress that a rule stopped for the same reason as this one
+    /// ([`super::model::App::same_reason`]).
+    pub same: &'a [String],
 }
 
 /// The state in words.
@@ -100,6 +103,9 @@ pub struct Now {
     pub agent: Option<String>,
     /// The key that acts on this state, and its label.
     pub key: Option<(&'static str, &'static str)>,
+    /// A second key and its label, such as `R`, which retries each ticket that a rule stopped
+    /// for the same reason.
+    pub also: Option<(&'static str, String)>,
     /// The seconds since the work of this state started, while it runs.
     pub seconds: Option<i64>,
     /// True while a pass runs or waits, so that a spinner moves.
@@ -119,6 +125,7 @@ impl Now {
             lines,
             agent: None,
             key: None,
+            also: None,
             seconds: None,
             spinner: false,
             ready: false,
@@ -259,7 +266,7 @@ pub fn now(input: &Input) -> Now {
         return now;
     }
     if has_flag(WAITS_FOR_LIMIT) {
-        return limit(input);
+        return limit();
     }
     if has_flag(WAITS_FOR_SLOT) {
         return slot(input);
@@ -340,6 +347,16 @@ fn needs(input: &Input, step: &str) -> Option<Now> {
     let flag = view.flags.iter().find(|f| f.flag == NEEDS_YOU);
     // A flag that the mode shadow or hold set: the first write of a verb waits.
     let first = flag.and(input.facts.first_write.as_deref());
+    // The plain text of the Explainer for a rule, while it holds for its reason.
+    let explained = flag
+        .and(input.facts.explained.as_ref())
+        .filter(|_| first.is_none());
+    // The other tickets that a rule stopped for the same reason. A first write is no rule.
+    let same: &[String] = if first.is_none() && flag.is_some() {
+        input.same
+    } else {
+        &[]
+    };
     let mut parts = Vec::new();
     if cards > 0 {
         parts.push(count(cards, "question"));
@@ -352,13 +369,20 @@ fn needs(input: &Input, step: &str) -> Option<Now> {
     }
     match (first, flag) {
         (Some(verb), _) => parts.push(format!("the first write {verb}")),
-        (None, Some(flag)) => parts.push(cut_words(&flag.reason, 60)),
+        (None, Some(flag)) => parts.push(match explained {
+            Some(explained) => explained.headline.clone(),
+            None => cut_words(&flag.reason, 60),
+        }),
         (None, None) => {}
     }
     if parts.is_empty() {
         return None;
     }
-    let short = format!("needs you: {}", parts.join(", "));
+    let short = match same.len() {
+        0 => format!("needs you: {}", parts.join(", ")),
+        n => format!("needs you · same reason as {n} more: {}", parts.join(", ")),
+    };
+    let mut also = None;
     let (title, lines, key) = if parts.len() > 1 {
         (
             format!("{} things wait for you", parts.len()),
@@ -425,14 +449,28 @@ fn needs(input: &Input, step: &str) -> Option<Now> {
                 format!("Fix the cause, then press r to start the step {step} again."),
             )
         };
-        (
-            title.to_string(),
-            vec![cut_words(&reason, 160), todo],
-            ("r", "retry"),
-        )
+        // The first thing that the Explainer says the person can do, unless R retries a group.
+        let option = explained.and_then(|e| e.options.first());
+        // R retries each ticket of the group, so the line names the others.
+        let todo = if same.is_empty() {
+            option.cloned().unwrap_or(todo)
+        } else {
+            let all = same.len() + 1;
+            also = Some(("R", format!("retry all {all}")));
+            format!(
+                "The same reason stops {}. Fix the cause, then press R to retry all {all}.",
+                join_and(same)
+            )
+        };
+        let what = match explained {
+            Some(explained) => explained.headline.clone(),
+            None => cut_words(&reason, 160),
+        };
+        (title.to_string(), vec![what, todo], ("r", "retry"))
     };
     let mut now = Now::new(Kind::Needs, Tone::Need, short, title, lines);
     now.key = Some(key);
+    now.also = also;
     Some(now)
 }
 
@@ -460,35 +498,17 @@ pub fn need_line(need: &Need) -> String {
     }
 }
 
-fn limit(input: &Input) -> Now {
-    let Some(limit) = &input.facts.limit else {
-        return Now::new(
-            Kind::Limit,
-            Tone::Wait,
-            "waits for the limit of the subscription".into(),
-            "waits for the limit of the subscription".into(),
-            vec!["A window of the subscription is full. Vision tries again at each pass.".into()],
-        );
-    };
-    let window = window_name(&limit.window);
-    let part = percent(limit.part);
-    let stop = percent(limit.stop);
-    let reset = match limit
-        .resets
-        .as_deref()
-        .and_then(|at| local_time(at, input.wall, input.offset_seconds))
-    {
-        Some(when) => format!("It resets {when}."),
-        None => "Vision tries again at each pass.".to_string(),
-    };
+/// The flag `waits-for-limit` of an older Vision, which stopped turns at a full window of the
+/// subscription. Vision has no limit of its own now, and the next pass clears the flag.
+fn limit() -> Now {
     Now::new(
         Kind::Limit,
         Tone::Wait,
-        format!("waits for the {window} limit · {part} of {stop}"),
-        format!("waits for the {window} limit"),
+        "the next pass goes on with the ticket".into(),
+        "the next pass goes on with the ticket".into(),
         vec![
-            format!("The {window} window is at {part}, and new turns stop at {stop}."),
-            reset,
+            "An older Vision held the ticket at a full window of the subscription.".into(),
+            "The next pass clears this flag.".into(),
         ],
     )
 }
@@ -514,7 +534,7 @@ fn slot(input: &Input) -> Now {
         "waits for a slot".into(),
         vec![
             "Each clone of Vision holds a ticket that works now.".into(),
-            "It gets the next clone that frees up: from a ticket that ends, or from one that only waits for a review, CI, or a deploy.".into(),
+            "It gets the next clone that frees up: from a ticket that ends, or from one that waits for you, a review, CI, or a deploy.".into(),
             "A ticket that started comes before a new one.".into(),
         ],
     )
@@ -731,19 +751,6 @@ fn entry_words(label: &str) -> String {
         Some(job) => format!("the job {job}"),
         None => format!("the write {label}"),
     }
-}
-
-/// `five_hour` is `5-hour`, `seven_day` is `7-day`.
-pub fn window_name(window: &str) -> &str {
-    match window {
-        "five_hour" => "5-hour",
-        "seven_day" => "7-day",
-        other => other,
-    }
-}
-
-fn percent(part: f64) -> String {
-    format!("{:.0}%", part * 100.0)
 }
 
 /// The seconds from an RFC 3339 time to `wall`, or `None`.

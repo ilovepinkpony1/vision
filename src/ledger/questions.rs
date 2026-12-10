@@ -403,8 +403,9 @@ impl Ledger {
         })
     }
 
-    /// Ends a recording: the row gets its decision file and the state `answered`.
-    pub fn finish_recording(&self, id: &str, decision: &str) -> Result<bool> {
+    /// Ends a recording: the row gets the state `answered`, and the decision file of an answer
+    /// of the person. An answer of the Judge has no decision file (section 8.4).
+    pub fn finish_recording(&self, id: &str, decision: Option<&str>) -> Result<bool> {
         Ok(self.conn().execute(
             "UPDATE questions SET state = ?2, decision = ?3 WHERE id = ?1 AND state = ?4",
             params![id, STATE_ANSWERED, decision, STATE_RECORDING],
@@ -465,12 +466,13 @@ impl Ledger {
         Ok(())
     }
 
-    /// The rows that the Judge answered alone, newest first. With `since`, only the answers at
-    /// or after that time (RFC 3339 UTC).
+    /// The rows that the Judge answered alone, newest first, also after a correction. An answer
+    /// of the Judge has no decision file, unless it is older than the wiki (section 8.3). With
+    /// `since`, only the answers at or after that time (RFC 3339 UTC).
     pub fn questions_answered_by_judge(&self, since: Option<&str>) -> Result<Vec<QuestionRow>> {
         let sql = format!(
             "SELECT {QUESTION_COLUMNS} FROM questions
-             WHERE outcome = 'answer' AND state = ?1 AND decision IS NOT NULL
+             WHERE outcome = 'answer' AND state = ?1
                AND (?2 IS NULL OR answered >= ?2)
              ORDER BY answered DESC, length(id) DESC, id DESC"
         );
@@ -642,7 +644,7 @@ mod tests {
             .set_question_ruling(&ids[1], &[STATE_JUDGING], &answer, Some("j2"))
             .unwrap();
         assert!(ledger.turns_ready_to_resume().unwrap().is_empty());
-        assert!(ledger.finish_recording(&ids[1], "D-0001").unwrap());
+        assert!(ledger.finish_recording(&ids[1], Some("D-0001")).unwrap());
         assert_eq!(ledger.turns_ready_to_resume().unwrap(), ["t1"]);
         let row = ledger.question(&ids[1]).unwrap().unwrap();
         assert_eq!(row.judge_turn.as_deref(), Some("j2"));

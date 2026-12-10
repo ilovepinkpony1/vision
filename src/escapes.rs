@@ -9,8 +9,8 @@
 //! each comment of a counted priority is matched against each finding that the gate cr
 //! documents in each round of the ticket, on the same path within `escapes.lines` lines. A
 //! comment with no match is an escape: a row of `escapes`, a row of `findings` with the source
-//! `escape`, and a note in the journal entry of the turn whose gate passed, so that MemPalace
-//! and later turns find it.
+//! `escape`, and a note in the journal entry of the turn whose gate passed, so that the
+//! Librarian and later turns find it.
 //!
 //! The check stores no comment text beyond its title: the first bold line, masked and cut to
 //! 200 characters.

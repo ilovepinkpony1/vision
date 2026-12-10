@@ -1,0 +1,32 @@
+ ‹  ›  ◆ VISION                                             engine ● on   5h ━━━━━━ 31%  7d ━━━━━━ 71%  14:30
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+    needs╭─ DEMO-12 · a rule stopped the ticket ────────────────────────────────────────────────────╮ needs
+         │                                                                                          │
+   In pro│  A rule stopped DEMO-12 at the step fixed-void.                                          │
+ ╭───────│                                                                                          │───────╮
+ │ ▸ DEMO│  CI still fails on void after two fixes                                                  │   38m │
+ │      │  The fix turn found no change that makes the failing spec pass, so it wrote `Fixed in:   │       │
+ │       │  none` in ci-fix.md. Vision stops, so that you can look before a third try.              │       │
+ │   DEMO│                                                                                          │2h 10m │
+ │     │  · Fix the failing spec by hand, then Retry (r)                                          │       │
+ ╰───────│  · Discuss it (C)                                                                        │───────╯
+         │                                                                                          │
+         │  The rule: the step fixed-void found the stop line `Fixed in: none` in ci-fix.md, so     │
+         │  you decide how the ticket goes on.                                                      │
+         │                                                                                          │
+         │  r reads ci-fix.md again. No agent starts, so the ticket stops again unless ci-fix.md    │
+         │  changed.                                                                                │
+         │  o opens the session of builder in this terminal. Vision pauses DEMO-12 while you work   │
+         │  in it, and asks afterwards whether it goes on.                                          │
+         │  x stops DEMO-12. Its branch stays in its clone.                                         │
+         │  C opens Claude Code in a new Herdr tab, with a brief about DEMO-12. The ticket stays    │
+         │  as it is.                                                                               │
+         │                                                                                          │
+         │  r try the step again    o open the session    x stop the ticket                         │
+         │  C discuss with Claude    esc later                                                      │
+  THIS WE│                                                                                          │
+         ╰────────────────────────────────────────────────────────────────────────── U unblock all ─╯
+
+ ↑↓ move   enter open or start   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
+

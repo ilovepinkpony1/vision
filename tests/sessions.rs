@@ -1,16 +1,9 @@
 //! The archive of the sessions of Claude Code (section 16). The session files here are written
 //! by the test in the temporary `HOME` (`~/.claude/projects` of the run), with invented text in
 //! the shapes of the real events. The archive is a temporary folder, or the fake `aws` of
-//! `tests/bin/fake-aws`, and MemPalace is the fake of `tests/journal_support/palace.rs`. No test
-//! reaches the real home, the network, AWS, or MemPalace.
+//! `tests/bin/fake-aws`. No test reaches the real home, the network, or AWS.
 
 mod common;
-#[allow(dead_code)]
-#[path = "journal_support/palace.rs"]
-mod palace;
-#[allow(dead_code)]
-#[path = "jira_github_support/server.rs"]
-mod server;
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
@@ -18,7 +11,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use common::{Home, Run};
-use palace::fake_palace;
 use serde_json::{json, Value};
 use vision::ledger::Ledger;
 
@@ -596,19 +588,14 @@ fn a_file_that_changed_in_the_quiet_hours_waits_until_it_is_quiet() {
 }
 
 #[test]
-fn a_session_that_grew_goes_again_under_the_same_key_and_its_drawer_is_replaced() {
+fn a_session_that_grew_goes_again_under_the_same_key_and_its_summary_is_written_again() {
     let w = World::bucket();
-    let (server, palace) = fake_palace();
-    let url = format!("{}/mcp", server.url);
-    w.edit_config(|doc| doc["journal"]["mempalace_url"] = toml_edit::value(url.clone()));
     let mut lines = session_lines(SESSION);
     let main = w.session(&format!("{SESSION}.jsonl"), &lines, 30);
     let first = w.run(&["sessions", "archive"]);
     first.expect_code(0);
     assert!(
-        first
-            .stdout
-            .contains("1 summar(y/ies) filed in MemPalace, 0 still wait"),
+        first.stdout.contains("; 1 summar(y/ies) written;"),
         "{first:?}"
     );
     let key = format!("vision/sessions/{PROJECT}/{SESSION}.jsonl.gz");
@@ -629,20 +616,7 @@ fn a_session_that_grew_goes_again_under_the_same_key_and_its_drawer_is_replaced(
     );
     let entry = w.entry(SESSION);
     let text = std::fs::read_to_string(&entry).unwrap();
-    {
-        let palace = palace.lock().unwrap();
-        assert_eq!(palace.drawers.len(), 1);
-        let drawer = &palace.drawers[0];
-        assert_eq!(drawer["wing"], "claude-sessions");
-        assert_eq!(drawer["room"], "home-tester-work");
-        assert_eq!(drawer["source_file"], json!(entry.display().to_string()));
-        assert_eq!(drawer["content"], json!(text));
-        let deletes = palace.calls_of("mempalace_delete_by_source");
-        assert_eq!(
-            deletes[0],
-            json!({"source_file": entry.display().to_string(), "dry_run": false})
-        );
-    }
+    assert!(!text.contains("\"type\""), "no raw session text: {text}");
 
     // The session goes on: two more lines, and the file is quiet again.
     lines.push(json!({"type": "user", "sessionId": SESSION, "timestamp": "2026-11-03T09:00:00.000Z",
@@ -673,18 +647,6 @@ fn a_session_that_grew_goes_again_under_the_same_key_and_its_drawer_is_replaced(
         new_text.contains("\n## Outcome\n\nThe total row is there.\n"),
         "{new_text}"
     );
-    {
-        let palace = palace.lock().unwrap();
-        assert_eq!(palace.drawers.len(), 1, "one drawer for one source");
-        assert_eq!(palace.drawers[0]["content"], json!(new_text));
-        for drawer in &palace.drawers {
-            let content = drawer["content"].as_str().unwrap();
-            assert!(
-                !content.contains("\"type\""),
-                "no raw session text goes to MemPalace"
-            );
-        }
-    }
 
     // A new change time with the same content sends nothing.
     set_age(&main, 25);
@@ -698,20 +660,16 @@ fn a_session_that_grew_goes_again_under_the_same_key_and_its_drawer_is_replaced(
     );
     assert_eq!(copies(&w), 2);
 
-    // The search asks MemPalace with the words too, in the wing of the sessions.
+    // The search reads the summary files.
     let found = w.run(&["sessions", "search", "total row", "--json"]);
     found.expect_code(0);
     let found: Value = serde_json::from_str(&found.stdout).unwrap();
-    assert_eq!(found["source"], "mempalace", "{found}");
     let hit = &found["hits"][0];
     assert_eq!(hit["session"], SESSION);
     assert_eq!(hit["project"], PROJECT);
     assert_eq!(hit["date"], "2026-11-02");
     assert_eq!(hit["first_ask"], "Add a CSV export to the report page");
     assert_eq!(hit["archive"], json!(key));
-    let searches = palace.lock().unwrap().calls_of("mempalace_search");
-    assert_eq!(searches.last().unwrap()["candidate_strategy"], "union");
-    assert_eq!(searches.last().unwrap()["wing"], "claude-sessions");
 }
 
 #[test]
@@ -863,11 +821,8 @@ fn the_summaries_wait_for_the_secrets_and_come_later_from_the_file_or_the_archiv
 }
 
 #[test]
-fn the_tick_archives_with_the_hourly_run_and_files_the_summaries() {
+fn the_tick_archives_with_the_hourly_run_and_writes_the_summaries() {
     let w = World::local();
-    let (server, palace) = fake_palace();
-    let url = format!("{}/mcp", server.url);
-    w.edit_config(|doc| doc["journal"]["mempalace_url"] = toml_edit::value(url.clone()));
     w.session(&format!("{SESSION}.jsonl"), &session_lines(SESSION), 48);
     w.run(&["tick"]).expect_code(0);
     assert!(w
@@ -875,7 +830,6 @@ fn the_tick_archives_with_the_hourly_run_and_files_the_summaries() {
         .join(format!("vision/sessions/{PROJECT}/{SESSION}.jsonl.gz"))
         .is_file());
     assert!(w.entry(SESSION).is_file());
-    assert_eq!(palace.lock().unwrap().drawers.len(), 1);
     assert!(w.ledger().last_event_at("archive-run").unwrap().is_some());
     assert!(w.ledger().last_event_at("sessions-run").unwrap().is_some());
 
@@ -896,12 +850,7 @@ fn the_local_search_reads_the_summary_files_and_the_doctor_says_when_the_archive
     w.run(&["sessions", "archive"]).expect_code(0);
     let found = w.run(&["sessions", "search", "CSV export"]);
     found.expect_code(0);
-    assert!(
-        found
-            .stdout
-            .starts_with("1 session(s) from the summary files:"),
-        "{found:?}"
-    );
+    assert!(found.stdout.starts_with("1 session(s):\n"), "{found:?}");
     assert!(
         found
             .stdout

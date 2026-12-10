@@ -18,9 +18,9 @@
  TEAM        │  ✗ clear the pause of DEMO-12: its next turn resumes the session                 │           -
  ✓ scout     │                                                                                  │
  ● builder   │  It did not work:                                                                │
- · reviewer  │  the command failed in the test                                                  │━━ 31% of 60
+ · reviewer  │  the command failed in the test                                                  │━━       31%
  · tester    │  Now  DEMO-12 is no longer stopped, and it is still paused.                      │t 18:00
- · shepherd  │                                                                                  │━━ 71% of 85
+ · shepherd  │                                                                                  │━━       71%
  · judge     │  esc close                                                                       │
  · curator   │                                                                                  │
              ╰──────────────────────────────────────────────────────────────────────────────────╯ pass 0s ago

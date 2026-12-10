@@ -153,8 +153,8 @@ fn engine_state(app: &App) -> (String, Rgb) {
 }
 
 /// One limit bar, flush right at `r`: the label, 6 cells of bar, and the percent. Its color
-/// says how near the reading is to the stop value. A dim dash means no reading yet. Gives the
-/// column before it.
+/// says how near the window is to full, where Claude refuses turns. A dim dash means no reading
+/// yet. Gives the column before it.
 fn limit(c: &mut Canvas, r: i32, label: &str, view: &LimitView) -> i32 {
     let Some(reading) = &view.reading else {
         return c.right(r, 0, &format!("{label} -"), ink(T.dim));
@@ -165,9 +165,9 @@ fn limit(c: &mut Canvas, r: i32, label: &str, view: &LimitView) -> i32 {
     let filled = (part * f64::from(bar)).round() as i32;
     let total = width(label) as i32 + 1 + bar + 1 + width(&pct) as i32;
     let x0 = r - total + 1;
-    let color = if reading.part >= view.stop_at {
+    let color = if reading.part >= 1.0 {
         T.bad
-    } else if reading.part >= view.stop_at - 0.15 {
+    } else if reading.part >= 0.85 {
         T.warn
     } else {
         T.ok

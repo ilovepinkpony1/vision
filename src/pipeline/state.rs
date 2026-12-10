@@ -55,7 +55,8 @@ pub struct Counts {
 }
 
 /// What the ticket row keeps about the slots (section 11.3): the clone that the ticket held
-/// last, since when it is in the background, and a take that waits for its first slot.
+/// last, since when it is in the background or gave its slot while it waited for the person,
+/// and a take that waits for its first slot.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SlotNote {
@@ -65,6 +66,10 @@ pub struct SlotNote {
     /// When the ticket gave its slot to another ticket, while it only watched.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
+    /// When the ticket gave its slot to another ticket, while it waited for the person. It is
+    /// first in the queue when it needs a slot again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waited: Option<String>,
     /// A take that waits for its first slot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub take: Option<QueuedTake>,
@@ -131,6 +136,10 @@ pub struct Visit {
     /// A wait step: the interrupt that fired at the last look, if one did.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interrupt: Option<Interrupt>,
+    /// A wait step with `idle`: the idle move that the last look found, if one did. The tick
+    /// moves the ticket by it only when Vision has no other work (design section 6, step 7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle: Option<Interrupt>,
     /// A wait step with `from`: the first moment with that local time after the entry, in
     /// UTC. The visit does nothing before it: no start verb and no look.
     pub opens: Option<String>,
@@ -147,6 +156,10 @@ pub struct Visit {
     /// The agents that fell back from Codex to Claude in this visit, each with the number of
     /// its turns of the visit before the fallback. Those turns no longer count.
     pub fallback: BTreeMap<String, u32>,
+    /// A turn step: the entry compared the branch of the clone with the head of the open pull
+    /// request, one time for the visit, before its first `before` entry.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub synced: bool,
 }
 
 impl Visit {
@@ -164,7 +177,7 @@ impl Visit {
 }
 
 /// An interrupt of a wait step that fired: a path of observe, its value, and the step of that
-/// value in `interrupt` of the step.
+/// value in `interrupt` of the step. An idle move of `idle` has the same form.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Interrupt {
@@ -177,7 +190,20 @@ impl Interrupt {
     /// The first interrupt of a wait step that fires in an answer of observe: the paths in
     /// their sorted order, and the first value that names a step.
     pub fn first(wait: &WaitStep, facts: &TicketFacts) -> Option<Interrupt> {
-        wait.interrupt.iter().find_map(|(path, steps)| {
+        Interrupt::first_of(&wait.interrupt, facts)
+    }
+
+    /// The first idle move of a wait step in an answer of observe, in the order of
+    /// [`Interrupt::first`].
+    pub fn first_idle(wait: &WaitStep, facts: &TicketFacts) -> Option<Interrupt> {
+        Interrupt::first_of(&wait.idle, facts)
+    }
+
+    fn first_of(
+        table: &BTreeMap<String, BTreeMap<String, String>>,
+        facts: &TicketFacts,
+    ) -> Option<Interrupt> {
+        table.iter().find_map(|(path, steps)| {
             let value = facts.watch_text(path)?;
             let to = steps.get(&value)?;
             Some(Interrupt {
@@ -192,6 +218,11 @@ impl Interrupt {
     /// `interrupt review.state = comments`.
     pub fn how(&self) -> String {
         format!("interrupt {} = {}", self.path, self.value)
+    }
+
+    /// The way of an idle move, such as `idle pr.fresh = false`.
+    pub fn idle_how(&self) -> String {
+        format!("idle {} = {}", self.path, self.value)
     }
 }
 
@@ -363,7 +394,7 @@ pub fn clear_command(flag: &str, key: &str) -> String {
     match flag {
         NEEDS_YOU | PAUSED => format!("vision retry {key}"),
         STOPPED => format!("vision take {key}"),
-        WAITS_FOR_LIMIT => "none: the tick clears it when the limit allows a turn again".into(),
+        WAITS_FOR_LIMIT => "none: the next tick clears it".into(),
         WAITS_FOR_SLOT => "none: the tick clears it when the ticket gets a slot".into(),
         _ => format!("vision retry {key}"),
     }
@@ -393,18 +424,23 @@ mod tests {
             limit: None,
             at_limit: None,
             from: None,
-            interrupt: interrupt
-                .iter()
-                .map(|(path, steps)| {
-                    let steps = steps
-                        .iter()
-                        .map(|(v, s)| (v.to_string(), s.to_string()))
-                        .collect();
-                    (path.to_string(), steps)
-                })
-                .collect(),
+            interrupt: table(interrupt),
+            idle: BTreeMap::new(),
             conflict: None,
         }
+    }
+
+    fn table(paths: &[(&str, &[(&str, &str)])]) -> BTreeMap<String, BTreeMap<String, String>> {
+        paths
+            .iter()
+            .map(|(path, steps)| {
+                let steps = steps
+                    .iter()
+                    .map(|(v, s)| (v.to_string(), s.to_string()))
+                    .collect();
+                (path.to_string(), steps)
+            })
+            .collect()
     }
 
     #[test]
@@ -437,6 +473,40 @@ mod tests {
         assert_eq!(Interrupt::first(&step, &calm), None);
         assert_eq!(Interrupt::first(&step, &facts(json!({}))), None);
         assert_eq!(Interrupt::first(&wait(&[]), &late), None);
+    }
+
+    #[test]
+    fn an_idle_move_reads_idle_of_the_step_and_never_its_interrupts() {
+        let mut step = wait(&[("pr.fresh", &[("false", "comments")])]);
+        let stale = facts(json!({"pr": {"fresh": false}}));
+        assert_eq!(
+            Interrupt::first_idle(&step, &stale),
+            None,
+            "an interrupt is no idle move"
+        );
+        step.idle = table(&[("pr.fresh", &[("false", "merge-base")])]);
+        step.interrupt = BTreeMap::new();
+        let hit = Interrupt::first_idle(&step, &stale).unwrap();
+        assert_eq!(
+            hit,
+            Interrupt {
+                path: "pr.fresh".into(),
+                value: "false".into(),
+                to: "merge-base".into()
+            }
+        );
+        assert_eq!(hit.idle_how(), "idle pr.fresh = false");
+        assert_eq!(
+            Interrupt::first(&step, &stale),
+            None,
+            "idle is no interrupt"
+        );
+        // A fresh branch, and a fact that observe could not read (null gives `none`), move
+        // nothing.
+        let fresh = facts(json!({"pr": {"fresh": true}}));
+        assert_eq!(Interrupt::first_idle(&step, &fresh), None);
+        let unknown = facts(json!({"pr": {"fresh": null}}));
+        assert_eq!(Interrupt::first_idle(&step, &unknown), None);
     }
 
     #[test]

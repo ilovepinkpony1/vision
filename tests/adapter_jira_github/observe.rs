@@ -1,5 +1,6 @@
 //! observe: the queue, and one ticket with each review state and each CI state.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -380,6 +381,108 @@ fn ticket_a_conflict_with_the_base_is_its_own_state_in_its_order() {
     assert_eq!(facts["review"]["state"], "approved");
 }
 
+/// The answer of GitHub to the compare of the branch with its base: `behind` commits of the
+/// base that the branch lacks, and the commit date of the oldest of them.
+fn compare_answer(behind: i64, oldest: Option<&str>) -> Value {
+    let nodes: Vec<Value> = oldest
+        .into_iter()
+        .map(|at| json!({"committedDate": at}))
+        .collect();
+    json!({"data": {"repository": {"ref": {"compare": {
+        "aheadBy": behind, "commits": {"nodes": nodes}}}}}})
+}
+
+/// The time `hours` hours before now, in RFC 3339.
+fn hours_ago(hours: i64) -> String {
+    vision::util::time::rfc3339(vision::util::time::now() - ::time::Duration::hours(hours))
+}
+
+#[test]
+fn ticket_the_branch_of_an_open_pull_request_is_fresh_until_it_lacks_old_work_of_its_base() {
+    let (t, w) = ticket_test();
+    let answer = Arc::new(Mutex::new(Reply::json(200, compare_answer(0, None))));
+    let reply = Arc::clone(&answer);
+    t.server
+        .route("POST", "/graphql", move |_| reply.lock().unwrap().clone());
+    let look = |reply: Reply, config: Value| {
+        *answer.lock().unwrap() = reply;
+        let pr = observe_ticket(&t, json!(7), config)["pr"].clone();
+        (
+            pr["behind"].clone(),
+            pr["behind_since"].clone(),
+            pr["fresh"].clone(),
+        )
+    };
+    // A branch that lacks nothing is fresh.
+    assert_eq!(
+        look(Reply::json(200, compare_answer(0, None)), json!({})),
+        (json!(0), Value::Null, json!(true))
+    );
+    let call = t
+        .server
+        .calls(Some("POST"), Some("/graphql"))
+        .pop()
+        .unwrap();
+    assert_eq!(
+        call.body["variables"],
+        json!({"owner": "acme", "name": "widgets",
+               "branch": format!("refs/heads/{BRANCH}"), "base": "main"})
+    );
+    // The oldest commit that the branch lacks is 30 hours old: older than 24 hours.
+    let old = hours_ago(30);
+    assert_eq!(
+        look(Reply::json(200, compare_answer(3, Some(&old))), json!({})),
+        (json!(3), json!(old), json!(false))
+    );
+    // fresh_hours of the configuration moves the line.
+    assert_eq!(
+        look(
+            Reply::json(200, compare_answer(3, Some(&old))),
+            json!({"fresh_hours": 48})
+        ),
+        (json!(3), json!(old), json!(true))
+    );
+    // Work of the base from one hour ago is fresh.
+    let new = hours_ago(1);
+    assert_eq!(
+        look(Reply::json(200, compare_answer(1, Some(&new))), json!({})),
+        (json!(1), json!(new), json!(true))
+    );
+    // GitHub cannot compare: the three facts are unknown, and observe goes on.
+    let unknown = (Value::Null, Value::Null, Value::Null);
+    let error = json!({"errors": [{"message": "Something went wrong"}]});
+    assert_eq!(look(Reply::json(200, error), json!({})), unknown);
+    assert_eq!(
+        look(
+            Reply::json(502, json!({"message": "Bad Gateway"})),
+            json!({})
+        ),
+        unknown
+    );
+    let no_branch = json!({"data": {"repository": {"ref": null}}});
+    assert_eq!(look(Reply::json(200, no_branch), json!({})), unknown);
+    assert_eq!(
+        look(Reply::json(200, compare_answer(2, None)), json!({})),
+        (json!(2), Value::Null, Value::Null),
+        "a count with no date is not enough"
+    );
+    // A merged pull request has nothing to keep fresh: observe does not compare.
+    let calls = t.server.count("POST", "/graphql");
+    w.lock().pr = Some(
+        Pull {
+            state: "closed".into(),
+            merged: true,
+            ..Pull::default()
+        }
+        .json(),
+    );
+    assert_eq!(
+        look(Reply::json(200, compare_answer(3, Some(&old))), json!({})),
+        unknown
+    );
+    assert_eq!(t.server.count("POST", "/graphql"), calls);
+}
+
 /// A review or a comment with a time at `key`, such as `submitted_at`.
 fn at(mut item: Value, key: &str, time: &str) -> Value {
     item[key] = json!(time);
@@ -451,23 +554,26 @@ fn ticket_a_change_request_of_an_app_on_an_older_commit_waits_for_its_review_of_
     assert_eq!(facts["pr"]["rereview_by"], json!(["review-bot[bot]"]));
     assert_eq!(facts["pr"]["changes_by"], json!(["review-bot[bot]"]));
 
-    // A review of the head that only comments: the old change request counts again.
+    // A review of the head that only comments: the app saw the head, and it reviews again only
+    // after a push. A round of comments cannot change its old change request, so the ticket
+    // waits for an approval and does not loop through `changes`.
     w.lock().reviews.push(at(
         review(6, "review-bot[bot]", "COMMENTED"),
         "commit_id",
         HEAD,
     ));
-    assert_eq!(state_of(&t), "changes");
+    assert_eq!(state_of(&t), "waiting");
 
-    // The app asks for changes on the head.
+    // The app asks for changes on the head: the same.
     w.lock().reviews = vec![at(
         review(7, "review-bot[bot]", "CHANGES_REQUESTED"),
         "commit_id",
         HEAD,
     )];
     let facts = observe_ticket(&t, json!(7), json!({}));
-    assert_eq!(facts["review"]["state"], "changes");
+    assert_eq!(facts["review"]["state"], "waiting", "{facts}");
     assert_eq!(facts["pr"]["rereview_by"], json!([]));
+    assert_eq!(facts["pr"]["changes_by"], json!(["review-bot[bot]"]));
 
     // A person on an older commit still needs a request: GitHub lists a person who is asked again.
     w.lock().reviews = vec![at(
@@ -475,6 +581,61 @@ fn ticket_a_change_request_of_an_app_on_an_older_commit_waits_for_its_review_of_
         "commit_id",
         &old,
     )];
+    assert_eq!(state_of(&t), "changes");
+}
+
+#[test]
+fn ticket_a_change_request_of_an_app_at_the_head_lets_a_later_approval_go_on() {
+    let (t, w) = ticket_test();
+    let request = |login: &str| {
+        at(
+            at(review(5, login, "CHANGES_REQUESTED"), "commit_id", HEAD),
+            "submitted_at",
+            "2026-11-02T12:00:00Z",
+        )
+    };
+    let approval = |time: &str| at(review(6, "lead", "APPROVED"), "submitted_at", time);
+    {
+        let mut s = w.lock();
+        s.pr = Some(pull(false));
+        // A round answered the finding of the app, and the app reviews again only after a push.
+        s.comments = vec![
+            comment(10, "review-bot[bot]", "Rename this"),
+            reply(
+                11,
+                "vision-bot",
+                "Out of scope: another ticket renames it.",
+                10,
+            ),
+        ];
+        s.reviews = vec![request("review-bot[bot]"), approval("2026-11-02T12:30:00Z")];
+    }
+    // The lead approves after the change request, with its finding and the reply in view.
+    let facts = observe_ticket(&t, json!(7), json!({}));
+    assert_eq!(facts["review"]["state"], "approved", "{facts}");
+    assert_eq!(facts["pr"]["approved_by"], json!(["lead"]));
+    assert_eq!(facts["pr"]["changes_by"], json!(["review-bot[bot]"]));
+
+    // An approval from before the change request did not see it: the ticket waits for a new one.
+    w.lock().reviews[1] = approval("2026-11-02T11:30:00Z");
+    assert_eq!(state_of(&t), "waiting");
+
+    // So does an approval of the same second, because GitHub gives whole seconds.
+    w.lock().reviews[1] = approval("2026-11-02T12:00:00Z");
+    assert_eq!(state_of(&t), "waiting");
+
+    // A finding of the app with no reply waits for a round of comments.
+    w.lock()
+        .comments
+        .push(comment(20, "review-bot[bot]", "Typo here"));
+    assert_eq!(state_of(&t), "comments");
+
+    // A person who asks for changes still stops a later approval.
+    {
+        let mut s = w.lock();
+        s.comments.truncate(2);
+        s.reviews = vec![request("other"), approval("2026-11-02T12:30:00Z")];
+    }
     assert_eq!(state_of(&t), "changes");
 }
 

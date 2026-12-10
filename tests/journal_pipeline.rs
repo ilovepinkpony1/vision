@@ -1,6 +1,7 @@
-//! The journal on the demo path (section 16): a turn of the pipeline leaves its entry, and the
-//! next work turn gets `related.md` and can read the journal folder, never write it. The turns
-//! play the fake `claude`.
+//! The journal on the demo path (section 16): a turn of the pipeline leaves its entry with what
+//! it learned and decided, and the next work turn gets `related.md` from the wiki (section 17).
+//! It can read the journal folder and the wiki folder, and never write them. The turns play the
+//! fake `claude`.
 
 mod pipeline_support;
 
@@ -20,16 +21,25 @@ fn build_with_a_fix() -> Value {
         {"do": "result", "cost": 0.4, "structured_output": {
             "kind": "result", "summary": "Built subtract.",
             "documents": [{"name": "pr.md", "content": "Add subtract\n\nThe calculator can subtract."}],
-            "notes": [
-                {"kind": "dead-end", "text": "test -f ready.txt fails before the mark exists."},
-                {"kind": "fact", "text": "calc.py holds each function of the calculator.", "files": ["calc.py"]}
+            "learned": "- `test -f ready.txt` fails before the mark exists.\n- calc.py holds each function of the calculator.",
+            "decisions": [
+                {"question": "Where does subtract go?", "choice": "calc.py, next to add",
+                 "why": "calc.py holds each function of the calculator."}
             ]}}
     ]])
 }
 
 #[test]
-fn a_turn_of_the_path_leaves_an_entry_and_the_next_turn_gets_related_entries() {
+fn a_turn_of_the_path_leaves_an_entry_and_the_next_turn_gets_related_pages() {
     let world = World::new();
+    // A page of the wiki about the calculator, as the Librarian or the person wrote it.
+    let wiki = world.vision.join("wiki");
+    std::fs::create_dir_all(wiki.join("areas")).unwrap();
+    std::fs::write(
+        wiki.join("areas/calculator.md"),
+        "---\nname: calculator\ndescription: The calculator of the demo. Read it before you change calc.py.\n---\n- calc.py holds each function of the calculator, such as add and subtract. [source: T1 | as-of: 2026-12-01]\n",
+    )
+    .unwrap();
     simple_scenarios(&world);
     world.scenario("builder", "build", build_with_a_fix());
     world.scenario(
@@ -57,7 +67,9 @@ fn a_turn_of_the_path_leaves_an_entry_and_the_next_turn_gets_related_entries() {
         text.contains(&format!("\n## Errors and fixes\n\n- `test -f ready.txt` failed (exit 1). Passed later, after the commit {mark}.\n")),
         "{text}"
     );
-    assert!(text.contains("\n## Notes\n\n- dead-end: test -f ready.txt fails before the mark exists.\n- fact: calc.py holds each function of the calculator. (files: calc.py)\n"), "{text}");
+    assert!(text.contains("\n## Learned\n\n- `test -f ready.txt` fails before the mark exists.\n- calc.py holds each function of the calculator.\n"), "{text}");
+    assert!(text.contains("\n## Decisions\n\n- Where does subtract go?\n  - Choice: calc.py, next to add\n  - Why: calc.py holds each function of the calculator.\n"), "{text}");
+    assert!(!text.contains("## Notes"), "{text}");
     assert!(text.contains("\n- end facts: held\n"), "{text}");
     assert!(
         text.contains("\n- next: build -> review (next)\n"),
@@ -77,8 +89,8 @@ fn a_turn_of_the_path_leaves_an_entry_and_the_next_turn_gets_related_entries() {
         .join(format!("journal/{KEY}/{}.md", refine.id))
         .is_file());
 
-    // The next work turn: related.md with the build entry, and the journal as a folder that
-    // it reads and never writes.
+    // The next work turn: related.md with the page of the wiki, and the journal and the wiki as
+    // folders that it reads and never writes.
     world.tick_until("the review turn", Duration::from_secs(60), |w| {
         w.turns_of("review") > 0
     });
@@ -96,11 +108,15 @@ fn a_turn_of_the_path_leaves_an_entry_and_the_next_turn_gets_related_entries() {
     let facts: Value =
         serde_json::from_str(&std::fs::read_to_string(turn_dir.join("facts.json")).unwrap())
             .unwrap();
-    let journal = std::fs::canonicalize(world.vision.join("journal"))
-        .unwrap()
-        .display()
-        .to_string();
+    let real = |name: &str| {
+        std::fs::canonicalize(world.vision.join(name))
+            .unwrap()
+            .display()
+            .to_string()
+    };
+    let (journal, wiki) = (real("journal"), real("wiki"));
     assert_eq!(facts["journal"], json!(journal));
+    assert_eq!(facts["wiki"], json!(wiki));
     assert_eq!(
         facts["related"],
         json!(format!(".vision/turns/{}/related.md", review.id))
@@ -112,37 +128,37 @@ fn a_turn_of_the_path_leaves_an_entry_and_the_next_turn_gets_related_entries() {
     )
     .unwrap();
     assert!(
-        related.starts_with("# Related journal entries\n"),
+        related.starts_with("# Related pages of the wiki\n"),
         "{related}"
     );
+    assert!(related.contains("\n## areas/calculator.md\n"), "{related}");
     assert!(
-        related.contains(&format!("\n## {} ({KEY}, step build)\n", build.id)),
+        related
+            .contains("- calc.py holds each function of the calculator, such as add and subtract."),
         "{related}"
     );
-    assert!(
-        related.contains("- dead-end: test -f ready.txt fails before the mark exists."),
-        "{related}"
-    );
-    assert!(related.contains("### Errors and fixes"), "{related}");
 
     let launch: Value =
         serde_json::from_str(&std::fs::read_to_string(turn_dir.join("launch.json")).unwrap())
             .unwrap();
     let args: Vec<String> = serde_json::from_value(launch["plan"]["args"].clone()).unwrap();
-    assert!(
-        args.windows(2)
-            .any(|w| w[0] == "--add-dir" && w[1] == journal),
-        "{args:?}"
-    );
+    for dir in [&journal, &wiki] {
+        assert!(
+            args.windows(2).any(|w| w[0] == "--add-dir" && w[1] == *dir),
+            "{args:?}"
+        );
+    }
     let settings: Value =
         serde_json::from_str(&std::fs::read_to_string(turn_dir.join("settings.json")).unwrap())
             .unwrap();
     let deny: Vec<String> =
         serde_json::from_value(settings["permissions"]["deny"].clone()).unwrap();
-    assert!(deny.contains(&format!("Edit(/{journal}/**)")), "{deny:?}");
-    assert!(deny.contains(&format!("Write(/{journal}/**)")), "{deny:?}");
+    for dir in [&journal, &wiki] {
+        assert!(deny.contains(&format!("Edit(/{dir}/**)")), "{deny:?}");
+        assert!(deny.contains(&format!("Write(/{dir}/**)")), "{deny:?}");
+    }
     assert_eq!(
         settings["sandbox"]["filesystem"]["denyWrite"],
-        json!([journal.clone()])
+        json!([journal.clone(), wiki.clone()])
     );
 }

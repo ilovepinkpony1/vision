@@ -11,8 +11,8 @@ fn status_on_an_empty_home_shows_the_tick_the_switch_and_the_limits() {
     for part in [
         "tick     no tick yet",
         "switch   on",
-        "five-hour  no reading yet; new turns stop at 60%",
-        "seven-day  no reading yet; new turns stop at 85%",
+        "five-hour  no reading yet",
+        "seven-day  no reading yet",
         "needs    nothing waits for you",
         "tickets  none",
     ] {
@@ -29,9 +29,8 @@ fn status_json_on_an_empty_home() {
     assert_eq!(json["off"], false);
     assert!(json["tick"]["last"].is_null());
     assert!(json["tick"]["age_seconds"].is_null());
-    assert_eq!(json["limits"]["five_hour"]["stop_at"], 0.6);
     assert!(json["limits"]["five_hour"]["reading"].is_null());
-    assert_eq!(json["limits"]["seven_day"]["stop_at"], 0.85);
+    assert!(json["limits"]["seven_day"]["reading"].is_null());
     assert_eq!(json["needs"], serde_json::json!([]));
     assert_eq!(json["tickets"], serde_json::json!([]));
 }

@@ -14,6 +14,7 @@ pub mod doctor;
 pub mod escapes;
 pub mod executor;
 pub mod exit;
+pub mod explainer;
 pub mod friendly;
 pub mod init;
 pub mod install;
@@ -31,6 +32,7 @@ pub mod status;
 pub mod tick;
 pub mod turn;
 pub mod util;
+pub mod wiki;
 
 use anyhow::Result;
 
@@ -81,6 +83,7 @@ fn dispatch(ctx: &Ctx, command: Command) -> Result<()> {
         Command::Pipeline(command) => pipeline::run(ctx, command),
         Command::Turn(command) => turn::run(ctx, command),
         Command::Discuss { key, herdr } => app::discuss::command(ctx, &key, herdr),
+        Command::Unblock { herdr } => app::unblock::command(ctx, herdr),
         Command::Questions(command) => questions::run(ctx, command),
         Command::Memory(args) => memory::run(ctx, args),
         Command::Curate => curator::run(ctx),
@@ -89,6 +92,7 @@ fn dispatch(ctx: &Ctx, command: Command) -> Result<()> {
         Command::Journal(command) => journal::run(ctx, command),
         Command::Archive(args) => journal::run_archive(ctx, args),
         Command::Sessions(command) => journal::sessions::run(ctx, command),
+        Command::Wiki(command) => wiki::run(ctx, command),
         Command::Install { print } => install::install(ctx, print),
         Command::Uninstall { print } => install::uninstall(ctx, print),
         Command::AdapterScript { name, script } => adapter_script(&name, &script),

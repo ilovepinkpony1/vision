@@ -253,6 +253,11 @@ fn a_replay_compares_the_judge_with_the_person_against_a_second_memory() {
     )
     .unwrap();
     assert_eq!(facts["memory"], report.memory.display().to_string());
+    assert_eq!(
+        facts["wiki"],
+        Value::Null,
+        "the wiki can hold the hidden answers, so a replay never reads it"
+    );
     assert_eq!(facts["asking"], Value::Null);
     assert_eq!(facts["documents"]["answers"], Value::Null);
 

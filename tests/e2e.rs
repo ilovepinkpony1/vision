@@ -243,10 +243,11 @@ fn a_ticket_goes_from_the_tracker_to_a_merged_pull_request() {
             "People read the README.",
         ])
         .expect_code(0);
+    // The answer of the Judge to Q-0001 is a decision of an agent, so only the answer of the
+    // person adds a file to the memory.
     let decisions = decision_files(&world);
-    assert_eq!(decisions, ["D-0001.md", "D-0002.md", "D-0003.md"]);
-    assert!(memory_file(&world, "decisions/D-0002.md").contains("by: judge"));
-    assert!(memory_file(&world, "decisions/D-0003.md").contains("by: user"));
+    assert_eq!(decisions, ["D-0001.md", "D-0002.md"]);
+    assert!(memory_file(&world, "decisions/D-0002.md").contains("by: user"));
 
     // The answers resume the session; the description goes to the tracker.
     world.tick_to("plan");

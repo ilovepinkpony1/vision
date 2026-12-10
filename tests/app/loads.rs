@@ -532,11 +532,9 @@ fn the_loader_reads_again_only_after_a_change() {
 
     // The configuration: a new context reads it once.
     let contexts = state.reads().config;
-    world.edit_config(|doc| doc["limits"]["five_hour"] = toml_edit::value(0.5));
-    let local = local_of(state.local(wall, false));
+    world.edit_config(|doc| doc["budget"]["week"] = toml_edit::value(400.0));
+    local_of(state.local(wall, false));
     assert_eq!(state.reads().config, contexts + 1);
-    let before = load::local(&paths, wall).unwrap();
-    assert_eq!(local.limits, before.limits);
     assert_eq!(state.local(wall, false), Msg::LocalSame);
     assert_eq!(state.reads().config, contexts + 1);
 

@@ -1335,10 +1335,12 @@ fn a_ticket_goes_from_jira_to_a_merged_pull_request_on_github() {
     );
 
     // The requests that the world recorded: each write one time, each token in its header only.
+    // A search of Jira and a GraphQL compare of the branch with its base are reads.
     let writes = p.writes();
     assert_eq!(
         writes,
         BTreeMap::from([
+            ("POST /graphql".to_string(), writes["POST /graphql"]),
             (
                 "POST /repos/acme/widgets/actions/runs/41/rerun-failed-jobs".to_string(),
                 1
@@ -1368,8 +1370,20 @@ fn a_ticket_goes_from_jira_to_a_merged_pull_request_on_github() {
             ),
             ("PUT /rest/api/3/issue/DEMO-12".to_string(), 1),
         ]),
-        "a search is a read; each other write happened one time"
+        "a search and a compare are reads; each other write happened one time"
     );
+    for r in p
+        .server
+        .requests()
+        .iter()
+        .filter(|r| r["path"] == "/graphql")
+    {
+        let query = r["body"]["query"].as_str().unwrap_or("");
+        assert!(
+            query.starts_with("query(") && query.contains("compare(headRef:"),
+            "{r}"
+        );
+    }
     let dispatched: std::collections::BTreeSet<String> = p.server.state()["runs"]
         .as_array()
         .unwrap()
@@ -1382,7 +1396,7 @@ fn a_ticket_goes_from_jira_to_a_merged_pull_request_on_github() {
         let path = r["path"].as_str().unwrap();
         let expected = if path.starts_with("/rest/api/3/") {
             "jira"
-        } else if path.starts_with("/repos/") {
+        } else if path.starts_with("/repos/") || path == "/graphql" {
             "forge"
         } else {
             "none"
@@ -2574,9 +2588,169 @@ fn a_late_comment_interrupts_a_wait_step_before_its_watch() {
     assert_eq!(detail["interrupt"], Value::Null);
 }
 
+/// The adapter of the repo with a base merge that needs no plan: the person did the ticket by
+/// hand, so it has no approved plan for the proof.
+fn idle_adapter() -> String {
+    let merge = "reads = [\"base-merge.md\", \"approved-plan.md\"]\nexpects = [\"commits\", \"clean\", \"doc:merge.md\", { job = \"proof\", args = { plan = \"{doc:approved-plan.md}\" } }]\n";
+    let text = fast_adapter();
+    assert_eq!(text.matches(merge).count(), 2);
+    assert_eq!(
+        text.matches("idle = { \"pr.fresh\" = { \"false\" = \"merge-base-review\" } }")
+            .count(),
+        1
+    );
+    text.replace(
+        merge,
+        "reads = [\"base-merge.md\"]\nexpects = [\"commits\", \"clean\", \"doc:merge.md\"]\n",
+    )
+}
+
+/// Another ticket puts NOTES.txt on main, a file that this ticket does not touch, with a commit
+/// date `hours` hours ago. Gives the commit.
+fn old_work_on_main(p: &Project, hours: i64) -> String {
+    let root = p._dir.path();
+    let team = root.join("team");
+    git(
+        root,
+        &[
+            "clone",
+            "--quiet",
+            p.remote.to_str().unwrap(),
+            team.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(team.join("NOTES.txt"), "Release notes.\n").unwrap();
+    git(&team, &["add", "NOTES.txt"]);
+    let at =
+        vision::util::time::rfc3339(vision::util::time::now() - ::time::Duration::hours(hours));
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(&team)
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.name=team",
+            "-c",
+            "user.email=team@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "Add release notes",
+        ])
+        .env("GIT_AUTHOR_DATE", &at)
+        .env("GIT_COMMITTER_DATE", &at)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    git(&team, &["push", "--quiet", "origin", "HEAD:main"]);
+    git(&team, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn with_no_other_work_a_branch_that_lacks_old_work_of_its_base_takes_the_base_in() {
+    let p = Project::with_adapter(idle_adapter());
+    needs_the_person_at_refine(&p);
+    // The person did the ticket by hand, and its pull request waits for the review.
+    p.run(&["retry", KEY, "--step", "in-review"]).expect_code(0);
+    pull_request_by_hand(&p);
+    p.tick();
+    p.tick();
+    assert_eq!(p.step().as_deref(), Some("in-review"), "{}", p.report());
+
+    // Another ticket landed on main two days ago. While the ticket is stopped, it waits for the
+    // person, and no tick moves it.
+    let tip = old_work_on_main(&p, 48);
+    let before = p.head();
+    p.run(&["stop", KEY]).expect_code(0);
+    for _ in 0..2 {
+        p.run(&["tick"]).expect_code(0);
+    }
+    assert_eq!(p.step().as_deref(), Some("in-review"), "{}", p.report());
+    assert_eq!(p.flags(), ["stopped"]);
+    p.run(&["take", KEY]).expect_code(0);
+    assert!(p.flags().is_empty(), "{:?}", p.flags());
+
+    // Vision has no other work, so the branch takes main in: Merger commits the merge with no
+    // conflict, and the branch goes out with a CI run.
+    p.scenario(
+        "merger",
+        "merge-base-review",
+        json!([runs_then(
+            "git commit -q --no-edit",
+            result(
+                "Merged.",
+                &[(
+                    "merge.md",
+                    "# Merge of main into the branch of DEMO-12\n\nNo file had a conflict.\n"
+                )]
+            )
+        )]),
+    );
+    p.tick_until("the idle move", |p| {
+        p.step().as_deref() != Some("in-review")
+    });
+    assert_eq!(
+        p.step().as_deref(),
+        Some("merge-base-review"),
+        "{}",
+        p.report()
+    );
+    let step = p
+        .ledger()
+        .events_of_ticket(KEY)
+        .unwrap()
+        .into_iter()
+        .rfind(|e| e.kind == "step")
+        .expect("the idle move");
+    let detail: Value = serde_json::from_str(step.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        (
+            &detail["from"],
+            &detail["to"],
+            &detail["how"],
+            &detail["idle"],
+            &detail["value"]
+        ),
+        (
+            &json!("in-review"),
+            &json!("merge-base-review"),
+            &json!("idle pr.fresh = false"),
+            &json!("pr.fresh"),
+            &json!("false")
+        )
+    );
+    p.tick_until("the way back from the merge of main", |p| {
+        p.step().as_deref() == Some("in-review")
+    });
+    let merged = p.head();
+    assert_eq!(
+        git(&p.clone, &["rev-list", "--parents", "-n", "1", &merged]),
+        format!("{merged} {before} {tip}")
+    );
+    assert_eq!(p.remote_branch().as_deref(), Some(merged.as_str()));
+    assert_eq!(p.verbs_at(&merged), ["git.push", "ci.run"]);
+    let doc = p
+        .doc("base-merge.md")
+        .expect("the document of the merge of main");
+    assert!(
+        doc.contains("The branch of DEMO-12 lacks work of its base branch, and git merged each file with no conflict."),
+        "{doc}"
+    );
+
+    // The branch holds main now, so it is fresh, and no merge comes again.
+    for _ in 0..3 {
+        p.tick();
+    }
+    assert_eq!(p.step().as_deref(), Some("in-review"), "{}", p.report());
+    assert_eq!(p.counts()["entries"]["merge-base-review"], 1);
+}
+
 /// The adapter of the repo with the steps of the env staging before ready-to-merge: a deploy
 /// whose merge conflict goes to merge-staging, where Merger resolves it and deploy.merge pushes
-/// the merge.
+/// the merge. A merge whose branch moved goes back to deploy-staging, which starts it again.
 fn conflict_adapter() -> String {
     let anchor = "\n[[step]]\nid = \"ready-to-merge\"";
     let text = fast_adapter();
@@ -2604,14 +2778,30 @@ reads = ["deploy-conflict.md"]
 expects = ["doc:merge.md"]
 after = [{{ verb = "deploy.merge", args = {{ env = "staging" }} }}]
 next = "ready-to-merge"
+moved = "deploy-staging"
 {anchor}"#
         ),
     )
 }
 
-#[test]
-fn a_deploy_that_does_not_merge_goes_to_merger_and_deploy_merge_pushes_the_merge() {
-    let p = Project::with_adapter(conflict_adapter());
+/// The start of a test of [`conflict_adapter`]: a ticket with its pull request, and a branch
+/// staging where another ticket put multiply at the place where this ticket adds subtract.
+struct StagingConflict {
+    /// The folder of the other ticket, with its clone in `work`.
+    team: TempDir,
+    work: PathBuf,
+    /// The head of the ticket.
+    head: String,
+    /// The tip of staging, with multiply.
+    tip: String,
+    /// calc.sh with both functions, as Merger keeps it.
+    both: String,
+    /// The command of a turn of Merger: it puts `both` into the file of the merge folder. It does
+    /// not commit: the sandbox of a real turn cannot write the git folder of a worktree.
+    command: String,
+}
+
+fn staging_conflict(p: &Project) -> StagingConflict {
     // The env staging, with the branch staging, in the [adapter] table of this test only.
     let path = p.vision.join("config.toml");
     let mut doc: DocumentMut = std::fs::read_to_string(&path).unwrap().parse().unwrap();
@@ -2623,8 +2813,8 @@ fn a_deploy_that_does_not_merge_goes_to_merger_and_deploy_merge_pushes_the_merge
     doc["adapter"]["envs"] = toml_edit::value(envs);
     std::fs::write(&path, doc.to_string()).unwrap();
 
-    needs_the_person_at_refine(&p);
-    pull_request_by_hand(&p);
+    needs_the_person_at_refine(p);
+    pull_request_by_hand(p);
     let head = p.head();
     // Another ticket put multiply on staging, at the place where this ticket adds subtract.
     let team = TempDir::new().unwrap();
@@ -2647,14 +2837,32 @@ fn a_deploy_that_does_not_merge_goes_to_merger_and_deploy_merge_pushes_the_merge
     git(&work, &["commit", "--quiet", "-am", "Add multiply"]);
     git(&work, &["push", "--quiet", "origin", "staging"]);
     let tip = git(&work, &["rev-parse", "HEAD"]);
-
-    // Merger keeps both functions in the file of the merge folder. It does not commit: the
-    // sandbox of a real turn cannot write the git folder of a worktree.
     let both =
         format!("{TOY_CALC}{multiply}\n# Gives a minus b.\nsubtract() {{ echo $(($1 - $2)); }}\n");
     let resolved = team.path().join("calc.sh");
     std::fs::write(&resolved, &both).unwrap();
     let command = format!("cp '{}' .vision/merge/staging/calc.sh", resolved.display());
+    StagingConflict {
+        team,
+        work,
+        head,
+        tip,
+        both,
+        command,
+    }
+}
+
+#[test]
+fn a_deploy_that_does_not_merge_goes_to_merger_and_deploy_merge_pushes_the_merge() {
+    let p = Project::with_adapter(conflict_adapter());
+    let StagingConflict {
+        team: _team,
+        head,
+        tip,
+        both,
+        command,
+        ..
+    } = staging_conflict(&p);
     p.scenario(
         "merger",
         "merge-staging",
@@ -2733,6 +2941,93 @@ fn a_deploy_that_does_not_merge_goes_to_merger_and_deploy_merge_pushes_the_merge
     assert_eq!(git(&p.clone, &["symbolic-ref", "--short", "HEAD"]), BRANCH);
     assert_eq!(p.head(), head);
     assert_eq!(git(&p.clone, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_merge_whose_branch_moved_starts_again_at_the_new_tip_with_no_flag() {
+    let p = Project::with_adapter(conflict_adapter());
+    let StagingConflict {
+        team: _team,
+        work,
+        head,
+        both,
+        command,
+        ..
+    } = staging_conflict(&p);
+    // Merger resolves the conflict in each visit of merge-staging.
+    let turn = || {
+        runs_then(
+            &command,
+            result(
+                "Merged.",
+                &[(
+                    "merge.md",
+                    "# Merge of DEMO-12 into staging\n\n## calc.sh\n\nBoth functions stay.\n",
+                )],
+            ),
+        )
+    };
+    p.scenario("merger", "merge-staging", json!([turn(), turn()]));
+
+    p.run(&["retry", KEY, "--step", "deploy-staging"])
+        .expect_code(0);
+    p.tick_until("the first merge", |p| {
+        p.step().as_deref() == Some("merge-staging")
+    });
+    // Another ticket lands on staging while Merger works, so the first merge cannot go there.
+    std::fs::write(work.join("NOTES.md"), "A note of another ticket.\n").unwrap();
+    git(&work, &["add", "NOTES.md"]);
+    git(&work, &["commit", "--quiet", "-m", "Add a note"]);
+    git(&work, &["push", "--quiet", "origin", "staging"]);
+    let tip = git(&work, &["rev-parse", "HEAD"]);
+    p.tick_until("the merge on staging", |p| {
+        p.step().as_deref() == Some("ready-to-merge")
+    });
+
+    // deploy.merge failed because staging moved. The ticket went back to deploy-staging with
+    // its failed operations freed and no flag, and the deploy started the merge again.
+    let back = p
+        .ledger()
+        .events_of_ticket(KEY)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "step")
+        .find_map(|e| {
+            let detail: Value = serde_json::from_str(e.detail.as_deref()?).ok()?;
+            (detail["to"] == "deploy-staging" && detail["from"] == "merge-staging")
+                .then_some(detail)
+        })
+        .unwrap_or_else(|| panic!("no move back to deploy-staging. {}", p.report()));
+    assert_eq!(
+        (&back["how"], &back["moved"]),
+        (&json!("moved deploy.merge"), &json!("deploy.merge")),
+        "{back}"
+    );
+    assert!(
+        back["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("staging moved from"),
+        "{back}"
+    );
+    // The failed deploy of the conflict and the failed deploy.merge.
+    assert_eq!(back["released"], json!(2), "{back}");
+    assert!(p.flags().is_empty(), "{:?}", p.flags());
+
+    // The second merge is the merge of the head into the new tip.
+    let merge = git(&p.remote, &["rev-parse", "refs/heads/staging"]);
+    assert_eq!(
+        git(&p.remote, &["rev-list", "--parents", "-n", "1", &merge]),
+        format!("{merge} {tip} {head}")
+    );
+    assert_eq!(
+        git(&p.remote, &["show", "refs/heads/staging:calc.sh"]),
+        both.trim_end()
+    );
+    assert_eq!(
+        git(&p.remote, &["show", "refs/heads/staging:NOTES.md"]),
+        "A note of another ticket."
+    );
 }
 
 #[test]

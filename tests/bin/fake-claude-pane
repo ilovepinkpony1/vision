@@ -10,7 +10,9 @@ fake-herdr types into the pane (the file that .fake-herdr-typed names), takes th
 assistant message, and an optional "sleep" in seconds before it. The prompt "/exit" ends the
 session with the hook SessionEnd. With no reply left, the session waits for the next prompt.
 A reply {"fail": "<error>"} runs the hook StopFailure instead of Stop. `fake.dialogs` is a
-number of folder dialogs that wait on the screen of the pane before the session starts.
+number of folder dialogs that wait on the screen of the pane before the session starts. With
+`fake.setup`, the first screen of the setup of Claude Code waits on the screen, as after
+/logout, and the session never starts.
 """
 import json
 import os
@@ -79,6 +81,19 @@ def main():
                 with open(screen, "w") as f:
                     f.write("To go on without it, start again without --add-dir /plugins/p%d.\n$ \n" % i)
                 return 1
+        # The theme screen of the setup, as Claude Code shows it after /logout. No key of the
+        # supervisor gets past it, so the session waits there.
+        if facts.get("fake", {}).get("setup"):
+            with open(screen, "w") as f:
+                f.write(" Let's get started.\n\n Choose the text style that looks best with your terminal\n"
+                        " To change this later, run /theme\n\n ❯ 1. Dark mode ✔\n   2. Light mode\n\n"
+                        " ╌╌╌╌╌╌╌╌╌╌╌╌\n"
+                        "  1  function greet() {\n  2 -  console.log(\"Hello, World!\");\n"
+                        "  2 +  console.log(\"Hello, Claude!\");\n  3  }\n"
+                        " ╌╌╌╌╌╌╌╌╌╌╌╌\n"
+                        "  Syntax theme: Monokai Extended (ctrl+t to disable)\n")
+            while True:
+                time.sleep(0.1)
     hook("SessionStart", {"source": "startup", "model": model})
     pending = [first]
     seen = 0

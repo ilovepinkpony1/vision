@@ -7,20 +7,20 @@
  ◉ build                you│ │ Fix the cause, then press r to start the step bui… │ │ commits    none to push
  ○ review                  │ ╰────────────────────────────────────────────────────╯ │
  ○ open-pr                 │ ACTIVITY ───────────────────────────────────────────── │ QUESTIONS
- ○ ci                      │ All 13  Agents 7  Questions 0  Steps 3  Writes 1     › │ to you                0
- ○ fix-ci        ╭─ Retry DEMO-12 ──────────────────────────────────────────────────────────╮ry             1
- ○ ready         │                                                                          │Judge          0
- ○ comments      │  Start the step build of DEMO-12 again?                                  │
- ○ ci-review     │                                                                          │
- ○ ready-to-merge│  A rule stopped it: the proof did not pass at 1a2b3c4d5e6f.              │       3f2a1b4 ✓
- ○ done          │                                                                          │               -
-                 │  Vision clears the flag, and the step build starts again with a new      │               -
- TEAM            │  turn of builder. Its message says why the step stopped.                 │               -
- ✓ scout     fabl│                                                                          │
- ✓ builder   opus│  enter retry    esc cancel                                               │
- · reviewer  opus│                                                                          │━━━━━━ 31% of 60
- · tester    opus╰──────────────────────────────────────────────────────────────────────────╯ts at 18:00
- · shepherd  opus-5-5 high │                add a CSV writer and keep the order of  │ 7d ━━━━━━━━━━ 71% of 85
+ ○ ci            ╭─ Retry DEMO-12 ──────────────────────────────────────────────────────────╮               0
+ ○ fix-ci        │                                                                          │ry             1
+ ○ ready         │  Start the step build of DEMO-12 again?                                  │Judge          0
+ ○ comments      │                                                                          │
+ ○ ci-review     │  A rule stopped it: the proof did not pass at 1a2b3c4d5e6f.              │
+ ○ ready-to-merge│                                                                          │       3f2a1b4 ✓
+ ○ done          │  The step build starts again with a new turn of builder. Its message     │               -
+                 │  says why the step stopped.                                              │               -
+ TEAM            │  C opens Claude Code in a new Herdr tab, with a brief about DEMO-12.     │               -
+ ✓ scout     fabl│  The ticket stays as it is.                                              │
+ ✓ builder   opus│                                                                          │
+ · reviewer  opus│  enter retry    C discuss with Claude    esc cancel                      │━━━━━━       31%
+ · tester    opus│                                                                          │ts at 18:00
+ · shepherd  opus╰──────────────────────────────────────────────────────────────────────────╯━━━━━━       71%
  · judge     fable-5-2 high│                the columns that the plan names.        │
  · curator   fable-5-2 high│ 14:25:03 says  3 tests pass. I add a test for an empty │ ENGINE
                            │                month next.                             │ ● on   last pass 2s ago

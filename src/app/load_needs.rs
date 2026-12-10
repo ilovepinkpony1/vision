@@ -5,10 +5,13 @@
 //! status rows, the open proposals of the Curator, and the notices that wait. The read of a
 //! check of a chain is here too. None of them changes the state.
 //!
-//! The cards of one asking id become one item: the form of a set of questions.
+//! The cards of one asking id become one item: the form of a set of questions. Each flag names
+//! the other flags with the same reason, before the card keeps only the items of its ticket.
 
 use super::chain::{Check, CheckFacts, OpFacts};
-use super::needs::{FlagItem, Gone, NeedItem, PlanItem, ProposalItem, QuestionSet, WriteItem};
+use super::needs::{
+    link_same, FlagItem, Gone, NeedItem, PlanItem, ProposalItem, QuestionSet, WriteItem,
+};
 use crate::adapter::{self, Adapter};
 use crate::config::Config;
 use crate::ctx::Ctx;
@@ -131,6 +134,7 @@ fn read_needs(paths: &Paths) -> anyhow::Result<Vec<NeedItem>> {
             }
         }
     }
+    link_same(&mut items);
     // The drafts of each form, from the drafts file of its ticket. The first form of a ticket
     // also names the drafts whose questions have a final answer now, or no longer exist.
     let waiting: Vec<&str> = cards.iter().map(|c| c.id.as_str()).collect();
@@ -238,6 +242,10 @@ fn flag_item(
         check: facts.check.clone(),
         writes_only: facts.writes_only(),
         stopped: view.flags.iter().any(|f| f.flag == STOPPED),
+        same: Vec::new(),
+        explained: (flag == NEEDS_YOU)
+            .then(|| facts.explained.clone())
+            .flatten(),
     })
 }
 

@@ -40,7 +40,9 @@ use crate::ctx::Ctx;
 use crate::tick::{Pass, TurnStart};
 
 pub use codex::ran_on_codex;
-pub use collect::{collect, outcome, Collected, TurnOutcome, TurnStatus, CONTINUE};
+pub use collect::{
+    collect, outcome, session_started, Collected, TurnOutcome, TurnStatus, CONTINUE,
+};
 pub use control::{
     kill_all, kill_turn, running_turn_of, running_turns, tell, tell_from_person, RunningTurn, Told,
 };

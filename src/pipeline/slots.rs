@@ -1,10 +1,13 @@
 //! The slots (section 11.3). Each clone of `clones` is a slot, and a ticket that is not stopped
 //! holds the slot that its row names. A ticket at a wait step that only watches needs no work
 //! tree. When another ticket needs a slot and none is free, it gives its slot and stays in the
-//! background, where the tick still watches it with the head of its row. The tickets that need a
-//! slot form a queue: first the tickets that started, then the takes that wait for their first
+//! background, where the tick still watches it with the head of its row. A ticket that waits
+//! for the person gives its slot too, when no work of it stays only in the clone. The tickets
+//! that need a slot form a queue: first the tickets that gave their slot while they waited for
+//! the person, then the other tickets that started, then the takes that wait for their first
 //! slot. [`assign`] gives the slots in that order, at each tick and at each `vision take`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ::time::OffsetDateTime;
@@ -19,11 +22,29 @@ use super::state::{
 };
 use crate::adapter::{self, Adapter, Step, StepKind};
 use crate::ctx::Ctx;
-use crate::executor::{short, Outcome};
+use crate::executor::{self, short, OpState, Outcome};
+use crate::ledger::questions::{STATE_ASKED, STATE_PROPOSED};
 use crate::ledger::{Event, Ledger, TicketRow};
 use crate::paths::{expand_tilde, tilde_display, TicketKey};
 use crate::tick::Pass;
 use crate::util::{git, time};
+
+/// The folder of the ticket where `vision discuss` writes its briefs.
+pub const DISCUSS_DIR: &str = "discuss";
+
+/// The tickets that wait for the person, by key, each with the moment when it began to wait.
+type Waits = BTreeMap<String, String>;
+
+/// Why a ticket can give the slot that it holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Gives {
+    /// It cannot give it now.
+    No,
+    /// Its step only watches.
+    Idle,
+    /// It waits for the person, and no work of it stays only in the clone.
+    Waits,
+}
 
 /// A take of `vision take` that joins the end of the queue. It starts in the same pass when it
 /// gets a slot. Else its row waits in the queue.
@@ -59,8 +80,10 @@ impl NewTake {
 pub(crate) struct Took {
     pub key: String,
     pub clone: PathBuf,
-    /// The ticket that gave the slot and went to the background, if one did.
+    /// The ticket that gave the slot, if one did.
     pub from: Option<String>,
+    /// That ticket waits for the person. Else it went to the background.
+    pub waits: bool,
     /// The line of a take that started.
     pub line: Option<String>,
 }
@@ -177,26 +200,49 @@ pub(crate) fn assign(
     let adapter = adapter::load(ctx)?;
     let at = time::rfc3339(now);
     let mut tickets = active_tickets(ledger)?;
-    let queue = queue_of(ctx, ledger, &adapter, &tickets, new.is_some());
+    let waits = waits_of(ledger, &tickets);
+    let queue = queue_of(ctx, ledger, &adapter, &tickets, &waits, new.is_some());
     let mut slots = slots_of(&clones, &tickets);
-    let mut idle: Vec<Option<bool>> = vec![None; tickets.len()];
+    let mut gives: Vec<Option<Gives>> = vec![None; tickets.len()];
     let mut given = Given::default();
     let mut moved = vec![false; tickets.len()];
     let mut waiting: Vec<Wants> = Vec::new();
+    // Each ticket that waits for its own clone, with that clone.
+    let mut bound_to: Vec<Option<String>> = vec![None; tickets.len()];
+    // A ticket that can take any slot found none: each ticket after it waits too. A ticket that
+    // waits only for its own clone keeps no other ticket from a slot.
+    let mut stuck = false;
     for wants in queue {
-        if !waiting.is_empty() {
+        if stuck {
             waiting.push(wants);
             continue;
         }
-        let last = match wants {
-            Wants::Row(i) => tickets[i].counts.slot.as_ref().and_then(|s| s.last.clone()),
-            Wants::New => None,
+        let (last, bound) = match wants {
+            Wants::Row(i) => {
+                let last = tickets[i].counts.slot.as_ref().and_then(|s| s.last.clone());
+                let bound = last.clone().filter(|_| session_waits(ledger, &tickets[i]));
+                (last, bound)
+            }
+            Wants::New => (None, None),
         };
-        let pick = match free_slot(&slots, last.as_deref()) {
+        let only = bound.as_deref().and_then(|b| expand_tilde(b).ok());
+        let pick = match free_slot(&slots, last.as_deref(), only.as_deref()) {
             Some(s) => Some(s),
-            None => idle_slot(ctx, ledger, &adapter, &tickets, &slots, &mut idle),
+            None => Picker {
+                ctx,
+                ledger,
+                adapter: &adapter,
+                tickets: &tickets,
+                waits: &waits,
+                fetch: true,
+            }
+            .giving_slot(&slots, &mut gives, only.as_deref()),
         };
         let Some(s) = pick else {
+            if let Wants::Row(i) = wants {
+                bound_to[i] = bound.clone();
+            }
+            stuck = bound.is_none();
             waiting.push(wants);
             continue;
         };
@@ -204,19 +250,22 @@ pub(crate) fn assign(
             Wants::Row(i) => tickets[i].key.to_string(),
             Wants::New => new.map(|n| n.key.to_string()).unwrap_or_default(),
         };
-        let mut from = None;
+        let (mut from, mut waits_for_you) = (None, false);
         if let Some(h) = slots[s].holder {
-            if let Err(e) = release(ctx, ledger, &mut tickets[h], &slots[s].path, &to, &at) {
+            let how = gives[h].unwrap_or(Gives::Idle);
+            waits_for_you = how == Gives::Waits;
+            if let Err(e) = release(ctx, ledger, &mut tickets[h], &slots[s].path, &to, &at, how) {
                 ctx.log(&format!(
                     "slots: {} could not give the clone {}: {e:#}",
                     tickets[h].key,
                     slots[s].path.display()
                 ));
-                idle[h] = Some(false);
+                gives[h] = Some(Gives::No);
+                stuck = bound.is_none();
                 waiting.push(wants);
                 continue;
             }
-            idle[h] = Some(false);
+            gives[h] = Some(Gives::No);
             from = Some(tickets[h].key.to_string());
             slots[s].holder = None;
         }
@@ -249,6 +298,7 @@ pub(crate) fn assign(
                     key: to,
                     clone: path,
                     from,
+                    waits: waits_for_you,
                     line,
                 });
             }
@@ -271,7 +321,8 @@ pub(crate) fn assign(
         let place = n + 1;
         match *wants {
             Wants::Row(i) => {
-                wait_flag(ctx, ledger, &mut tickets[i], place, &at)?;
+                let bound = bound_to[i].clone();
+                wait_flag(ctx, ledger, &mut tickets[i], place, bound.as_deref(), &at)?;
                 given.waits.push((tickets[i].key.to_string(), place));
             }
             Wants::New => {
@@ -308,8 +359,9 @@ pub(crate) fn assign(
 }
 
 /// A continue of a stopped ticket that holds no slot, or whose clone another ticket holds: a
-/// free slot, else the slot of an idle ticket. The clone moves to the branch of the ticket at
-/// the tip of that branch, and the row names the clone. With no slot, it stops with the reason.
+/// free slot, else the slot of an idle ticket, else the slot of a ticket that waits for the
+/// person. The clone moves to the branch of the ticket at the tip of that branch, and the row
+/// names the clone. With no slot, it stops with the reason.
 pub(crate) fn claim(
     ctx: &Ctx,
     ledger: &Ledger,
@@ -323,12 +375,21 @@ pub(crate) fn claim(
         .into_iter()
         .filter(|t| t.key != ticket.key)
         .collect();
+    let waits = waits_of(ledger, &tickets);
     let mut slots = slots_of(&clones, &tickets);
-    let mut idle: Vec<Option<bool>> = vec![None; tickets.len()];
+    let mut gives: Vec<Option<Gives>> = vec![None; tickets.len()];
     let last = ticket.counts.slot.as_ref().and_then(|s| s.last.clone());
-    let pick = match free_slot(&slots, last.as_deref()) {
+    let pick = match free_slot(&slots, last.as_deref(), None) {
         Some(s) => Some(s),
-        None => idle_slot(ctx, ledger, adapter, &tickets, &slots, &mut idle),
+        None => Picker {
+            ctx,
+            ledger,
+            adapter,
+            tickets: &tickets,
+            waits: &waits,
+            fetch: true,
+        }
+        .giving_slot(&slots, &mut gives, None),
     };
     let Some(s) = pick else {
         let mut text = format!("no slot is free for {} now:", ticket.key);
@@ -358,6 +419,7 @@ pub(crate) fn claim(
             &slots[s].path,
             ticket.key.as_str(),
             &at,
+            gives[h].unwrap_or(Gives::Idle),
         )?;
         slots[s].holder = None;
     }
@@ -405,9 +467,12 @@ pub(crate) fn take_line(key: &str, step: &str, given: &Given) -> String {
             )
         });
         if let Some(from) = &took.from {
-            line.push_str(&format!(
-                " {from} gave its slot: it waits in the background, and Vision still watches it."
-            ));
+            let why = if took.waits {
+                "it waits for you, and it is first in line when it can go on"
+            } else {
+                "it waits in the background, and Vision still watches it"
+            };
+            line.push_str(&format!(" {from} gave its slot: {why}."));
         }
         return line;
     }
@@ -440,22 +505,34 @@ pub fn next_slot(ctx: &Ctx) -> Result<String> {
     }
     let adapter = adapter::load(ctx)?;
     let tickets = active_tickets(&ledger)?;
-    let queue = queue_of(ctx, &ledger, &adapter, &tickets, false);
+    let waits = waits_of(&ledger, &tickets);
+    let queue = queue_of(ctx, &ledger, &adapter, &tickets, &waits, false);
     let slots = slots_of(&clones, &tickets);
     let show = |p: &Path| tilde_display(p);
     if queue.is_empty() {
         if let Some(slot) = slots.iter().find(|s| s.free) {
             return Ok(format!("{} is free", show(&slot.path)));
         }
-        for slot in &slots {
-            let Some(h) = slot.holder else { continue };
-            if is_idle(ctx, &ledger, &adapter, &tickets[h], &slot.path, false) {
-                return Ok(format!(
-                    "{}: {} only watches, so it gives its slot",
-                    show(&slot.path),
-                    tickets[h].key
-                ));
-            }
+        let mut gives: Vec<Option<Gives>> = vec![None; tickets.len()];
+        let pick = Picker {
+            ctx,
+            ledger: &ledger,
+            adapter: &adapter,
+            tickets: &tickets,
+            waits: &waits,
+            fetch: false,
+        }
+        .giving_slot(&slots, &mut gives, None);
+        if let Some((s, h)) = pick.and_then(|s| slots[s].holder.map(|h| (s, h))) {
+            let why = match gives[h] {
+                Some(Gives::Waits) => "waits for you",
+                _ => "only watches",
+            };
+            return Ok(format!(
+                "{}: {} {why}, so it gives its slot",
+                show(&slots[s].path),
+                tickets[h].key
+            ));
         }
     }
     let mut text = format!(
@@ -475,19 +552,57 @@ pub fn next_slot(ctx: &Ctx) -> Result<String> {
     bail!(text)
 }
 
+/// The tickets that wait for the person, each with the moment when it began to wait: a ticket
+/// whose one flag is `needs-you`, and a ticket with no flag whose cards wait for the person.
+fn waits_of(ledger: &Ledger, tickets: &[Ticket]) -> Waits {
+    let mut waits = Waits::new();
+    for ticket in tickets {
+        if ticket.flags.len() == 1 && ticket.flags[0] == NEEDS_YOU {
+            let at = ticket
+                .counts
+                .reasons
+                .get(NEEDS_YOU)
+                .map(|r| r.at.clone())
+                .unwrap_or_default();
+            waits.insert(ticket.key.to_string(), at);
+        }
+    }
+    let cards = ledger
+        .questions_in_states(&[STATE_PROPOSED, STATE_ASKED])
+        .unwrap_or_default();
+    for card in cards {
+        let free = tickets
+            .iter()
+            .any(|t| t.key.as_str() == card.ticket && t.flags.is_empty());
+        if free {
+            // The rows come oldest first: the first card of a ticket says when it began to wait.
+            waits
+                .entry(card.ticket.clone())
+                .or_insert_with(|| card.created.clone().unwrap_or_default());
+        }
+    }
+    waits
+}
+
 /// The queue: the tickets that started and need a slot, in the order of the entry into their
-/// step, then the takes that wait, in the order of the take, then the new take.
+/// step, then the takes that wait, in the order of the take, then the new take. A ticket that
+/// gave its slot while it waited for the person comes first. A ticket that still waits for the
+/// person needs no slot yet.
 fn queue_of(
     ctx: &Ctx,
     ledger: &Ledger,
     adapter: &Adapter,
     tickets: &[Ticket],
+    waits: &Waits,
     new: bool,
 ) -> Vec<Wants> {
     let mut started = Vec::new();
     let mut takes = Vec::new();
     for (i, ticket) in tickets.iter().enumerate() {
         if ticket.has_clone() || ticket.flags.iter().any(|f| f != WAITS_FOR_SLOT) {
+            continue;
+        }
+        if waits.contains_key(ticket.key.as_str()) {
             continue;
         }
         if let Some(take) = queued_take(ticket) {
@@ -497,9 +612,14 @@ fn queue_of(
         let Some(step) = adapter.step(ticket.state()) else {
             continue;
         };
+        let back = ticket
+            .counts
+            .slot
+            .as_ref()
+            .is_some_and(|s| s.waited.is_some());
         match needs_no_slot(ctx, ledger, ticket, step) {
             Ok(true) => {}
-            Ok(false) => started.push((ticket.visit().at, i)),
+            Ok(false) => started.push((!back, ticket.visit().at, i)),
             Err(e) => ctx.log(&format!(
                 "slots: could not read whether {} needs a slot: {e:#}",
                 ticket.key
@@ -510,13 +630,39 @@ fn queue_of(
     takes.sort();
     let mut out: Vec<Wants> = started
         .into_iter()
-        .chain(takes)
-        .map(|(_, i)| Wants::Row(i))
+        .map(|(_, _, i)| Wants::Row(i))
+        .chain(takes.into_iter().map(|(_, i)| Wants::Row(i)))
         .collect();
     if new {
         out.push(Wants::New);
     }
     out
+}
+
+/// True when a session of the ticket waits to resume in the clone that it held last, so that
+/// only that clone can take it: the first turn of its visit resumes a session, or a turn that
+/// asked cards in this visit still waits for its resume with the answers.
+fn session_waits(ledger: &Ledger, ticket: &Ticket) -> bool {
+    let visit = ticket.visit();
+    let key = ticket.key.as_str();
+    if visit.resume.is_some() {
+        let turns = ledger
+            .step_turn_ids(key, &visit.step)
+            .map_or(0, |ids| ids.len());
+        if turns <= visit.turns as usize {
+            return true;
+        }
+    }
+    let cards = ledger.questions_of_ticket(key).unwrap_or_default();
+    cards.iter().any(|card| {
+        // The batch of an ask step has no session: the pipeline owns it.
+        !card.turn.starts_with("ask:")
+            && card
+                .created
+                .as_deref()
+                .is_some_and(|c| c >= visit.at.as_str())
+            && !ledger.questions_resumed(&card.turn).unwrap_or(true)
+    })
 }
 
 /// The slots in the order of `clones`: who holds each one, and whether it is free.
@@ -562,8 +708,11 @@ fn slots_of(clones: &[PathBuf], tickets: &[Ticket]) -> Vec<Slot> {
 }
 
 /// The free slot for a ticket: the clone that it held last when that one is free, else the
-/// first free clone.
-fn free_slot(slots: &[Slot], last: Option<&str>) -> Option<usize> {
+/// first free clone. With `only`, that clone or none.
+fn free_slot(slots: &[Slot], last: Option<&str>, only: Option<&Path>) -> Option<usize> {
+    if let Some(only) = only {
+        return slots.iter().position(|s| s.free && same_dir(&s.path, only));
+    }
     if let Some(last) = last.and_then(|l| expand_tilde(l).ok()) {
         if let Some(s) = slots
             .iter()
@@ -575,31 +724,87 @@ fn free_slot(slots: &[Slot], last: Option<&str>) -> Option<usize> {
     slots.iter().position(|s| s.free)
 }
 
-/// The slot of an idle ticket: of the idle tickets, the one that began to watch first.
-/// `idle` keeps the answer for each ticket of the list, so that each one is tested once.
-fn idle_slot(
+/// What the pick of a slot that a ticket gives reads: the tickets of the pass, and the ones
+/// that wait for the person. `fetch` lets the test of a head fetch its branch.
+struct Picker<'a> {
+    ctx: &'a Ctx,
+    ledger: &'a Ledger,
+    adapter: &'a Adapter,
+    tickets: &'a [Ticket],
+    waits: &'a Waits,
+    fetch: bool,
+}
+
+impl Picker<'_> {
+    /// The slot that a ticket gives: of the idle tickets, the one that began to watch first,
+    /// else, of the tickets that wait for the person, the one that waits longest. With `only`,
+    /// that clone or none. `gives` keeps the answer for each ticket of the list, so that each
+    /// one is tested once.
+    fn giving_slot(
+        &self,
+        slots: &[Slot],
+        gives: &mut [Option<Gives>],
+        only: Option<&Path>,
+    ) -> Option<usize> {
+        let mut best: Option<((u8, String), usize)> = None;
+        for (s, slot) in slots.iter().enumerate() {
+            if only.is_some_and(|o| !same_dir(&slot.path, o)) {
+                continue;
+            }
+            let Some(h) = slot.holder else { continue };
+            let ticket = &self.tickets[h];
+            let how = *gives[h].get_or_insert_with(|| {
+                gives_how(
+                    self.ctx,
+                    self.ledger,
+                    self.adapter,
+                    ticket,
+                    &slot.path,
+                    self.waits,
+                    self.fetch,
+                )
+            });
+            let rank = match how {
+                Gives::No => continue,
+                Gives::Idle => {
+                    let visit = ticket.visit();
+                    (0, visit.since.unwrap_or(visit.at))
+                }
+                Gives::Waits => (
+                    1,
+                    self.waits
+                        .get(ticket.key.as_str())
+                        .cloned()
+                        .unwrap_or_default(),
+                ),
+            };
+            if best.as_ref().is_none_or(|(b, _)| rank < *b) {
+                best = Some((rank, s));
+            }
+        }
+        best.map(|(_, s)| s)
+    }
+}
+
+/// Whether the ticket can give the slot of `clone` that it holds, and why.
+fn gives_how(
     ctx: &Ctx,
     ledger: &Ledger,
     adapter: &Adapter,
-    tickets: &[Ticket],
-    slots: &[Slot],
-    idle: &mut [Option<bool>],
-) -> Option<usize> {
-    let mut best: Option<(String, usize)> = None;
-    for (s, slot) in slots.iter().enumerate() {
-        let Some(h) = slot.holder else { continue };
-        let is = *idle[h]
-            .get_or_insert_with(|| is_idle(ctx, ledger, adapter, &tickets[h], &slot.path, true));
-        if !is {
-            continue;
-        }
-        let visit = tickets[h].visit();
-        let since = visit.since.unwrap_or(visit.at);
-        if best.as_ref().is_none_or(|(b, _)| since < *b) {
-            best = Some((since, s));
-        }
+    ticket: &Ticket,
+    clone: &Path,
+    waits: &Waits,
+    fetch: bool,
+) -> Gives {
+    if is_idle(ctx, ledger, adapter, ticket, clone, fetch) {
+        return Gives::Idle;
     }
-    best.map(|(_, s)| s)
+    match waits.get(ticket.key.as_str()) {
+        Some(since) if waits_safely(ctx, ledger, adapter, ticket, clone, since, fetch) => {
+            Gives::Waits
+        }
+        _ => Gives::No,
+    }
 }
 
 /// True when the ticket can give its slot: it has no flag, no turn of it runs, its step only
@@ -635,6 +840,147 @@ fn is_idle(
         return false;
     };
     on_remote(clone, ticket, &head, adapter, fetch)
+}
+
+/// True when a ticket that waits for the person since `since` can give its slot, because no
+/// work of it stays only in the clone: no turn, job, or write of it runs or waits, its work
+/// tree is clean, each worktree of git inside the clone is clean and has its commit in a ref,
+/// and its head is on the remote. A ticket that the person discusses keeps its clone: the
+/// session of `vision discuss` works there.
+fn waits_safely(
+    ctx: &Ctx,
+    ledger: &Ledger,
+    adapter: &Adapter,
+    ticket: &Ticket,
+    clone: &Path,
+    since: &str,
+    fetch: bool,
+) -> bool {
+    let key = ticket.key.as_str();
+    if ledger.running_turns_of_ticket(key).map_or(true, |n| n > 0) {
+        return false;
+    }
+    if !executor::runs::of_ticket(&ctx.paths, key).is_empty() {
+        return false;
+    }
+    let settled = executor::operations_of(ledger, &ticket.key).is_ok_and(|ops| {
+        ops.iter()
+            .all(|op| matches!(op.state, OpState::Confirmed | OpState::Failed))
+    });
+    if !settled || discussed_since(ctx, &ticket.key, since) {
+        return false;
+    }
+    if !clone.is_dir() || !dirty_lines(clone).is_ok_and(|d| d.is_empty()) {
+        return false;
+    }
+    if !worktrees_settled(clone) {
+        return false;
+    }
+    let Ok(head) = head_of(clone) else {
+        return false;
+    };
+    on_remote(clone, ticket, &head, adapter, fetch)
+}
+
+/// True when the person started a `vision discuss` session about the ticket at `since` or
+/// later: the name of each brief is the time of its start.
+fn discussed_since(ctx: &Ctx, key: &TicketKey, since: &str) -> bool {
+    let Ok(since) = time::parse_rfc3339(since) else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(ctx.paths.ticket_dir(key).join(DISCUSS_DIR)) else {
+        return false;
+    };
+    entries.filter_map(|e| e.ok()).any(|entry| {
+        let path = entry.path();
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| time::parse_compact(s).ok())
+            .is_some_and(|at| at >= since)
+    })
+}
+
+/// True when each worktree of git inside the clone, such as the fix folder of an env, has no
+/// change and has its commit in a ref, so that no work stays only there. A worktree whose
+/// folder is gone counts as settled.
+fn worktrees_settled(clone: &Path) -> bool {
+    let Ok(list) = git::run(clone, &["worktree", "list", "--porcelain"]) else {
+        return false;
+    };
+    let top = clone.canonicalize().unwrap_or_else(|_| clone.to_path_buf());
+    let mut folder: Option<PathBuf> = None;
+    for line in list.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            folder = Path::new(path).canonicalize().ok();
+            continue;
+        }
+        let Some(head) = line.strip_prefix("HEAD ") else {
+            continue;
+        };
+        let Some(dir) = folder.take() else { continue };
+        if dir == top || !dir.starts_with(&top) {
+            continue;
+        }
+        if !dirty_lines(&dir).is_ok_and(|d| d.is_empty()) {
+            return false;
+        }
+        let held = git::run(
+            clone,
+            &[
+                "for-each-ref",
+                "--count=1",
+                "--format=%(refname)",
+                "--contains",
+                head,
+            ],
+        )
+        .is_ok_and(|t| !t.trim().is_empty());
+        if !held {
+            return false;
+        }
+    }
+    true
+}
+
+/// The clone of `clones` that holds the folder, such as the working folder of a turn.
+pub(crate) fn clone_holding(clones: &[PathBuf], folder: &Path) -> Option<PathBuf> {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let folder = real(folder);
+    clones
+        .iter()
+        .find(|clone| folder.starts_with(real(clone)))
+        .cloned()
+}
+
+/// The clone that holds `folder` when the ticket gave its slot to another ticket while it waited
+/// for the person, and does not hold that clone now: a session of that folder must not work
+/// there now. `None` when the ticket holds that clone, or when no clone of `clones` holds the
+/// folder. `None` also for a ticket that gave its slot in the background, as before the slots
+/// of waiting tickets: the person can still open its session.
+pub(crate) fn lost_clone(
+    ctx: &Ctx,
+    ledger: &Ledger,
+    key: &str,
+    folder: &Path,
+) -> Result<Option<PathBuf>> {
+    let Some(row) = ledger.ticket(key)? else {
+        return Ok(None);
+    };
+    if !Counts::of(&row).slot.is_some_and(|s| s.waited.is_some()) {
+        return Ok(None);
+    }
+    let clones = ctx.config()?.clone_paths()?;
+    let Some(clone) = clone_holding(&clones, folder) else {
+        return Ok(None);
+    };
+    let held = row
+        .clone
+        .filter(|c| !c.trim().is_empty())
+        .and_then(|c| expand_tilde(&c).ok());
+    Ok(match held {
+        Some(held) if same_dir(&held, &clone) => None,
+        _ => Some(clone),
+    })
 }
 
 /// True when the remote has the head, so that no commit stays only in the clone: the pull
@@ -679,8 +1025,9 @@ fn on_remote(clone: &Path, ticket: &Ticket, head: &str, adapter: &Adapter, fetch
     git::run(clone, &["fetch", "--quiet", &remote, &branch]).is_ok() && held()
 }
 
-/// An idle ticket gives its slot to `to`: its row names no clone, and its head is the head of
-/// the clone. The clone keeps the branch until the next ticket switches it.
+/// An idle ticket, or one that waits for the person (`how`), gives its slot to `to`: its row
+/// names no clone, and its head is the head of the clone. The clone keeps the branch until the
+/// next ticket switches it.
 fn release(
     ctx: &Ctx,
     ledger: &Ledger,
@@ -688,12 +1035,18 @@ fn release(
     clone: &Path,
     to: &str,
     at: &str,
+    how: Gives,
 ) -> Result<()> {
     let head = head_of(clone)?;
     let text = clone.display().to_string();
+    let waited = how == Gives::Waits;
     let note = ticket.counts.slot.get_or_insert_with(SlotNote::default);
     note.last = Some(text.clone());
-    note.background = Some(at.to_string());
+    if waited {
+        note.waited = Some(at.to_string());
+    } else {
+        note.background = Some(at.to_string());
+    }
     let key = ticket.key.as_str();
     in_tx(ledger, |ledger| {
         ledger.set_ticket_clone(key, None, at)?;
@@ -705,17 +1058,20 @@ fn release(
             &ticket.counts.text(),
             at,
         )?;
-        ledger.add_event(
-            &Event::now("tick", "slot")
-                .ticket(key)
-                .detail(json!({"gave": text, "to": to, "head": head, "step": ticket.state()})),
-        )?;
+        ledger.add_event(&Event::now("tick", "slot").ticket(key).detail(json!({
+            "gave": text, "to": to, "head": head, "step": ticket.state(), "waits_for_you": waited,
+        })))?;
         Ok(())
     })?;
     ticket.row.clone = None;
     ticket.row.head = Some(head.clone());
+    let then = if waited {
+        "while it waits for the person"
+    } else {
+        "and it waits in the background"
+    };
     ctx.log(&format!(
-        "slots: {key} gave the clone {text} to {to}, and it waits in the background at the step {} ({})",
+        "slots: {key} gave the clone {text} to {to}, {then} at the step {} ({})",
         ticket.state(),
         short(&head)
     ));
@@ -791,6 +1147,7 @@ pub(crate) fn bring_back(
     let note = ticket.counts.slot.get_or_insert_with(SlotNote::default);
     note.last = Some(text.clone());
     note.background = None;
+    note.waited = None;
     in_tx(ledger, |ledger| {
         ledger.set_ticket_clone(key.as_str(), Some(&text), at)?;
         ledger.set_ticket_values(key.as_str(), None, Some(&head), at)?;
@@ -819,14 +1176,23 @@ pub(crate) fn bring_back(
 }
 
 /// The flag `waits-for-slot` with the place in the queue. A new place changes only the reason.
+/// With `bound`, the ticket waits for that clone, where its session resumes.
 fn wait_flag(
     ctx: &Ctx,
     ledger: &Ledger,
     ticket: &mut Ticket,
     place: usize,
+    bound: Option<&str>,
     at: &str,
 ) -> Result<()> {
-    let reason = format!("{} in line: no slot is free", ordinal(place));
+    let reason = match bound.and_then(|b| expand_tilde(b).ok()) {
+        Some(clone) => format!(
+            "{} in line: it waits for its clone {}, where its session resumes",
+            ordinal(place),
+            tilde_display(&clone)
+        ),
+        None => format!("{} in line: no slot is free", ordinal(place)),
+    };
     let had = ticket.flags.iter().any(|f| f == WAITS_FOR_SLOT);
     let old = ticket.counts.reasons.get(WAITS_FOR_SLOT).cloned();
     if had && old.as_ref().is_some_and(|r| r.reason == reason) {
@@ -974,11 +1340,12 @@ mod tests {
 
     #[test]
     fn a_take_line_names_the_slot_and_the_ticket_that_gave_it_or_the_place_in_the_queue() {
-        let given = Given {
+        let mut given = Given {
             took: vec![Took {
                 key: "DEMO-13".into(),
                 clone: PathBuf::from("/w/clone-1"),
                 from: Some("DEMO-12".into()),
+                waits: false,
                 line: Some("Took DEMO-13 in the clone /w/clone-1.".into()),
             }],
             waits: vec![("DEMO-14".into(), 2)],
@@ -987,6 +1354,11 @@ mod tests {
         assert_eq!(
             take_line("DEMO-13", "refine", &given),
             "Took DEMO-13 in the clone /w/clone-1. DEMO-12 gave its slot: it waits in the background, and Vision still watches it."
+        );
+        given.took[0].waits = true;
+        assert_eq!(
+            take_line("DEMO-13", "refine", &given),
+            "Took DEMO-13 in the clone /w/clone-1. DEMO-12 gave its slot: it waits for you, and it is first in line when it can go on."
         );
         assert_eq!(
             take_line("DEMO-14", "refine", &given),

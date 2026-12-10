@@ -75,6 +75,7 @@
       }
     },
     "notes": {
+      "description": "The old form of learned, kept so that the result of an older turn still fits. Leave it out.",
       "type": "array",
       "items": {
         "type": "object",
@@ -86,6 +87,22 @@
           "files": {"type": "array", "items": {"type": "string"}},
           "commit": {"type": "string"},
           "cites": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    },
+    "learned": {"type": "string"},
+    "decisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["question", "choice", "why"],
+        "additionalProperties": false,
+        "properties": {
+          "question": {"type": "string"},
+          "choice": {"type": "string"},
+          "why": {"type": "string"},
+          "applies_when": {"type": "string"},
+          "evidence": {"type": "string"}
         }
       }
     }

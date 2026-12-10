@@ -4,7 +4,8 @@
 //! person, `t` opens the line to tell the agent something,
 //! `o` opens the session, `l` the log, `p` the plan, `d` the commits that the forge does not
 //! have, `x` stops the ticket, and `r` retries it when it waits for the person with a flag or
-//! is paused. Enter on a stopped or paused ticket opens the continue card. The arrows, `k`, `j`, PageUp,
+//! is paused. `R` opens the card that retries each ticket that a rule stopped for the same
+//! reason. Enter on a stopped or paused ticket opens the continue card. The arrows, `k`, `j`, PageUp,
 //! and PageDown scroll the activity; `G` and End go back to its end. `f` shows the next kind of
 //! activity, `F` the kind before, and the digits 1 to 7 pick a tab; a change of the tab goes to
 //! the end of its list. `?` shows the keys, and `q` quits as on Home.
@@ -217,6 +218,10 @@ pub fn on_key(app: &mut App, key: Key, fx: &mut Vec<Effect>) {
         Key::Char('d') => diff(app, fx),
         Key::Char('x') => stop_card(app),
         Key::Char('r') => retry_card(app),
+        Key::Char('R') => {
+            let key = live.key.clone();
+            super::cards::open_retry_all(app, &key);
+        }
         Key::Enter => continue_card(app, fx),
         Key::Char('?') => app.card = Some(Card::Help),
         Key::Char('q') => ask_quit(app, fx),
@@ -424,6 +429,7 @@ fn retry_card(app: &mut App) {
         held: data.facts.held,
         act: data.facts.act,
         check: data.facts.check.clone(),
+        explained: reason.as_ref().and(data.facts.explained.clone()),
         reason,
         run: Run::Idle,
     };

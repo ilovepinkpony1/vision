@@ -12,9 +12,9 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Map, Value};
 
 use super::decide::{
-    check_end_facts, ci_result, decide, findings_branch, gate_blocks, late_move, wait_target,
-    AtLimit, Branch, Check, FactInputs, Facts, JobFact, KindFacts, LastTurn, List, Next, OpFact,
-    Refused,
+    check_end_facts, ci_result, decide, findings_branch, gate_blocks, late_move, merge_message,
+    wait_target, AtLimit, Branch, Check, FactInputs, Facts, JobFact, KindFacts, LastTurn, List,
+    Merge, Next, OpFact, Refused,
 };
 use super::docs::{self, result_documents};
 use super::gates;
@@ -24,7 +24,7 @@ use super::state::{
     WAITS_FOR_LIMIT,
 };
 use crate::adapter::when::Holds;
-use crate::adapter::{self, Adapter, Entry, EntryKind, Expect, GateRule, Step, StepKind};
+use crate::adapter::{self, Adapter, Entry, EntryKind, Expect, GateRule, Step, StepKind, WaitStep};
 use crate::ctx::Ctx;
 use crate::executor::runs::{self, RunState};
 use crate::executor::{self, Outcome, Secrets};
@@ -1236,9 +1236,24 @@ fn observe_wait(
     if !due {
         return Ok(());
     }
+    look(ctx, ledger, ticket, step, wait, now)
+}
+
+/// One look of a wait step: it asks `observe` and records the watched value, the interrupt
+/// that fires, the idle move, and the value of `at_limit` in the visit. The tick looks each
+/// `every` seconds (see [`observe_wait`]), and the idle move looks once more before it moves a
+/// ticket.
+pub(crate) fn look(
+    ctx: &Ctx,
+    ledger: &Ledger,
+    ticket: &mut Ticket,
+    step: &Step,
+    wait: &WaitStep,
+    now: OffsetDateTime,
+) -> Result<()> {
     let at = time::rfc3339(now);
     // The clock of `limit` starts at the first look of the visit, also when that look fails.
-    let first = visit.since.is_none();
+    let first = ticket.visit().since.is_none();
     if first {
         if let Some(visit) = ticket.counts.visit.as_mut() {
             visit.since = Some(at.clone());
@@ -1264,6 +1279,9 @@ fn observe_wait(
     // The interrupts of the step, from the same answer: one that fires moves the ticket before
     // the watched value counts.
     let interrupt = Interrupt::first(wait, &facts);
+    // The idle move of the step, from the same answer: only a tick with no other work moves
+    // the ticket by it.
+    let idle = Interrupt::first_idle(wait, &facts);
     // `at_limit` comes from the same answer. Only a visit that passed its limit reads it.
     let at_limit = wait
         .at_limit
@@ -1274,6 +1292,7 @@ fn observe_wait(
         visit.watched = watched.clone();
         visit.at_limit = at_limit;
         visit.interrupt = interrupt;
+        visit.idle = idle;
     }
     // The CI facts of each observe answer, whatever the step watches: a run that ended is one
     // check row for its commit and its result.
@@ -1480,6 +1499,9 @@ fn select_one(
                 return serve(ctx, ledger, adapter, ticket, &step, &turn, &session, false)
                     .and_then(one)
             }
+            Next::Merge { session, merge } => {
+                return merge_resume(ledger, ticket, &step, &session, &merge).and_then(one)
+            }
             Next::Fallback { why } => {
                 return fall_back(ctx, ledger, adapter, ticket, &step, &why, false).and_then(one)
             }
@@ -1515,11 +1537,20 @@ fn select_one(
             Next::Move { to, how } => {
                 // A move by `on` adds its detail to the event, such as the two heads of a
                 // move by commits.
-                let detail = facts
+                let mut detail = facts
                     .branch
                     .as_ref()
                     .filter(|b| b.to == to && b.how == how)
                     .and_then(|b| b.detail.clone());
+                // A move by `moved` frees the failed operations of the ticket, as `vision
+                // retry --step` does: the work starts again, so its verbs can run again at the
+                // same commit, and a stale failure moves no later visit.
+                if let Some(moved) = facts.moved.as_ref().filter(|b| b.to == to && b.how == how) {
+                    let released = executor::release_failed(ledger, &ticket.key)?;
+                    let mut more = moved.detail.clone().unwrap_or_else(|| json!({}));
+                    more["released"] = json!(released);
+                    detail = Some(more);
+                }
                 move_to_with(
                     ctx,
                     ledger,
@@ -1785,6 +1816,60 @@ pub(crate) fn request_action(
     })
 }
 
+/// The first entry of `after` that is not confirmed, when its operation at the commit of now
+/// failed on a merge for the agent (an answer with `conflict`), and the turn `turn` led to it.
+/// An operation of an earlier turn does not count: its agent had the resume for it, so the
+/// entry flags the ticket as a plain failure.
+fn merge_of(
+    ctx: &Ctx,
+    ledger: &Ledger,
+    ticket: &Ticket,
+    step: &Step,
+    after: &[(String, OpFact)],
+    turn: &str,
+) -> Result<Option<Merge>> {
+    let open = after.iter().position(|(_, fact)| {
+        !matches!(
+            fact,
+            OpFact::Known {
+                outcome: Outcome::Confirmed,
+                ..
+            }
+        )
+    });
+    let Some(index) = open else {
+        return Ok(None);
+    };
+    if !matches!(
+        after[index].1,
+        OpFact::Known {
+            outcome: Outcome::Failed,
+            ..
+        }
+    ) {
+        return Ok(None);
+    }
+    let Some(entry) = step.after.get(index).filter(|e| e.kind == EntryKind::Verb) else {
+        return Ok(None);
+    };
+    let Ok(args) = entry_args(ctx, &ticket.key, entry) else {
+        return Ok(None);
+    };
+    let run = OperationRun {
+        ticket: ticket.key.clone(),
+        verb: entry.name.clone(),
+        args,
+        turn: Some(turn.to_string()),
+    };
+    Ok(executor::lookup(ctx, ledger, &run)?
+        .filter(|op| op.conflict && op.turn.as_deref() == Some(turn))
+        .map(|op| Merge {
+            entry: entry.label(),
+            detail: op.detail,
+            documents: op.documents,
+        }))
+}
+
 /// The state of each entry of a list: the stored operation of a verb at the commit of now, or
 /// the result of a job there.
 pub(crate) fn op_facts(
@@ -1861,6 +1946,40 @@ fn conflict_of(
     ticket: &Ticket,
     entries: &[Entry],
 ) -> Result<Option<(String, String)>> {
+    failed_of(ctx, ledger, ticket, entries, |op| op.conflict)
+}
+
+/// The move by `moved` of the step: the first verb of `entries` whose operation at the commit
+/// of now failed because the branch of its push moved. The event of the move names the verb
+/// and the reason. `None` when the step has no `moved`, or when no verb failed so.
+fn moved_of(
+    ctx: &Ctx,
+    ledger: &Ledger,
+    ticket: &Ticket,
+    step: &Step,
+    entries: &[Entry],
+) -> Result<Option<Branch>> {
+    let Some(to) = &step.moved else {
+        return Ok(None);
+    };
+    Ok(
+        failed_of(ctx, ledger, ticket, entries, |op| op.moved)?.map(|(label, detail)| Branch {
+            to: to.clone(),
+            how: format!("moved {label}"),
+            detail: Some(json!({"moved": label, "reason": detail})),
+        }),
+    )
+}
+
+/// The first verb of `entries` whose operation at the commit of now failed in the way of
+/// `how`: its label and the detail of its failure. `None` when no verb failed so.
+fn failed_of(
+    ctx: &Ctx,
+    ledger: &Ledger,
+    ticket: &Ticket,
+    entries: &[Entry],
+    how: fn(&executor::OperationResult) -> bool,
+) -> Result<Option<(String, String)>> {
     for entry in entries.iter().filter(|e| e.kind == EntryKind::Verb) {
         let Ok(args) = entry_args(ctx, &ticket.key, entry) else {
             continue;
@@ -1872,7 +1991,7 @@ fn conflict_of(
             turn: None,
         };
         if let Some(op) = executor::lookup(ctx, ledger, &run)? {
-            if op.state == executor::OpState::Failed && op.conflict {
+            if op.state == executor::OpState::Failed && how(&op) {
                 return Ok(Some((entry.label(), op.detail)));
             }
         }
@@ -1954,16 +2073,12 @@ pub(crate) fn gather(
     let key = &ticket.key;
     let mut refusal = None;
     let mut branch = None;
+    let mut moved = None;
     let mut codex_fallback = None;
     let kind = match &step.kind {
         StepKind::Turn(turn) => {
-            refusal = turn::refusal(ctx, ledger, key, turn.turn)?.map(|r| {
-                if r.is_limit() {
-                    Refused::Limit(r.to_string())
-                } else {
-                    Refused::Other(r.to_string())
-                }
-            });
+            refusal =
+                turn::refusal(ctx, ledger, key, turn.turn)?.map(|r| Refused::Other(r.to_string()));
             let turns = agent_turns(ledger, ticket, &step.id, &turn.agent, member)?;
             let failures = u32::try_from(
                 turns
@@ -2036,6 +2151,7 @@ pub(crate) fn gather(
                 }
                 _ => Vec::new(),
             };
+            let mut merge = None;
             if let Some(t) = last
                 .as_ref()
                 .filter(|t| t.end_fact.as_deref() == Some("held"))
@@ -2045,6 +2161,8 @@ pub(crate) fn gather(
                 } else if !step.on.is_empty() {
                     branch = Some(turn_branch(ctx, ledger, step, &t.id)?);
                 }
+                merge = merge_of(ctx, ledger, ticket, step, &after, &t.id)?;
+                moved = moved_of(ctx, ledger, ticket, step, &step.after)?;
             }
             KindFacts::Turn {
                 last,
@@ -2053,6 +2171,7 @@ pub(crate) fn gather(
                 route,
                 converge,
                 after,
+                merge,
                 resume: visit.resume.clone(),
                 message: visit.message.clone(),
             }
@@ -2129,9 +2248,12 @@ pub(crate) fn gather(
         },
         // The verbs of `run` at the commit of now: the same lookup as the `after` verbs of a
         // turn step, with no turn.
-        StepKind::Act(act) => KindFacts::Act {
-            run: op_facts(ctx, ledger, ticket, &act.run, None)?,
-        },
+        StepKind::Act(act) => {
+            moved = moved_of(ctx, ledger, ticket, step, &act.run)?;
+            KindFacts::Act {
+                run: op_facts(ctx, ledger, ticket, &act.run, None)?,
+            }
+        }
         StepKind::End => KindFacts::End {
             finished: ticket.counts.finished.is_some(),
         },
@@ -2152,6 +2274,7 @@ pub(crate) fn gather(
         kind,
         next: step.next.clone(),
         branch,
+        moved,
         flags: ticket.flags.clone(),
         // The other members of a team run at the same time: a member waits only for its own
         // turn, which its last turn says.
@@ -2323,8 +2446,8 @@ pub(crate) fn clear_limit(ctx: &Ctx, ledger: &Ledger, ticket: &mut Ticket) -> Re
     Ok(())
 }
 
-/// The entry of a turn step: each `before` entry, `observe` with `issue.json`, and the action
-/// that starts the first turn of the visit.
+/// The entry of a turn step: the head of the pull request ([`sync_head`]), each `before` entry,
+/// `observe` with `issue.json`, and the action that starts the first turn of the visit.
 fn enter_turn(
     ctx: &Ctx,
     ledger: &Ledger,
@@ -2333,6 +2456,7 @@ fn enter_turn(
     resume: Option<String>,
     message: Option<String>,
 ) -> Result<Option<Action>> {
+    sync_head(ctx, ledger, ticket)?;
     match run_before(ctx, ledger, ticket, step)? {
         Before::Done => {}
         Before::Wait => return Ok(None),
@@ -2340,6 +2464,55 @@ fn enter_turn(
     }
     write_issue(ctx, ledger, ticket)?;
     Ok(Some(start_action(ticket, step, resume, message)))
+}
+
+/// Moves the branch of the clone forward to the head of the open pull request, one time for a
+/// visit of a turn step, before its first `before` entry: a push by hand while the ticket
+/// waited. It is a fast-forward only, so the clone keeps each of its commits, and a change in
+/// its work tree stops it. The visit then starts at that head, so the end fact `commits` reads
+/// only the commits of its turns. Any other state of the head leaves the clone as it is, and
+/// a push that the remote refuses later goes to the agent of the step.
+pub(crate) fn sync_head(ctx: &Ctx, ledger: &Ledger, ticket: &mut Ticket) -> Result<()> {
+    // A ticket with no pull request has no head to compare, so it costs no call of observe.
+    if ticket.visit().synced || !ticket.has_clone() || ticket.row.pr.is_none() {
+        return Ok(());
+    }
+    let branch = ticket.row.branch.clone().filter(|b| !b.trim().is_empty());
+    let moved = match branch {
+        None => None,
+        Some(branch) => match executor::observe_ticket(ctx, ledger, &ticket.key) {
+            Ok(facts) => match super::resume::head(ticket, &branch, &facts, false, None) {
+                super::resume::Head::Forward { from, to } => {
+                    super::resume::take_head(&ticket.clone_dir()?, &to)?;
+                    Some((from, to))
+                }
+                _ => None,
+            },
+            Err(e) => {
+                ctx.log(&format!(
+                    "pipeline: {} kept its clone as it is before the turn, because observe failed: {e:#}",
+                    ticket.key
+                ));
+                None
+            }
+        },
+    };
+    let now = time::now_rfc3339();
+    if let Some((_, to)) = &moved {
+        ledger.set_ticket_values(ticket.key.as_str(), None, Some(to), &now)?;
+    }
+    if let Some(visit) = ticket.counts.visit.as_mut() {
+        visit.synced = true;
+        if let Some((_, to)) = &moved {
+            visit.base = Some(to.clone());
+        }
+    }
+    let event = moved.map(|(from, to)| {
+        Event::now("tick", "head-synced")
+            .ticket(ticket.key.as_str())
+            .detail(json!({"step": ticket.state(), "from": from, "to": to}))
+    });
+    save(ledger, ticket, &now, event)
 }
 
 /// Where the `before` entries of a turn step are.
@@ -2465,6 +2638,46 @@ pub(crate) fn write_issue(ctx: &Ctx, ledger: &Ledger, ticket: &mut Ticket) -> Re
     ticket.counts.seen = Some(Seen::of(&facts, &now));
     let event = super::kind::decide_kind(ctx, ticket, &facts)?;
     save(ledger, ticket, &now, event)
+}
+
+/// Resumes the session of the last turn, so that its agent merges what an entry of `after`
+/// found, such as the commits of a push by hand. The documents of the entry go to the visit, as
+/// the answers of read verbs do, and the event `merge-resume` says why the turn runs again.
+fn merge_resume(
+    ledger: &Ledger,
+    ticket: &mut Ticket,
+    step: &Step,
+    session: &str,
+    merge: &Merge,
+) -> Result<Option<Action>> {
+    if let Some(visit) = ticket.counts.visit.as_mut() {
+        for name in &merge.documents {
+            if !visit.extra.contains(name) {
+                visit.extra.push(name.clone());
+            }
+        }
+    }
+    save(
+        ledger,
+        ticket,
+        &time::now_rfc3339(),
+        Some(
+            Event::now("tick", "merge-resume")
+                .ticket(ticket.key.as_str())
+                .detail(json!({
+                    "step": step.id,
+                    "entry": merge.entry,
+                    "detail": merge.detail,
+                    "documents": merge.documents,
+                })),
+        ),
+    )?;
+    Ok(Some(start_action(
+        ticket,
+        step,
+        Some(session.to_string()),
+        Some(merge_message(merge)),
+    )))
 }
 
 /// Serves the read verbs of a turn that ended with requests, writes each answer as a document

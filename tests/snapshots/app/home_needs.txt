@@ -1,7 +1,7 @@
  ‹  ›  ◆ VISION                                             engine ● on   5h ━━━━━━ 31%  7d ━━━━━━ 71%  14:30
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-    needs you   DEMO-12 · builder asks: Must the export keep the order of the columns?     +1 more  n needs
+    needs you   DEMO-12 at plan · builder asks: Must the export keep the…   +1 more  U unblock all  n needs
 
    In progress 3    To take 2    Ready to merge 0
  ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────╮

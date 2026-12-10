@@ -1310,6 +1310,45 @@ fn a_reconcile_gets_the_external_id_and_the_start_and_each_call_gets_the_base_re
 }
 
 #[test]
+fn a_call_gets_the_head_of_the_last_confirmed_operation_of_its_verb_and_arguments() {
+    let demo = Demo::new();
+    let calls = probe_adapter(&demo);
+    let ctx = demo.ctx();
+    let ledger = demo.ledger();
+    let first = demo.commit(&[("notes.txt", "one\n")], "One");
+    executor::request(&ctx, &ledger, &op("x.describe", json!({}))).unwrap();
+    executor::request(&ctx, &ledger, &op("x.no", json!({}))).unwrap();
+    demo.commit(&[("notes.txt", "two\n")], "Two");
+    executor::request(&ctx, &ledger, &op("x.describe", json!({}))).unwrap();
+    executor::request(&ctx, &ledger, &op("x.describe", json!({"n": 2}))).unwrap();
+    executor::request(&ctx, &ledger, &op("x.no", json!({}))).unwrap();
+
+    let recorded = probe_calls(&calls);
+    let last = |verb: &str, args: Value| -> Vec<Value> {
+        recorded
+            .iter()
+            .filter(|c| c["verb"] == verb && c["args"] == args)
+            .map(|c| c.get("last_head").cloned().unwrap_or(Value::Null))
+            .collect()
+    };
+    assert_eq!(
+        last("x.describe", json!({})),
+        [Value::Null, json!(first)],
+        "the second call names the head of the first one"
+    );
+    assert_eq!(
+        last("x.describe", json!({"n": 2})),
+        [Value::Null],
+        "other arguments are another operation"
+    );
+    assert_eq!(
+        last("x.no", json!({})),
+        [Value::Null, Value::Null],
+        "a failed operation does not count"
+    );
+}
+
+#[test]
 fn a_script_that_fails_refuses_or_never_ends() {
     let demo = Demo::new();
     broken_adapter(&demo);
@@ -1523,6 +1562,63 @@ fn the_proof_reads_the_plan_and_a_job_runs_again_when_its_arguments_change() {
         executor::job_passed(&ledger, KEY, "proof", &head).unwrap(),
         Some(false),
         "the newest run with any arguments"
+    );
+}
+
+#[test]
+fn a_job_gets_its_parts_that_passed_at_this_commit_in_an_earlier_run() {
+    let demo = Demo::new();
+    let calls = probe_adapter(&demo);
+    let ctx = demo.ctx();
+    let ledger = demo.ledger();
+    let old = demo.commit(&[("notes.txt", "one\n")], "One");
+    let head = demo.commit(&[("notes.txt", "two\n")], "Two");
+    let look = |n: usize| {
+        executor::job(&ctx, &ledger, &job("look", json!({}))).unwrap();
+        let recorded: Vec<Value> = probe_calls(&calls)
+            .into_iter()
+            .filter(|c| c["job"] == "look")
+            .collect();
+        assert_eq!(recorded.len(), n);
+        recorded[n - 1].clone()
+    };
+    // No part passed yet: the call has no list.
+    assert!(look(1).get("passed").is_none());
+
+    let check = |kind: &str, result: &str, cause: &str, source: &str, head: &str| {
+        ledger
+            .add_check(&vision::ledger::operations::CheckRow {
+                ticket: KEY.into(),
+                head: head.into(),
+                kind: kind.into(),
+                result: result.into(),
+                command: format!("run {kind}"),
+                seconds: 1,
+                cause: cause.into(),
+                source: source.into(),
+                at: "2026-11-16T10:00:00Z".into(),
+            })
+            .unwrap();
+    };
+    check("part-a", "pass", "", "job:look", &head);
+    // Not in the list: a part that failed, a part that its time limit stopped, a part of a
+    // different job, a part at a different commit, and a part whose newest run failed.
+    check("part-b", "fail", "code", "job:look", &head);
+    check("part-c", "pass", "infra", "job:look", &head);
+    check("part-d", "pass", "", "job:proof", &head);
+    check("part-e", "pass", "", "job:look", &old);
+    check("part-f", "pass", "", "job:look", &head);
+    check("part-f", "fail", "code", "job:look", &head);
+    // In the list: a part whose newest run passed.
+    check("part-g", "fail", "code", "job:look", &head);
+    check("part-g", "pass", "", "job:look", &head);
+    assert_eq!(
+        look(2)["passed"],
+        json!([
+            {"kind": "part-a", "command": "run part-a"},
+            {"kind": "part-g", "command": "run part-g"}
+        ]),
+        "the row of the whole job is not a part"
     );
 }
 

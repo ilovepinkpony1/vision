@@ -430,6 +430,21 @@ impl Runtime {
                         },
                     );
                 }
+                Effect::Unblock => {
+                    let worker = self.worker.clone();
+                    self.spawn(
+                        move || {
+                            let args = ["unblock".to_string(), "--herdr".to_string()];
+                            Msg::Unblocked(super::worker::run_child(&worker, &args))
+                        },
+                        |e| {
+                            Msg::Unblocked(ChildResult {
+                                error: Some(e),
+                                ..ChildResult::default()
+                            })
+                        },
+                    );
+                }
                 Effect::LoadNeeds(load) => {
                     let paths = self.paths.clone();
                     let tx = self.tx.clone();

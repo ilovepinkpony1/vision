@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use turn_support::{key, result_object, wait_for, Run, TestHome};
 use vision::ledger::questions::QuestionRow;
-use vision::memory::{Kind, Memory, NewDecision, NewPrinciple, Writer};
+use vision::memory::{Basis, Kind, Memory, NewDecision, NewPrinciple, Writer};
 use vision::paths::TurnId;
 use vision::turn::{Launched, TurnKind, TurnState};
 
@@ -250,9 +250,10 @@ fn three_cards_get_rows_and_one_judge_turn_with_its_inputs() {
     assert_eq!(launch["request"]["time_limit_secs"], 900);
     assert_eq!(launch["plan"]["schema"], "judge.schema.json");
     let memory = home.vision.join("memory");
+    let wiki = std::fs::canonicalize(home.vision.join("wiki")).unwrap();
     assert_eq!(
         launch["request"]["add_dirs"],
-        json!([memory.display().to_string()])
+        json!([memory.display().to_string(), wiki.display().to_string()])
     );
     let role = std::fs::read_to_string(dir.join("role.md")).unwrap();
     assert!(role.starts_with("# Judge"), "{role}");
@@ -270,6 +271,7 @@ fn three_cards_get_rows_and_one_judge_turn_with_its_inputs() {
     assert_eq!(facts["agent"], "judge");
     assert_eq!(facts["person"], "Demo Person");
     assert_eq!(facts["memory"], memory.display().to_string());
+    assert_eq!(facts["wiki"], wiki.display().to_string());
     assert_eq!(facts["always_ask"][0], "security");
     assert_eq!(facts["asking"]["turn"], asking.id.to_string());
     assert_eq!(facts["asking"]["agent"], "builder");
@@ -349,7 +351,7 @@ fn the_rules_in_code_decide_each_outcome_of_the_judge() {
             entry("Q-0099", "answer", "inference", &[], true, Some(0)),
         ])]),
     );
-    ask(&home, "seven", cards, resumed_steps());
+    let asking = ask(&home, "seven", cards, resumed_steps());
     let judge = judge_round(&home);
 
     assert_eq!(
@@ -391,36 +393,24 @@ fn the_rules_in_code_decide_each_outcome_of_the_judge() {
     assert_eq!(answer["why"], "The reason for Q-0001.");
     assert!(q1.answered.is_some());
 
-    // Two decision files of the Judge, with the author judge.
-    assert_eq!(
-        decision_files(&home),
-        ["D-0001.md", "D-0002.md", "D-0003.md"]
+    // An answer that the Judge gives alone is a decision of an agent: the memory of the person
+    // gets no file. The row keeps it, and the journal entry of the asking turn shows it.
+    assert_eq!(decision_files(&home), ["D-0001.md"]);
+    assert_eq!(q1.decision, None);
+    let q3 = row(&home, "Q-0003");
+    assert_eq!(q3.decision, None);
+    assert_eq!(q3.sources.as_deref(), Some(r#"["src/export.rs:12"]"#));
+    let answer3: Value = serde_json::from_str(q3.answer.as_deref().unwrap()).unwrap();
+    assert_eq!(answer3["text"], "XLSX");
+    let entry = std::fs::read_to_string(
+        home.vision
+            .join(format!("journal/{TICKET}/{}.md", asking.id)),
+    )
+    .unwrap();
+    assert!(
+        entry.contains("- Q-0001: Question 1: must the export make CSV or XLSX? Answer: CSV (by judge). Why: The reason for Q-0001."),
+        "the Librarian finds the answer of the Judge in the entry: {entry}"
     );
-    assert_eq!(q1.decision.as_deref(), Some("D-0002"));
-    assert_eq!(row(&home, "Q-0003").decision.as_deref(), Some("D-0003"));
-    let d2 = memory_file(&home, "decisions/D-0002.md");
-    for line in [
-        "by: judge",
-        "basis: decision",
-        "ticket: DEMO-12",
-        "step: plan",
-        "asked_by: builder",
-        "kind: product",
-        "area: [reports, exports]",
-        "sources: [D-0001, P-001]",
-        "## Why\nThe reason for Q-0001.",
-        "## Answer\nCSV",
-    ] {
-        assert!(d2.contains(line), "{line:?} in {d2}");
-    }
-    let d3 = memory_file(&home, "decisions/D-0003.md");
-    assert!(d3.contains("basis: inference"), "{d3}");
-    assert!(d3.contains("sources: []"), "{d3}");
-    assert!(d3.contains("Other evidence: src/export.rs:12"), "{d3}");
-    assert!(d3.contains("## Answer\nXLSX"), "{d3}");
-    let memory = home.vision.join("memory");
-    assert_eq!(git_author(&memory, "decisions/D-0002.md"), "judge");
-    assert_eq!(git_author(&memory, "decisions/D-0003.md"), "judge");
     assert_eq!(
         principle_uses(&home),
         "uses: {used: 1, agreed: 0, corrected: 0}",
@@ -490,7 +480,7 @@ fn the_rules_in_code_decide_each_outcome_of_the_judge() {
         .iter()
         .find(|a| a["id"] == "Q-0001")
         .unwrap();
-    assert_eq!(a1["decision"], "D-0002");
+    assert_eq!(a1["decision"], Value::Null);
     assert_eq!(a1["answer"], "CSV");
     assert_eq!(a1["basis"], "decision");
     assert_eq!(a1["sources"], json!(["D-0001", "P-001"]));
@@ -499,7 +489,7 @@ fn the_rules_in_code_decide_each_outcome_of_the_judge() {
     let table = home.run(&["answers", "--days", "1"]);
     table.expect_code(0);
     assert!(table.stdout.starts_with("ID "), "{table:?}");
-    assert!(table.stdout.contains("D-0002"), "{table:?}");
+    assert!(table.stdout.contains("Q-0001"), "{table:?}");
     assert!(table.stdout.contains("vision correct ID"), "{table:?}");
 }
 
@@ -570,7 +560,7 @@ fn the_answers_of_the_person_go_back_to_the_asking_session() {
     run.expect_code(0);
     assert!(
         run.stdout
-            .starts_with("Saved the answer to Q-0002 as D-0003."),
+            .starts_with("Saved the answer to Q-0002 as D-0002."),
         "{run:?}"
     );
     assert!(
@@ -595,7 +585,7 @@ fn the_answers_of_the_person_go_back_to_the_asking_session() {
     let q2 = row(&home, "Q-0002");
     assert_eq!(q2.state, "answered");
     assert_eq!(q2.took_proposal, Some(true));
-    assert_eq!(q2.decision.as_deref(), Some("D-0003"));
+    assert_eq!(q2.decision.as_deref(), Some("D-0002"));
     let q3 = row(&home, "Q-0003");
     assert_eq!(q3.outcome.as_deref(), Some("propose"));
     assert_eq!(q3.took_proposal, Some(false), "a changed proposal");
@@ -606,16 +596,10 @@ fn the_answers_of_the_person_go_back_to_the_asking_session() {
     assert_eq!(q5.decision, None);
     assert_eq!(
         decision_files(&home),
-        [
-            "D-0001.md",
-            "D-0002.md",
-            "D-0003.md",
-            "D-0004.md",
-            "D-0005.md"
-        ],
-        "the needless card gets no decision file"
+        ["D-0001.md", "D-0002.md", "D-0003.md", "D-0004.md"],
+        "the answer of the Judge and the needless card get no decision file"
     );
-    let d3 = memory_file(&home, "decisions/D-0003.md");
+    let d3 = memory_file(&home, "decisions/D-0002.md");
     for line in [
         "by: user",
         "basis: answer",
@@ -626,9 +610,9 @@ fn the_answers_of_the_person_go_back_to_the_asking_session() {
     ] {
         assert!(d3.contains(line), "{line:?} in {d3}");
     }
-    assert!(memory_file(&home, "decisions/D-0005.md").contains("## Answer\nUse JSON"));
+    assert!(memory_file(&home, "decisions/D-0004.md").contains("## Answer\nUse JSON"));
     assert_eq!(
-        git_author(&home.vision.join("memory"), "decisions/D-0003.md"),
+        git_author(&home.vision.join("memory"), "decisions/D-0002.md"),
         "user"
     );
     assert_eq!(
@@ -679,7 +663,7 @@ fn the_answers_of_the_person_go_back_to_the_asking_session() {
         .expect("the resumed session read its facts");
     let message = facts["facts"]["message"].as_str().unwrap().to_string();
     for part in [
-        "1. Question 1: must the export make CSV or XLSX?\n   Answer: CSV (choice 1)\n   Writer: judge\n   Sources: D-0001\n   Why: The reason for Q-0001.\n   Decision: D-0002",
+        "1. Question 1: must the export make CSV or XLSX?\n   Answer: CSV (choice 1)\n   Writer: judge\n   Sources: D-0001\n   Why: The reason for Q-0001.\n\n2. Question 2",
         "2. Question 2: must the export make CSV or XLSX?\n   Answer: CSV (choice 1)\n   Writer: user (the person)\n   Sources: none\n   Why: Finance imports CSV.\n   Applies when: An export for an internal user.",
         "3. Question 3: must the export make CSV or XLSX?\n   Answer: XLSX (choice 2)\n   Writer: user (the person)",
         "4. Question 4: must the export make CSV or XLSX?\n   Answer: Use JSON\n",
@@ -760,6 +744,8 @@ fn answer_file_records_each_answer_of_a_set_or_none() {
         resumed_steps(),
     );
     judge_round(&home);
+    // The answer of the Judge to Q-0001 adds no decision file.
+    assert_eq!(decision_files(&home), ["D-0001.md"]);
     let file = home.vision.join("answers.json");
     let answer_file = |text: Value| {
         std::fs::write(&file, text.to_string()).unwrap();
@@ -835,7 +821,7 @@ fn answer_file_records_each_answer_of_a_set_or_none() {
     run.expect_code(0);
     assert_eq!(
         run.stdout,
-        "Saved the answer to Q-0002 as D-0003.\nSaved the answer to Q-0003 as D-0004.\n\
+        "Saved the answer to Q-0002 as D-0002.\nSaved the answer to Q-0003 as D-0003.\n\
          Marked Q-0004 as needless. It gets no decision file.\n\
          Each card of its turn has an answer now, so the next tick sends the answers back to the agent.\n"
     );
@@ -868,7 +854,7 @@ fn answer_file_records_each_answer_of_a_set_or_none() {
             ),
         ]
     );
-    let d3 = memory_file(&home, "decisions/D-0003.md");
+    let d3 = memory_file(&home, "decisions/D-0002.md");
     for line in [
         "by: user",
         "basis: answer",
@@ -878,7 +864,7 @@ fn answer_file_records_each_answer_of_a_set_or_none() {
     ] {
         assert!(d3.contains(line), "{line:?} in {d3}");
     }
-    assert!(memory_file(&home, "decisions/D-0004.md").contains("## Answer\nUse JSON"));
+    assert!(memory_file(&home, "decisions/D-0003.md").contains("## Answer\nUse JSON"));
     let subject = Command::new("git")
         .arg("-C")
         .arg(home.vision.join("memory"))
@@ -887,7 +873,7 @@ fn answer_file_records_each_answer_of_a_set_or_none() {
         .unwrap();
     assert_eq!(
         String::from_utf8_lossy(&subject.stdout).trim(),
-        "Count the uses of P-001\nAdd D-0003, D-0004: 2 answers",
+        "Count the uses of P-001\nAdd D-0002, D-0003: 2 answers",
         "one commit holds the decision files of the set, and the count comes after it"
     );
     assert_eq!(
@@ -1040,8 +1026,27 @@ fn a_correction_supersedes_the_judge_and_reaches_the_ticket() {
         principle_uses(&home),
         "uses: {used: 2, agreed: 0, corrected: 0}"
     );
-    let d_q1 = row(&home, "Q-0001").decision.unwrap();
+    // An answer of the Judge is a decision of an agent: no file in the memory of the person.
+    assert_eq!(row(&home, "Q-0001").decision, None);
+    assert_eq!(decision_files(&home), ["D-0001.md"]);
+    // An older answer of the Judge has a decision file of the Judge. Q-0001 gets one here.
+    let memory = Memory::open(&home.ctx().paths, "user").unwrap();
+    let mut older = NewDecision::answer(
+        Writer::Judge,
+        "Question 1: must the export make CSV or XLSX?",
+        "CSV",
+    );
+    older.basis = Basis::Principle;
+    older.ticket = Some(TICKET.into());
+    let d_q1 = memory.add_decision(&older).unwrap().id.to_string();
     assert_eq!(d_q1, "D-0002");
+    home.ledger()
+        .conn()
+        .execute(
+            "UPDATE questions SET decision = ?2 WHERE id = ?1",
+            ["Q-0001", d_q1.as_str()],
+        )
+        .unwrap();
 
     // Before the answers went back: a correction by the id of the decision file.
     let run = home.run(&[
@@ -1054,7 +1059,7 @@ fn a_correction_supersedes_the_judge_and_reaches_the_ticket() {
     run.expect_code(0);
     assert!(
         run.stdout
-            .contains("Corrected Q-0001: D-0005 replaces the decision D-0002"),
+            .contains("Corrected Q-0001: D-0003 replaces the decision D-0002"),
         "{run:?}"
     );
     assert!(
@@ -1063,7 +1068,7 @@ fn a_correction_supersedes_the_judge_and_reaches_the_ticket() {
     );
     let old = memory_file(&home, "decisions/D-0002.md");
     assert!(old.contains("status: superseded"), "{old}");
-    let new = memory_file(&home, "decisions/D-0005.md");
+    let new = memory_file(&home, "decisions/D-0003.md");
     for line in [
         "by: user",
         "supersedes: D-0002",
@@ -1073,7 +1078,7 @@ fn a_correction_supersedes_the_judge_and_reaches_the_ticket() {
         assert!(new.contains(line), "{line:?} in {new}");
     }
     let q1 = row(&home, "Q-0001");
-    assert_eq!(q1.decision.as_deref(), Some("D-0005"));
+    assert_eq!(q1.decision.as_deref(), Some("D-0003"));
     assert_eq!(q1.outcome.as_deref(), Some("answer"));
     let answer: Value = serde_json::from_str(q1.answer.as_deref().unwrap()).unwrap();
     assert_eq!(answer["by"], "user");
@@ -1132,13 +1137,19 @@ fn a_correction_supersedes_the_judge_and_reaches_the_ticket() {
     );
     let message = facts["facts"]["message"].as_str().unwrap().to_string();
     assert!(
-        message.contains("Answer: XLSX (choice 2)\n   Writer: user (the person)\n   Sources: none\n   Why: The sheet keeps the formats.\n   Decision: D-0005"),
+        message.contains("Answer: XLSX (choice 2)\n   Writer: user (the person)\n   Sources: none\n   Why: The sheet keeps the formats.\n   Decision: D-0003"),
         "{message}"
     );
 
-    // While a turn of the ticket runs, the correction goes into it.
+    // While a turn of the ticket runs, the correction goes into it. The answer of the Judge
+    // had no decision file, so the decision of the person is a new file.
     let run = home.run(&["correct", "Q-0002", "XLSX"]);
     run.expect_code(0);
+    assert!(
+        run.stdout
+            .contains("Corrected Q-0002: your decision D-0005 replaces the answer of the Judge."),
+        "{run:?}"
+    );
     assert!(
         run.stdout.contains(&format!(
             "Sent the correction to the running turn {}",
@@ -1146,6 +1157,11 @@ fn a_correction_supersedes_the_judge_and_reaches_the_ticket() {
         )),
         "{run:?}"
     );
+    let d5 = memory_file(&home, "decisions/D-0005.md");
+    for line in ["by: user", "supersedes: null", "## Answer\nXLSX"] {
+        assert!(d5.contains(line), "{line:?} in {d5}");
+    }
+    assert_eq!(row(&home, "Q-0002").decision.as_deref(), Some("D-0005"));
     let stream = wait_for(
         Duration::from_secs(20),
         "the correction in the stream",
@@ -1156,7 +1172,7 @@ fn a_correction_supersedes_the_judge_and_reaches_the_ticket() {
         },
     );
     assert!(
-        stream.contains("(Q-0002) is \\\"XLSX\\\", not \\\"CSV\\\" as the Judge said"),
+        stream.contains("(Q-0002) is \\\"XLSX\\\", not \\\"CSV\\\" as the Judge said. The decision D-0005 replaces the answer \\\"CSV\\\" of the Judge."),
         "{stream}"
     );
     wait_turn(&home, &resumed.id);
@@ -1177,7 +1193,7 @@ fn a_correction_supersedes_the_judge_and_reaches_the_ticket() {
     let answers_md =
         std::fs::read_to_string(home.vision.join("tickets/DEMO-12/answers.md")).unwrap();
     assert!(
-        answers_md.contains("## Q-0004 corrected: Question 4: must the export make CSV or XLSX?\n\n- Answer: XLSX\n- Writer: user (the person)\n- Replaces: the answer D-0004 of the Judge"),
+        answers_md.contains("## Q-0004 corrected: Question 4: must the export make CSV or XLSX?\n\n- Answer: XLSX\n- Writer: user (the person)\n- Replaces: the answer \"CSV\" of the Judge\n- Decision: D-0006"),
         "{answers_md}"
     );
     assert!(answers_md.contains("## Q-0002 corrected:"), "{answers_md}");
@@ -1417,7 +1433,8 @@ fn two_ticks_in_a_row_and_a_tick_after_a_crash_create_nothing_twice() {
     let judge = rows(&home)[0].judge_turn.clone().unwrap();
     wait_turn(&home, &judge);
     tick(&home);
-    assert_eq!(decision_files(&home), ["D-0001.md", "D-0002.md"]);
+    // The answers of the Judge are decisions of an agent: no file in the memory of the person.
+    assert!(decision_files(&home).is_empty());
 
     // The tick also resumed the session. A crash before its event: the event is gone.
     let resumes = |home: &TestHome| {
@@ -1436,7 +1453,7 @@ fn two_ticks_in_a_row_and_a_tick_after_a_crash_create_nothing_twice() {
             [format!("questions-resumed:{}", asking.id)],
         )
         .unwrap();
-    // A crash after the decision file of Q-0002 and before its row: the row is in recording.
+    // A crash before the end of the recording of Q-0002: the row is in recording.
     home.ledger()
         .conn()
         .execute_batch(
@@ -1446,10 +1463,10 @@ fn two_ticks_in_a_row_and_a_tick_after_a_crash_create_nothing_twice() {
         .unwrap();
     tick(&home);
     tick(&home);
-    assert_eq!(decision_files(&home), ["D-0001.md", "D-0002.md"]);
+    assert!(decision_files(&home).is_empty());
     let q2 = row(&home, "Q-0002");
     assert_eq!(q2.state, "answered");
-    assert_eq!(q2.decision.as_deref(), Some("D-0002"));
+    assert_eq!(q2.decision, None);
     assert_eq!(
         resumes(&home),
         1,

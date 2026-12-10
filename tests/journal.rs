@@ -1,17 +1,9 @@
-//! The journal of the turns (section 16): the entry of a turn, its index in a fake MemPalace,
-//! the search, and the commands. No test reaches the real MemPalace: the server here is a fake
-//! on a free localhost port.
+//! The journal of the turns (section 16): the entry of a turn, the mark that it waits for the
+//! Librarian (section 17), the search, and the commands.
 
 mod common;
-#[allow(dead_code)]
-#[path = "journal_support/palace.rs"]
-mod palace;
-#[allow(dead_code)]
-#[path = "jira_github_support/server.rs"]
-mod server;
 
 use common::{Home, Run};
-use palace::{dead_url, fake_palace};
 use serde_json::{json, Value};
 use vision::ledger::questions::NewQuestion;
 use vision::ledger::turns::{NewTurn, TurnEnd};
@@ -156,6 +148,16 @@ fn result_with_notes() -> Value {
     ]})
 }
 
+/// A result in the form of now: what the turn learned as Markdown, and its decisions.
+fn result_with_learned() -> Value {
+    json!({"kind": "result", "summary": "Added subtract to calc.py.",
+    "learned": "- `test_subtract` failed with a NameError, because calc.py had no subtract. Defining it fixed the test (commit 9f3e21c).\n- `python3 -m unittest test_calc` runs one test file.",
+    "decisions": [
+        {"question": "Where does the test of a new function go?", "choice": "test_calc.py, next to the other tests",
+         "why": "Each test of calc.py lives there.", "applies_when": "A ticket adds a function to calc.py."}
+    ]})
+}
+
 fn entry_text(home: &Home, key: &str, id: &str) -> String {
     home.read(&format!("journal/{key}/{id}.md"))
 }
@@ -281,12 +283,11 @@ fn rebuild_writes_one_entry_for_each_turn_of_a_ticket_and_masks_each_secret() {
     );
     found.expect_code(0);
     let found: Value = serde_json::from_str(&found.stdout).unwrap();
-    assert_eq!(found["source"], "local");
     assert_eq!(found["hits"][0]["id"], json!(build));
     assert_eq!(found["hits"].as_array().unwrap().len(), 1, "{found}");
     let plain = run(&home, &["journal", "search", "builder"]);
     plain.expect_code(0);
-    assert!(plain.stdout.contains("from the entry files"), "{plain:?}");
+    assert!(plain.stdout.starts_with("2 entr(y/ies):\n"), "{plain:?}");
     // Both entries hold the word, and the newest comes first.
     let build_at = plain.stdout.find(&build).unwrap();
     let plan_at = plain.stdout.find(&plan).unwrap();
@@ -299,13 +300,8 @@ fn rebuild_writes_one_entry_for_each_turn_of_a_ticket_and_masks_each_secret() {
 }
 
 #[test]
-fn the_tick_writes_and_files_an_entry_and_a_rewrite_replaces_its_drawer() {
+fn the_tick_writes_an_entry_that_waits_for_the_librarian_and_only_a_new_filed_part_waits_again() {
     let home = home_with_secret();
-    let (server, palace) = fake_palace();
-    let url = format!("{}/mcp", server.url);
-    edit_config(&home, |doc| {
-        doc["journal"]["mempalace_url"] = toml_edit::value(url.clone());
-    });
     let id = add_turn(
         &home,
         "DEMO-12",
@@ -313,116 +309,102 @@ fn the_tick_writes_and_files_an_entry_and_a_rewrite_replaces_its_drawer() {
         1,
         &minutes_ago(10),
         Some(&minutes_ago(2)),
-        result_with_notes(),
+        result_with_learned(),
         &stream_with_a_fix(),
     );
     run(&home, &["tick"]).expect_code(0);
     let path = home.path(&format!("journal/DEMO-12/{id}.md"));
     let text = std::fs::read_to_string(&path).unwrap();
-    {
-        let palace = palace.lock().unwrap();
-        let deletes = palace.calls_of("mempalace_delete_by_source");
-        let adds = palace.calls_of("mempalace_add_drawer");
-        assert_eq!(deletes.len(), 1, "{:?}", palace.calls);
-        assert_eq!(
-            deletes[0],
-            json!({"source_file": path.display().to_string(), "dry_run": false})
-        );
-        assert_eq!(adds.len(), 1);
-        assert_eq!(adds[0]["wing"], "vision");
-        assert_eq!(adds[0]["room"], "DEMO-12");
-        assert_eq!(adds[0]["source_file"], json!(path.display().to_string()));
-        assert_eq!(adds[0]["content"], json!(text));
-        assert!(!adds[0]["content"].as_str().unwrap().contains(SECRET_VALUE));
-        assert!(
-            !adds[0]["content"]
-                .as_str()
-                .unwrap()
-                .contains("\"type\": \"assistant\""),
-            "no transcript goes to MemPalace"
-        );
-    }
+    assert!(text.contains("\n## Learned\n\n- `test_subtract` failed with a NameError, because calc.py had no subtract. Defining it fixed the test (commit 9f3e21c).\n- `python3 -m unittest test_calc` runs one test file.\n"), "{text}");
+    assert!(text.contains("\n## Decisions\n\n- Where does the test of a new function go?\n  - Choice: test_calc.py, next to the other tests\n  - Why: Each test of calc.py lives there.\n  - Applies when: A ticket adds a function to calc.py.\n"), "{text}");
+    assert!(!text.contains("## Notes"), "{text}");
     let row = ledger(&home).journal_row(&id).unwrap().unwrap();
-    assert_eq!(row.filed_hash, row.hash);
+    assert!(row.waits_for_wiki(), "{row:?}");
 
-    // A tick with no change files nothing.
-    run(&home, &["tick"]).expect_code(0);
-    assert_eq!(
-        palace
-            .lock()
+    // One fresh entry is not enough for a run of the Librarian.
+    let doctor = run(&home, &["doctor", "--json"]);
+    let report: Value = serde_json::from_str(&doctor.stdout).unwrap();
+    let test = |name: &str| {
+        report["tests"]
+            .as_array()
             .unwrap()
-            .calls_of("mempalace_add_drawer")
-            .len(),
-        1
+            .iter()
+            .find(|t| t["test"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(test("journal")["detail"], "1 entr(y/ies)", "{report}");
+    assert_eq!(
+        test("wiki")["detail"],
+        "0 page(s); 1 journal entr(y/ies) and note(s) wait for the Librarian; no run yet",
+        "{report}"
     );
 
-    // A new fact of the ledger rewrites the entry, and the new drawer replaces the old one.
+    // The Librarian filed the entry: a tick with no change leaves it filed.
+    let hash = row.hash_for_wiki().unwrap().to_string();
+    ledger(&home)
+        .set_entry_filed(&id, &hash, &time::now_rfc3339())
+        .unwrap();
+    run(&home, &["tick"]).expect_code(0);
+    assert!(!ledger(&home)
+        .journal_row(&id)
+        .unwrap()
+        .unwrap()
+        .waits_for_wiki());
+
+    // A fact of the ledger after the turn rewrites the entry. The Librarian files none of the
+    // parts that changed, so the entry does not wait for it again.
     ledger(&home).set_end_fact(&id, "held").unwrap();
     run(&home, &["tick"]).expect_code(0);
     let new_text = std::fs::read_to_string(&path).unwrap();
     assert_ne!(new_text, text);
     assert!(new_text.contains("\noutcome: held\n"), "{new_text}");
     assert!(new_text.contains("\n- end facts: held\n"), "{new_text}");
-    {
-        let palace = palace.lock().unwrap();
-        assert_eq!(palace.calls_of("mempalace_add_drawer").len(), 2);
-        assert_eq!(palace.drawers.len(), 1, "one drawer for one source");
-        assert_eq!(palace.drawers[0]["content"], json!(new_text));
-    }
+    let row = ledger(&home).journal_row(&id).unwrap().unwrap();
+    assert_ne!(row.hash, Some(hash.clone()));
+    assert!(!row.waits_for_wiki(), "{row:?}");
 
-    // The search asks MemPalace with the candidates of the words too.
+    // An answer of the person rewrites a part that the Librarian files, so the entry waits
+    // for it again.
+    let mut l = ledger(&home);
+    let ids = l
+        .add_questions(
+            &[NewQuestion {
+                ticket: "DEMO-12",
+                turn: &id,
+                card: &json!({"text": "CSV or XLSX?", "options": [{"label": "CSV"}, {"label": "XLSX"}]}).to_string(),
+                created: &minutes_ago(1),
+            }],
+            &Event::now("tick", "intake").ticket("DEMO-12"),
+        )
+        .unwrap();
+    l.conn()
+        .execute(
+            "UPDATE questions SET state = 'answered', answer = ?2 WHERE id = ?1",
+            rusqlite::params![
+                ids[0],
+                json!({"choice": 0, "text": "CSV", "by": "user", "why": "Finance imports CSV.", "when": ""}).to_string()
+            ],
+        )
+        .unwrap();
+    run(&home, &["journal", "rebuild"]).expect_code(0);
+    let answered = std::fs::read_to_string(&path).unwrap();
+    assert!(answered.contains("\n## Answers\n"), "{answered}");
+    assert!(ledger(&home)
+        .journal_row(&id)
+        .unwrap()
+        .unwrap()
+        .waits_for_wiki());
+
     let found = run(&home, &["journal", "search", "9f3e21c", "--json"]);
     found.expect_code(0);
     let found: Value = serde_json::from_str(&found.stdout).unwrap();
-    assert_eq!(found["source"], "mempalace", "{found}");
-    assert_eq!(found["hits"][0]["id"], json!(id));
-    let searches = palace.lock().unwrap().calls_of("mempalace_search");
-    assert_eq!(searches.last().unwrap()["candidate_strategy"], "union");
-    assert_eq!(searches.last().unwrap()["wing"], "vision");
-
-    // Reindex --all files each entry again, and still one drawer stays.
-    let all = run(&home, &["journal", "reindex", "--all"]);
-    all.expect_code(0);
-    assert!(
-        all.stdout
-            .starts_with("1 entr(y/ies) filed in MemPalace, 0 still wait"),
-        "{all:?}"
-    );
-    assert_eq!(palace.lock().unwrap().drawers.len(), 1);
-
-    // The doctor asks only for the list of the tools: no write.
-    let calls_before = palace.lock().unwrap().calls.len();
-    let doctor = run(&home, &["doctor", "--json"]);
-    let report: Value = serde_json::from_str(&doctor.stdout).unwrap();
-    let journal = report["tests"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["test"] == "journal")
-        .unwrap()
-        .clone();
-    assert_eq!(journal["result"], "ok", "{journal}");
-    assert!(
-        journal["detail"]
-            .as_str()
-            .unwrap()
-            .starts_with("1 entr(y/ies), 0 wait for the index. MemPalace answers at"),
-        "{journal}"
-    );
-    assert_eq!(
-        palace.lock().unwrap().calls.len(),
-        calls_before,
-        "no tool call"
-    );
+    assert_eq!(found["hits"][0]["id"], json!(id), "{found}");
 }
 
 #[test]
-fn a_mempalace_that_does_not_answer_leaves_the_files_and_a_later_reindex_files_them() {
+fn an_entry_that_the_wiki_got_before_migration_9_stays_filed_after_a_rewrite() {
     let home = home_with_secret();
-    edit_config(&home, |doc| {
-        doc["journal"]["mempalace_url"] = toml_edit::value(dead_url());
-        doc["journal"]["timeout"] = toml_edit::value(2);
-    });
     let id = add_turn(
         &home,
         "DEMO-12",
@@ -430,70 +412,34 @@ fn a_mempalace_that_does_not_answer_leaves_the_files_and_a_later_reindex_files_t
         1,
         &minutes_ago(10),
         Some(&minutes_ago(2)),
-        result_with_notes(),
+        result_with_learned(),
         &stream_with_a_fix(),
     );
     run(&home, &["tick"]).expect_code(0);
-    assert!(home.path(&format!("journal/DEMO-12/{id}.md")).is_file());
-    let log = home.read("log/vision.log");
-    assert_eq!(
-        log.matches("wait for the index, because MemPalace does not answer")
-            .count(),
-        1,
-        "one line for the tick: {log}"
-    );
-    assert!(ledger(&home)
-        .journal_row(&id)
-        .unwrap()
-        .unwrap()
-        .waits_for_index());
-
-    let found = run(&home, &["journal", "search", "NameError"]);
-    found.expect_code(0);
-    assert!(
-        found
-            .stdout
-            .starts_with("MemPalace did not answer, so the search read the entry files"),
-        "{found:?}"
-    );
-    assert!(found.stdout.contains(&id), "{found:?}");
-
-    let doctor = run(&home, &["doctor"]);
-    let line = doctor
-        .stdout
-        .lines()
-        .find(|l| l.contains(" journal "))
-        .unwrap()
-        .to_string();
-    assert!(line.starts_with("warn  journal"), "{line}");
-    assert!(
-        line.contains("1 wait for the index. MemPalace does not answer"),
-        "{line}"
-    );
-    run(&home, &["journal", "reindex"]).expect_code(1);
-
-    let (server, palace) = fake_palace();
-    edit_config(&home, |doc| {
-        doc["journal"]["mempalace_url"] = toml_edit::value(format!("{}/mcp", server.url));
-    });
-    let filed = run(&home, &["journal", "reindex"]);
-    filed.expect_code(0);
-    assert!(
-        filed
-            .stdout
-            .starts_with("1 entr(y/ies) filed in MemPalace, 0 still wait"),
-        "{filed:?}"
-    );
-    assert_eq!(palace.lock().unwrap().drawers.len(), 1);
+    // A row of an older write: no wiki_hash, and the wiki got the whole text.
+    ledger(&home)
+        .conn()
+        .execute(
+            "UPDATE journal SET wiki_hash = NULL, filed_hash = hash, filed = '2026-12-01T00:00:00Z' WHERE turn = ?1",
+            [&id],
+        )
+        .unwrap();
     assert!(!ledger(&home)
         .journal_row(&id)
         .unwrap()
         .unwrap()
-        .waits_for_index());
+        .waits_for_wiki());
+    ledger(&home).set_end_fact(&id, "held").unwrap();
+    run(&home, &["tick"]).expect_code(0);
+    let row = ledger(&home).journal_row(&id).unwrap().unwrap();
+    assert!(row.wiki_hash.is_some(), "{row:?}");
+    assert_eq!(row.filed_hash, row.wiki_hash);
+    assert_eq!(row.filed.as_deref(), Some("2026-12-01T00:00:00Z"));
+    assert!(!row.waits_for_wiki(), "{row:?}");
 }
 
 #[test]
-fn with_the_index_off_the_doctor_says_so_and_reindex_refuses() {
+fn the_doctor_counts_the_entries_and_the_index_commands_are_gone() {
     let home = home_with_secret();
     let doctor = run(&home, &["doctor"]);
     let line = doctor
@@ -503,7 +449,8 @@ fn with_the_index_off_the_doctor_says_so_and_reindex_refuses() {
         .unwrap()
         .to_string();
     assert!(line.starts_with("ok "), "{line}");
-    assert!(line.ends_with("0 entr(y/ies). The index of MemPalace is off (journal.mempalace_url is empty), so the search reads the files"), "{line}");
+    assert!(line.ends_with(" 0 entr(y/ies)"), "{line}");
+    assert!(!doctor.stdout.contains("MemPalace"), "{}", doctor.stdout);
     let archive = doctor
         .stdout
         .lines()
@@ -515,9 +462,12 @@ fn with_the_index_off_the_doctor_says_so_and_reindex_refuses() {
         archive.ends_with("off (archive.dir and archive.bucket are empty)"),
         "{archive}"
     );
-    let refused = run(&home, &["journal", "reindex"]);
-    refused.expect_code(1);
-    assert!(refused.stderr.contains("the index is off"), "{refused:?}");
+    let gone = run(&home, &["journal", "reindex"]);
+    gone.expect_code(1);
+    assert!(
+        gone.stderr.contains("unrecognized subcommand 'reindex'"),
+        "{gone:?}"
+    );
     let empty = run(&home, &["journal", "search", "anything"]);
     empty.expect_code(0);
     assert!(empty.stdout.starts_with("No entry fits"), "{empty:?}");

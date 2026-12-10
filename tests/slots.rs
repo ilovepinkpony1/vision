@@ -379,3 +379,319 @@ fn a_clone_with_changes_is_no_free_slot_and_the_take_waits_until_it_is_clean() {
     assert_eq!(step_of(&world, KEY), "refine");
     assert!(flags_of(&world, KEY).is_empty());
 }
+
+/// A private demo adapter whose first step opens a pull request for a branch that was never
+/// pushed: the write fails, so the ticket gets the flag `needs-you` and waits for the person.
+fn failing_adapter(world: &World) {
+    world.write_adapter(|text| {
+        let scripts = text
+            .lines()
+            .find(|l| l.starts_with("scripts = "))
+            .unwrap()
+            .to_string();
+        format!(
+            r#"name = "demo"
+base = "origin/main"
+{scripts}
+
+[[step]]
+id = "first"
+kind = "act"
+run = ["pr.open"]
+next = "done"
+
+[[step]]
+id = "done"
+kind = "end"
+
+[verbs."pr.open"]
+mode = "auto"
+leaves = true
+"#
+        )
+    });
+}
+
+/// Takes `key` and ticks until a rule stops it with the flag `needs-you`.
+fn take_until_it_needs_you(world: &World, key: &str) {
+    world.run(&["take", key]).expect_code(0);
+    world.tick_until(&format!("{key} needs you"), LONG, |w| {
+        flags_of(w, key) == ["needs-you"]
+    });
+}
+
+#[test]
+fn a_ticket_that_waits_for_you_gives_its_slot_and_is_first_in_line_after_a_retry() {
+    let world = World::with_clones(1);
+    failing_adapter(&world);
+    add_ticket(&world, "DEMO-14");
+    let clone = world.clone().to_path_buf();
+    let clone_text = clone.display().to_string();
+    take_until_it_needs_you(&world, KEY);
+    assert_eq!(clone_of(&world, KEY).as_deref(), Some(clone_text.as_str()));
+
+    // DEMO-13 needs a slot: DEMO-12 waits for the person, and no work of it stays only in the
+    // clone, so it gives its slot at once.
+    let took = world.run(&["take", "DEMO-13"]);
+    took.expect_code(0);
+    assert!(
+        took.stdout
+            .contains("DEMO-12 gave its slot: it waits for you, and it is first in line"),
+        "{took:?}"
+    );
+    assert_eq!(clone_of(&world, KEY), None);
+    assert_eq!(
+        clone_of(&world, "DEMO-13").as_deref(),
+        Some(clone_text.as_str())
+    );
+    assert_eq!(branch_of(&clone), "vision/DEMO-13");
+    assert_eq!(flags_of(&world, KEY), ["needs-you"], "the flag stays");
+    let gave = slot_events(&world, KEY);
+    assert_eq!(gave.len(), 1, "{gave:?}");
+    assert_eq!(gave[0]["waits_for_you"], true);
+    assert_eq!(gave[0]["to"], "DEMO-13");
+    assert!(counts_of(&world, KEY)["slot"]["waited"].is_string());
+    let timeline = world.run(&["log", KEY]);
+    assert!(
+        timeline.stdout.contains(&format!(
+            "gave the clone {clone_text} to DEMO-13: the ticket waits for you at the step first"
+        )),
+        "{timeline:?}"
+    );
+    world.tick_until("DEMO-13 needs you", LONG, |w| {
+        flags_of(w, "DEMO-13") == ["needs-you"]
+    });
+
+    // DEMO-14 joins the queue behind nobody: DEMO-13 waits for the person, so it gives the
+    // slot, and DEMO-14 holds it. Then the retry of DEMO-12 puts it first in line.
+    world.run(&["take", "DEMO-14"]).expect_code(0);
+    assert_eq!(
+        clone_of(&world, "DEMO-14").as_deref(),
+        Some(clone_text.as_str())
+    );
+    world.run(&["retry", KEY]).expect_code(0);
+    assert_eq!(clone_of(&world, KEY), None);
+    world.tick_until("DEMO-14 needs you", LONG, |w| {
+        flags_of(w, "DEMO-14") == ["needs-you"]
+    });
+    world.tick_until("DEMO-12 holds the clone again", LONG, |w| {
+        clone_of(w, KEY).is_some()
+    });
+    assert_eq!(branch_of(&clone), "vision/DEMO-12");
+    assert!(counts_of(&world, KEY)["slot"]["waited"].is_null());
+    assert_eq!(clone_of(&world, "DEMO-14"), None);
+}
+
+#[test]
+fn a_ticket_that_waits_for_you_keeps_its_slot_while_work_stays_in_the_clone_or_you_discuss_it() {
+    let world = World::with_clones(1);
+    failing_adapter(&world);
+    let clone = world.clone().to_path_buf();
+    take_until_it_needs_you(&world, KEY);
+
+    // A change in the work tree stays only in the clone: DEMO-12 keeps its slot.
+    std::fs::write(clone.join("scratch.txt"), "work in progress").unwrap();
+    let queued = world.run(&["take", "DEMO-13"]);
+    queued.expect_code(0);
+    assert!(
+        queued.stdout.starts_with(
+            "Queued DEMO-13 at the step first: no slot is free, and it is 1st in line."
+        ),
+        "{queued:?}"
+    );
+    assert!(clone_of(&world, KEY).is_some());
+
+    // A commit that no ref holds stays only in a worktree inside the clone: DEMO-12 keeps it.
+    // The clone ignores `.vision`, as after the first turn in it.
+    std::fs::remove_file(clone.join("scratch.txt")).unwrap();
+    let exclude = git(&clone, &["rev-parse", "--git-path", "info/exclude"]);
+    let exclude = clone.join(exclude.trim());
+    std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    std::fs::write(&exclude, ".vision/\n").unwrap();
+    std::fs::create_dir_all(clone.join(".vision/fix")).unwrap();
+    git(
+        &clone,
+        &["worktree", "add", "--detach", "--quiet", ".vision/fix/void"],
+    );
+    let fix = clone.join(".vision/fix/void");
+    std::fs::write(fix.join("fix.txt"), "a fix").unwrap();
+    git(&fix, &["add", "fix.txt"]);
+    git(
+        &fix,
+        &["commit", "--quiet", "-m", "A fix that waits for its push"],
+    );
+    world.tick();
+    assert!(clone_of(&world, KEY).is_some());
+    assert_eq!(clone_of(&world, "DEMO-13"), None);
+    git(
+        &clone,
+        &["worktree", "remove", "--force", ".vision/fix/void"],
+    );
+
+    // The person discusses DEMO-12: the session of `vision discuss` works in its clone.
+    let discuss = world
+        .ctx()
+        .paths
+        .ticket_dir(&pipeline_support::key())
+        .join("discuss");
+    std::fs::create_dir_all(&discuss).unwrap();
+    let brief = discuss.join(format!(
+        "{}.md",
+        vision::util::time::compact(vision::util::time::now())
+    ));
+    std::fs::write(&brief, "# Brief\n").unwrap();
+    world.tick();
+    assert!(clone_of(&world, KEY).is_some());
+    assert_eq!(clone_of(&world, "DEMO-13"), None);
+
+    // With no brief since the stop, DEMO-12 gives its slot.
+    std::fs::remove_file(&brief).unwrap();
+    world.tick_until("DEMO-13 holds the clone", LONG, |w| {
+        clone_of(w, "DEMO-13").is_some()
+    });
+    assert_eq!(clone_of(&world, KEY), None);
+}
+
+/// A card of a turn of the demo world.
+fn card(text: &str) -> Value {
+    json!({
+        "text": text,
+        "context": "The ticket does not say it.",
+        "example": "subtract(5, 3) gives 2.",
+        "evidence": "calc.py:4",
+        "kind": "product",
+        "area": ["calculator"],
+        "topics": [],
+        "options": [{"label": "Yes", "means": "do it"}, {"label": "No", "means": "leave it"}],
+        "recommended": 0,
+        "why": "It matches add."
+    })
+}
+
+/// The output of a Judge turn that sends its one card to the person.
+fn judge_asks(card: &str) -> Value {
+    json!([{"do": "init"}, {"do": "result", "structured_output": {"answers": [
+        {"card": card, "outcome": "ask", "basis": "none", "sources": [], "sure": false,
+         "choice": null, "topics": [], "reason": "No decision covers it."}
+    ]}}])
+}
+
+fn card_waits(world: &World, key: &str) -> bool {
+    world.run(&["status", "--json"]).json()["needs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n["kind"] == "card" && n["ticket"] == key)
+}
+
+#[test]
+fn a_ticket_whose_card_waits_gives_its_slot_and_takes_the_same_clone_back_for_its_resume() {
+    use pipeline_support::{ends_with, result};
+    let world = World::with_clones(1);
+    let clone = world.clone().to_path_buf();
+    let clone_text = clone.display().to_string();
+    world.scenario(
+        "scout",
+        "refine",
+        json!([
+            ends_with(json!({"kind": "questions", "summary": "One question.",
+                "questions": [card("Must subtract take the same numbers as add?")]})),
+            ends_with(json!({"kind": "questions", "summary": "One question.",
+                "questions": [card("Must divide refuse a zero?")]})),
+            ends_with(result(
+                "Refined.",
+                &[
+                    ("refine.md", "# Refine\n\nsubtract goes next to add.\n"),
+                    ("description.md", "Add subtract(a, b), with a test."),
+                ]
+            )),
+        ]),
+    );
+    world.scenario(
+        "judge",
+        "",
+        json!([judge_asks("Q-0001"), judge_asks("Q-0002")]),
+    );
+
+    // DEMO-12 asks a card that waits for the person: it gives its slot to DEMO-13.
+    world.run(&["take", KEY]).expect_code(0);
+    world.tick_until("the card of DEMO-12", LONG, |w| card_waits(w, KEY));
+    world.run(&["take", "DEMO-13"]).expect_code(0);
+    assert_eq!(clone_of(&world, KEY), None);
+    assert_eq!(
+        clone_of(&world, "DEMO-13").as_deref(),
+        Some(clone_text.as_str())
+    );
+    assert_eq!(branch_of(&clone), "vision/DEMO-13");
+
+    // The session of DEMO-12 ran in the clone where DEMO-13 works now: `vision open` refuses
+    // it, says what to do, and does not pause the ticket.
+    let refused = |hint: &str| {
+        let open = world.run(&["open", KEY]);
+        open.expect_code(1);
+        assert!(
+            open.stderr.contains(&format!(
+                "DEMO-12 gave its clone {clone_text} to another ticket while it waited for you, so its session cannot open there now. {hint}"
+            )),
+            "{open:?}"
+        );
+        assert!(!flags_of(&world, KEY).iter().any(|f| f == "paused"));
+    };
+    refused("Answer its cards first: `vision needs` shows them.");
+
+    // The answer comes while DEMO-13 works: the session of DEMO-12 resumes only in its own
+    // clone, so DEMO-12 waits for that clone, first in line.
+    world
+        .run(&[
+            "answer",
+            "Q-0001",
+            "--choice",
+            "1",
+            "--why",
+            "It matches add.",
+        ])
+        .expect_code(0);
+    world.tick_until("DEMO-12 waits for its clone", LONG, |w| {
+        flags_of(w, KEY).iter().any(|f| f == WAITS)
+    });
+    let reason = reason_of(&world, KEY, WAITS);
+    assert!(
+        reason.starts_with("1st in line: it waits for its clone ")
+            && reason.ends_with(", where its session resumes"),
+        "{reason}"
+    );
+    assert_eq!(world.scenario_runs("scout", "refine"), 2, "no resume yet");
+    refused("It waits in the queue of the slots, and it takes a clone again when one is free");
+
+    // DEMO-13 asks a card too and gives the clone back: DEMO-12 resumes there.
+    world.tick_until("DEMO-12 holds its clone again", LONG, |w| {
+        clone_of(w, KEY).is_some()
+    });
+    assert_eq!(clone_of(&world, KEY).as_deref(), Some(clone_text.as_str()));
+    assert!(card_waits(&world, "DEMO-13"));
+    assert_eq!(clone_of(&world, "DEMO-13"), None);
+    world.tick_until("the resume of DEMO-12", LONG, |w| {
+        w.scenario_runs("scout", "refine") == 3
+    });
+    let resumed = world.ledger().last_turn(KEY).unwrap().unwrap();
+    let launch: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            world
+                .ctx()
+                .paths
+                .turn(
+                    &pipeline_support::key(),
+                    &vision::paths::TurnId::parse(&resumed.id).unwrap(),
+                )
+                .dir
+                .join("launch.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::canonicalize(launch["plan"]["workdir"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(&clone).unwrap()
+    );
+    assert_eq!(branch_of(&clone), "vision/DEMO-12");
+}

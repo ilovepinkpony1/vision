@@ -19,6 +19,17 @@ fn a_command_that_is_not_built_exits_with_code_3() {
 }
 
 #[test]
+fn the_version_is_the_text_of_the_build_script() {
+    // The text starts with the version of the package. A release build also names its commit,
+    // such as `vision 0.1.0 (04868cd, dirty)`.
+    let run = Home::new().run(&["--version"]);
+    run.expect_code(0);
+    let version = env!("VISION_VERSION");
+    assert_eq!(run.stdout, format!("vision {version}\n"));
+    assert!(version.starts_with(env!("CARGO_PKG_VERSION")), "{version}");
+}
+
+#[test]
 fn model_eval_of_an_agent_other_than_the_judge_is_not_built_yet() {
     let home = Home::init();
     let run = home.run(&["model", "eval", "builder", "--models", "opus"]);

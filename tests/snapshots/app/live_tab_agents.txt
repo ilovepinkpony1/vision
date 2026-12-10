@@ -18,9 +18,9 @@
  TEAM                      │                the columns that the plan names.        │ PR                    -
  ✓ scout     fable-5-2 high│ 14:25:03 says  3 tests pass. I add a test for an empty │
  ● builder   opus-5-5 xhigh│                month next.                             │ LIMITS
- · reviewer  opus-5-5 max  │                                                        │ 5h ━━━━━━━━━━ 31% of 60
+ · reviewer  opus-5-5 max  │                                                        │ 5h ━━━━━━━━━━       31%
  · tester    opus-5-5 high │                                                        │    resets at 18:00
- · shepherd  opus-5-5 high │                                                        │ 7d ━━━━━━━━━━ 71% of 85
+ · shepherd  opus-5-5 high │                                                        │ 7d ━━━━━━━━━━       71%
  · judge     fable-5-2 high│                                                        │
  · curator   fable-5-2 high│                                                        │ ENGINE
                            │                                                        │ ● on   last pass 2s ago

@@ -711,6 +711,77 @@ fn comments_an_approval_answers_each_comment_before_it_as_observe_does() {
     );
 }
 
+/// A review of `login` in `state` at `commit`, with a body.
+fn review_at(id: i64, login: &str, state: &str, body: &str, commit: &str) -> Value {
+    let mut item = review_with(id, login, state, body);
+    item["commit_id"] = json!(commit);
+    item
+}
+
+#[test]
+fn comments_an_app_that_asks_for_changes_at_the_head_with_no_comment_that_waits_gives_no_row() {
+    let (t, w) = comments_test();
+    {
+        let mut s = w.lock();
+        // The app asks for changes at the head, and each of its comments has a reply.
+        s.comments = vec![
+            comment_at(
+                10,
+                "review-bot[bot]",
+                "Rename this",
+                None,
+                "app.py",
+                Some(4),
+            ),
+            reply(11, "vision-bot", "Renamed.", 10),
+        ];
+        s.reviews = vec![review_at(
+            5,
+            "review-bot[bot]",
+            "CHANGES_REQUESTED",
+            "Two findings.",
+            HEAD,
+        )];
+        s.issue_comments = vec![issue_comment(
+            60,
+            "vision-bot",
+            "Re-review #5: Both are fixed.",
+        )];
+    }
+    // The app reviews again only after a push, so the round has nothing to answer. The job does
+    // not stop the ticket: `observe` gives no `changes` for the request, and the ticket waits for
+    // an approval.
+    assert_eq!(
+        comment_rows(&comments_job(&t, json!({}))),
+        Vec::<Value>::new()
+    );
+
+    // A new finding of the app waits: the round answers it.
+    w.lock().comments.push(comment_at(
+        30,
+        "review-bot[bot]",
+        "Typo here",
+        None,
+        "app.py",
+        None,
+    ));
+    let rows = comment_rows(&comments_job(&t, json!({})));
+    assert_eq!(ids(&rows), kind_ids(&[("inline", 30)]), "{rows:?}");
+
+    // An approval after the change request answers each comment from before it, as in observe.
+    {
+        let mut s = w.lock();
+        s.reviews[0]["submitted_at"] = json!("2026-11-02T10:00:01Z");
+        let mut approval = review_with(50, "lead", "APPROVED", "");
+        approval["submitted_at"] = json!("2026-11-02T10:00:40Z");
+        s.reviews.push(approval);
+    }
+    assert_eq!(
+        comment_rows(&comments_job(&t, json!({}))),
+        Vec::<Value>::new()
+    );
+}
+
 #[test]
 fn comments_each_row_has_a_mark_with_the_last_comment_of_its_thread() {
     let (t, w) = comments_test();
@@ -1745,6 +1816,12 @@ struct BaseMerge {
 
 impl BaseMerge {
     fn new(conflict: bool) -> BaseMerge {
+        BaseMerge::onto("main", conflict)
+    }
+
+    /// The same, with the new commit on the branch `base` of the remote, such as the branch of
+    /// another ticket that a stacked pull request merges into. `main` stays where it was.
+    fn onto(base: &str, conflict: bool) -> BaseMerge {
         let t = AdapterTest::new();
         let repos = Repos::new(&t.path("repos"));
         let remote = repos.remote.display().to_string();
@@ -1759,7 +1836,12 @@ impl BaseMerge {
         }
         let tip = repos.commit("a change of another ticket");
         git(
-            &["push", "--quiet", &remote, "side:refs/heads/main"],
+            &[
+                "push",
+                "--quiet",
+                &remote,
+                &format!("side:refs/heads/{base}"),
+            ],
             &repos.clone,
         );
         git(&["checkout", "--quiet", BRANCH], &repos.clone);
@@ -1767,7 +1849,16 @@ impl BaseMerge {
         BaseMerge { t, repos, tip }
     }
 
-    fn run_with(&self, secrets: Vec<(String, String)>) -> Outcome {
+    /// The pull request #7 of the ticket on the forge, which merges into `base`.
+    fn pull_into(&self, base: &str) {
+        let mut pr = pull(false);
+        pr["base"]["ref"] = json!(base);
+        self.t
+            .server
+            .json_route("GET", &format!("{REPO_PATH}/pulls/7"), pr, 200);
+    }
+
+    fn call(&self, secrets: Vec<(String, String)>, pr: Value) -> Outcome {
         let config = self.t.config(json!({
             "git_remote_url": self.repos.remote.display().to_string(),
         }));
@@ -1777,6 +1868,7 @@ impl BaseMerge {
             .secrets(secrets)
             .field("clone", json!(self.repos.clone.display().to_string()))
             .field("head", json!(self.repos.head))
+            .field("pr", pr)
             .field(
                 "git",
                 json!({"name": "app[bot]", "email": "7+app[bot]@users.noreply.github.com"}),
@@ -1784,8 +1876,16 @@ impl BaseMerge {
             .run()
     }
 
+    fn run_with(&self, secrets: Vec<(String, String)>) -> Outcome {
+        self.call(secrets, Value::Null)
+    }
+
     fn run(&self) -> Outcome {
         self.run_with(all_secrets())
+    }
+
+    fn run_pr(&self, number: i64) -> Outcome {
+        self.call(all_secrets(), json!(number))
     }
 
     fn rev(&self, reference: &str) -> Option<String> {
@@ -1812,7 +1912,8 @@ impl BaseMerge {
 #[test]
 fn base_merge_fetches_the_base_and_leaves_the_merge_with_its_conflicts_for_merger() {
     let m = BaseMerge::new(true);
-    let result = m.run();
+    m.pull_into("main");
+    let result = m.run_pr(7);
     assert_eq!(result.code, 0, "{result:?}");
     assert_eq!(result.json["ok"], true, "{result:?}");
     let short = &m.tip[..12];
@@ -1826,6 +1927,7 @@ fn base_merge_fetches_the_base_and_leaves_the_merge_with_its_conflicts_for_merge
         format!("- Tip of the base branch: `{}`", m.tip),
         format!("- Head of the ticket before the merge: `{}`", m.repos.head),
         format!("- Merge message: `Merge main ({short}) into {BRANCH}`"),
+        "The pull request of DEMO-12 conflicts with its base branch.".to_string(),
         "- `app.py`".to_string(),
         "`git commit --no-edit`".to_string(),
     ] {
@@ -1856,7 +1958,7 @@ fn base_merge_fetches_the_base_and_leaves_the_merge_with_its_conflicts_for_merge
     );
 
     // The branch holds the base now, so a second run has nothing to merge.
-    let again = m.run();
+    let again = m.run_pr(7);
     assert_eq!(again.code, 1, "{again:?}");
     assert!(
         again.stderr.contains(&format!(
@@ -1864,6 +1966,51 @@ fn base_merge_fetches_the_base_and_leaves_the_merge_with_its_conflicts_for_merge
         )),
         "{again:?}"
     );
+}
+
+#[test]
+fn base_merge_of_a_stacked_pull_request_merges_its_base_branch_and_not_main() {
+    // The pull request merges into `parent`, the branch of another ticket, which moved with a
+    // conflict. main did not move, so a merge of main would find nothing to merge.
+    let m = BaseMerge::onto("parent", true);
+    m.pull_into("parent");
+    let result = m.run_pr(7);
+    assert_eq!(result.code, 0, "{result:?}");
+    let short = &m.tip[..12];
+    assert_eq!(
+        result.detail(),
+        format!("the merge of parent at {short} waits in the clone with a conflict in app.py")
+    );
+    let doc = BaseMerge::doc(&result);
+    for part in [
+        "# The merge of parent into the branch of DEMO-12".to_string(),
+        "- Base branch: `parent`".to_string(),
+        format!("- Tip of the base branch: `{}`", m.tip),
+        format!("- Merge message: `Merge parent ({short}) into {BRANCH}`"),
+        "- `app.py`".to_string(),
+    ] {
+        assert!(doc.contains(&part), "{part}\n{doc}");
+    }
+    // The tip of parent waits in the merge. The base ref of the adapter keeps main, so the job
+    // did not fetch main into it.
+    assert_eq!(m.rev("MERGE_HEAD").as_deref(), Some(m.tip.as_str()));
+    assert_eq!(m.rev("refs/vision/base").as_deref(), Some(m.tip.as_str()));
+    assert_eq!(m.rev("refs/remotes/origin/main"), None);
+    assert_eq!(m.rev("HEAD").as_deref(), Some(m.repos.head.as_str()));
+    assert_eq!(
+        m.t.server
+            .calls(Some("GET"), Some(&format!("{REPO_PATH}/pulls/7")))
+            .len(),
+        1
+    );
+
+    // A pull request that the forge cannot give stops the job before it changes the clone: the
+    // job does not fall back to main.
+    let lost = m.run_pr(8);
+    assert_eq!(lost.code, 1, "{lost:?}");
+    assert!(lost.stderr.contains("read the pull request #8"), "{lost:?}");
+    assert_eq!(m.rev("MERGE_HEAD").as_deref(), Some(m.tip.as_str()));
+    assert_eq!(m.rev("refs/remotes/origin/main"), None);
 }
 
 #[test]
@@ -1878,7 +2025,13 @@ fn base_merge_with_no_conflict_leaves_the_merge_for_merger_to_commit() {
             &m.tip[..12]
         )
     );
-    assert!(BaseMerge::doc(&result).contains("None: git merged each file."));
+    let doc = BaseMerge::doc(&result);
+    assert!(doc.contains("None: git merged each file."), "{doc}");
+    assert!(
+        doc.contains("The branch of DEMO-12 lacks work of its base branch, and git merged each file with no conflict."),
+        "{doc}"
+    );
+    assert!(!doc.contains("conflicts with its base branch"), "{doc}");
     assert_eq!(m.rev("MERGE_HEAD").as_deref(), Some(m.tip.as_str()));
     assert_eq!(m.rev("HEAD").as_deref(), Some(m.repos.head.as_str()));
 }

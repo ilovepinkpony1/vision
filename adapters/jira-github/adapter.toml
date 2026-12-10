@@ -30,6 +30,8 @@
 #   ci_find_seconds        How long ci.run looks for the new run before it answers uncertain.
 #                          Default 20. Keep it well below the timeout of ci.run.
 #   ci_poll_seconds        The pause between two looks. Default 3.
+#   fresh_hours            The age in hours from which a commit of the base that the branch of
+#                          an open pull request lacks makes pr.fresh false. Default 24.
 #   approvers              The GitHub logins whose approval counts. Default []: each reviewer
 #                          who is not in own_logins counts.
 #   approvals_needed       The approvals that make review.state "approved". Default 1.
@@ -132,7 +134,8 @@
 # The secrets of [secrets] in config.toml. The executor gives them to the calls observe and act,
 # and to the jobs ci-log and comments. A child process that runs code of the project never gets
 # one. A token never goes into a file, a remote address, or the git configuration of a clone:
-# git.push gives FORGE_TOKEN to one git call as a header for git_remote_url only.
+# git.push gives FORGE_TOKEN as a header for git_remote_url only: to the push, and after a refused
+# push to the fetch of the tip of the branch into refs/vision/push/<branch>.
 #
 #   JIRA_TOKEN   An API token of the Jira account jira_user: read and edit the issues of the
 #                project, and move them.
@@ -299,6 +302,7 @@
 #   expects = ["doc:merge.md"]
 #   after = [{ verb = "deploy.merge", args = { env = "staging" } }]
 #   next = "deployed-staging"
+#   moved = "deploy-staging"      # the branch moved after the merge started: deploy starts it again
 #
 #   [[step]]                      # the env runs the head: its newest deployment holds it
 #   id = "deployed-staging"
@@ -334,6 +338,23 @@
 # step wins. The answer of observe of this adapter always holds review.state, so an interrupt
 # on it costs no call.
 #
+# A wait step can have `idle`, in the form of `interrupt`: a path of observe -> a value of that
+# path -> the step where the ticket goes when Vision has no other work. Each look of the step
+# records the idle move that it finds. A tick that starts no action, while no ticket works,
+# moves one ticket by its idle move: the one that waited longest at its step. A new look
+# confirms the move first. A ticket that waits for the person, such as one with needs-you,
+# never moves this way. The steps below keep the branch of a pull request fresh: in-review and
+# ready-to-merge send a pull request whose pr.fresh is false to merge-base-review and
+# merge-base-ready, the same merge as for a conflict.
+#
+# pr.behind is the number of commits of the base that the branch of an open pull request lacks,
+# and pr.behind_since is the commit date of the oldest of them. pr.fresh is false when that
+# commit is older than fresh_hours, and true when it is newer or when the branch lacks nothing.
+# A commit that came into the base with a merge commit keeps its own date, so it can count as
+# old. A merged or closed pull request, and a compare that GitHub cannot give, give null for
+# the three, so no idle move fires. After the merge of the base, the branch lacks only newer
+# commits, so the next look finds it fresh, and the merge does not repeat.
+#
 # `conflict` of a wait step names the step where the ticket goes when a start verb failed on a
 # merge conflict. When GitHub cannot merge the head into the branch of the env, deploy fetches
 # the tip of that branch, makes the git worktree .vision/merge/<env> inside the clone at that
@@ -345,6 +366,13 @@
 # that moved.
 # With no `conflict`, such a failure sets the flag needs-you, and the merge waits in its folder
 # for the person.
+#
+# `moved` of a turn step or an act step names the step where the ticket goes when a verb of
+# `after` or `run` failed because the branch of its push moved after its work started. Such a
+# verb removes its work folder, so a retry of the verb cannot help. The step of `moved` starts
+# the work again at the new tip. The move frees the failed operations of the ticket, as
+# `vision retry --step` does, and its event names the verb and the reason. With no `moved`,
+# such a failure sets the flag needs-you.
 #
 # The push of a deploy starts a run of ci_workflow at the tip of the env branch, and an env that
 # deploys only a green tip never takes a red one. `envs.staging.ci` is the state of that run
@@ -387,6 +415,7 @@
 #   kind = "act"
 #   run = [{ verb = "deploy.fix", args = { env = "staging", text = "{doc:ci-fix.md}" } }]
 #   next = "deployed-staging"
+#   moved = "deployed-staging"    # the branch moved after the fix started: the CI of the new tip decides
 #
 #   [[step]]                      # a fix of the change of the ticket goes through the pull request
 #   id = "fixed-staging-branch"
@@ -404,7 +433,9 @@
 # sandbox of a turn cannot write the git folder of a worktree, so deploy.fix stages each change,
 # commits it with the first line of ci-fix.md and the identity of the session, and pushes it as
 # a fast-forward of the branch. It refuses a folder with no change, a conflict marker, and a
-# branch that moved.
+# branch that moved. A branch that moved takes the fix away, so `moved` sends the ticket back
+# to deployed-staging. A red run at the new tip starts the repair again, and env-fix makes a new
+# fix folder at that tip.
 #
 # `envs.staging.holds` is true when the staging branch holds the head commit. It says that the
 # merge happened, not that the env already runs the new code. `envs.staging.deployed` says
@@ -554,6 +585,7 @@ kind = "wait"
 watch = "review.state"
 on = { approved = "ready-to-merge", changes = "comments", comments = "comments", conflict = "merge-base-review", merged = "done" }
 wait = ["waiting"]
+idle = { "pr.fresh" = { "false" = "merge-base-review" } }   # the branch lacks old work of its base
 limit = 1209600
 every = 120
 
@@ -605,10 +637,11 @@ kind = "wait"
 watch = "review.state"
 on = { merged = "done", changes = "comments", comments = "comments", conflict = "merge-base-ready" }
 wait = ["approved", "waiting"]
+idle = { "pr.fresh" = { "false" = "merge-base-ready" } }
 limit = 1209600
 every = 120
 
-[[step]]                      # the pull request conflicts with its base: Merger merges the base in
+[[step]]                      # a conflict with the base, or old work of it missing: Merger merges the base in
 id = "merge-base-review"
 kind = "turn"
 agent = "merger"
@@ -617,7 +650,8 @@ before = ["job:base-merge"]
 reads = ["base-merge.md", "approved-plan.md"]
 expects = ["commits", "clean", "doc:merge.md", { job = "proof", args = { plan = "{doc:approved-plan.md}" } }]
 after = ["git.push", "ci.run"]
-cap = "merge"
+# No cap: each entry merges a newer tip of the base, and the job base-merge fails when the
+# branch holds the tip already, so a merge never repeats.
 next = "in-review"
 
 [[step]]                      # the same merge for a pull request that waits for its merge
@@ -629,7 +663,7 @@ before = ["job:base-merge"]
 reads = ["base-merge.md", "approved-plan.md"]
 expects = ["commits", "clean", "doc:merge.md", { job = "proof", args = { plan = "{doc:approved-plan.md}" } }]
 after = ["git.push", "ci.run"]
-cap = "merge"
+# No cap, as merge-base-review.
 next = "ready-to-merge"
 
 [[step]]
@@ -817,19 +851,27 @@ about = "The end of the log of each failed job of a CI run as ci-log-<run>.txt. 
 # --format emacs, eslint --format unix). A lint that fails and names no offense in that form is
 # broken, and the job fails with the end of its standard error. With specs_map = "rails", a
 # changed file app/<dir>/<path>.rb runs spec/<dir>/<path>_spec.rb, and lib/<path>.rb runs
-# spec/lib/<path>_spec.rb, when that file exists. A spec that fails at the head and whose file the
-# branch did not change runs again in a worktree of the base commit, after setup_command and the
-# spec files of test_canary. A spec that fails there too is not ours: the job passes and names it.
+# spec/lib/<path>_spec.rb, when that file exists. The examples that fail run again at the head
+# one time, only they. An example whose file has no failure in that second run is not stable: the
+# job passes and names it. A spec that still fails and whose file the branch did not change runs
+# again in a worktree of the base commit, after setup_command and the spec files of test_canary.
+# A spec that fails there too is not ours: the job passes and names it.
 # Each added file under a folder db/<...migrate...>/ whose name starts with digits (its version),
 # outside spec/ and test/, runs the migrations commands in order, with migrations_env. Afterwards,
 # each tracked file that they changed, such as db/schema.rb, goes back to the state of the branch.
 #
 # When the cap stops the specs or jest, the job passes with the note "unfinished: CI is their
-# only run". When the cap stops the lint, the job fails as a hang. The red specs on the base and
-# the migrations always run to their end, each command bounded by cap. The timeout of the job is
-# cap_max + 6 x cap when the table has none. The job writes precheck.md: what ran, the offenses
-# on changed lines, the red specs and which are not ours, the migrations, the cap, and what did
-# not finish. A turn whose end fact the job failed gets precheck.md in its facts file.
+# only run". When the cap stops the lint, the job fails as a hang. The second run of the red
+# specs, the red specs on the base, and the migrations always run to their end, each command
+# bounded by cap. The timeout of the job is cap_max + 7 x cap when the table has none.
+#
+# If the command of the specs or of jest passed at this commit in an earlier run of the job, it
+# does not run again: only a part that failed, or that the cap stopped, runs. The lint always
+# runs, because its result is also a result of the changed lines.
+#
+# The job writes precheck.md: what ran, the offenses on changed lines, the red specs and which
+# are not ours or not stable, the migrations, the cap, and what did not finish. A turn whose end
+# fact the job failed gets precheck.md in its facts file.
 
 [jobs.proof]
 timeout = 3600

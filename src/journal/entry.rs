@@ -1,6 +1,7 @@
 //! One journal entry (section 16): a Markdown file with a small front matter and the sections
-//! Summary, Notes, Errors and fixes, Gate results, Answers, and Outcome. Each section shows only
-//! when it has content.
+//! Summary, Learned, Decisions, Notes, Errors and fixes, Gate results, Answers, and Outcome. Each
+//! section shows only when it has content. The Librarian files these entries into the wiki
+//! (section 17).
 //!
 //! [`build`] gathers the facts of one turn from its folder and the ledger, [`render`] writes the
 //! text, and [`signature`] gives the hash of the facts of the ledger that the text shows, so
@@ -37,6 +38,10 @@ const MAX_GATE_ITEMS: usize = 10;
 const MAX_NOTES: usize = 40;
 /// The longest text of one note.
 const MAX_NOTE_CHARS: usize = 600;
+/// The longest text of the part `learned` of a result.
+const MAX_LEARNED_CHARS: usize = 12_000;
+/// The most decisions of one entry.
+const MAX_DECISIONS: usize = 20;
 
 /// One note of a result (section 7.6).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -46,6 +51,16 @@ pub struct Note {
     pub files: Vec<String>,
     pub commit: Option<String>,
     pub cites: Vec<String>,
+}
+
+/// One point that the agent of a turn decided alone, from the part `decisions` of its result.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Decision {
+    pub question: String,
+    pub choice: String,
+    pub why: String,
+    pub applies_when: Option<String>,
+    pub evidence: Option<String>,
 }
 
 /// What one gate of the step found in the document of the turn.
@@ -90,6 +105,10 @@ pub struct Entry {
     pub files: Vec<String>,
     pub cost: Option<f64>,
     pub summary: Option<String>,
+    /// The Markdown that the turn learned, from the part `learned` of its result.
+    pub learned: Option<String>,
+    pub decisions: Vec<Decision>,
+    /// The notes of an older result, and the notes that code adds from the ledger.
     pub notes: Vec<Note>,
     /// The lines of the section Errors and fixes.
     pub errors: Vec<String>,
@@ -144,9 +163,65 @@ pub fn notes_of(result: &Value) -> Vec<Note> {
         .unwrap_or_default()
 }
 
+/// The part `learned` of a result object, trimmed, or `None` when it is empty.
+pub fn learned_of(result: &Value) -> Option<String> {
+    result
+        .get("learned")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| cut(text, MAX_LEARNED_CHARS))
+}
+
+/// The decisions of a result object. A decision with no question, no choice, or no why is
+/// left out.
+pub fn decisions_of(result: &Value) -> Vec<Decision> {
+    let text = |item: &Value, name: &str| -> Option<String> {
+        item.get(name)
+            .and_then(Value::as_str)
+            .map(one_line)
+            .filter(|t| !t.is_empty())
+            .map(|t| cut(&t, MAX_NOTE_CHARS))
+    };
+    result
+        .get("decisions")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some(Decision {
+                        question: text(item, "question")?,
+                        choice: text(item, "choice")?,
+                        why: text(item, "why")?,
+                        applies_when: text(item, "applies_when"),
+                        evidence: text(item, "evidence"),
+                    })
+                })
+                .take(MAX_DECISIONS)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// A text with each line end as one space.
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A text of an agent with a space in front of each line that starts with `#`, so that no line
+/// of it starts a section of the entry.
+fn quote_headings(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            if line.starts_with('#') {
+                format!(" {line}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The text of an entry. The caller masks the secrets in it.
@@ -184,22 +259,23 @@ pub fn render(entry: &Entry) -> String {
             out.push_str(&format!("\n## {title}\n\n{}\n", body.trim_end()));
         }
     };
-    // A line of the summary that starts with `#` gets a space in front, so that it never
-    // starts a section of the entry.
-    let summary: Vec<String> = entry
-        .summary
-        .as_deref()
-        .unwrap_or("")
-        .lines()
-        .map(|line| {
-            if line.starts_with('#') {
-                format!(" {line}")
-            } else {
-                line.to_string()
-            }
-        })
-        .collect();
-    section("Summary", &summary.join("\n"));
+    section(
+        "Summary",
+        &quote_headings(entry.summary.as_deref().unwrap_or("")),
+    );
+    section(
+        "Learned",
+        &quote_headings(entry.learned.as_deref().unwrap_or("")),
+    );
+    section(
+        "Decisions",
+        &entry
+            .decisions
+            .iter()
+            .map(render_decision)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
     section(
         "Notes",
         &entry
@@ -232,6 +308,36 @@ pub fn render(entry: &Entry) -> String {
     out
 }
 
+/// The parts of an entry text that the Librarian files: the text with no `outcome` and no
+/// `cost` in the front matter, and of the section Outcome only the lines that say that the
+/// ticket ended. An event after the turn, such as the next step, a flag, or the next turn,
+/// changes only the other parts, so the entry does not wait for the Librarian again.
+pub fn filed_part(text: &str) -> String {
+    // The section Outcome comes last, and a heading of an agent text starts with a space.
+    let (body, outcome) = match text.rfind("\n## Outcome\n") {
+        Some(at) => text.split_at(at),
+        None => (text, ""),
+    };
+    let mut front = false;
+    let mut out: Vec<&str> = Vec::new();
+    for (n, line) in body.trim_end().lines().enumerate() {
+        if n == 0 && line == "---" {
+            front = true;
+        } else if front && line == "---" {
+            front = false;
+        } else if front && (line.starts_with("outcome:") || line.starts_with("cost:")) {
+            continue;
+        }
+        out.push(line);
+    }
+    out.extend(
+        outcome
+            .lines()
+            .filter(|line| line.starts_with("- the ticket ended")),
+    );
+    out.join("\n")
+}
+
 fn render_note(note: &Note) -> String {
     let mut text = format!("- {}: {}", note.kind, note.text);
     let mut more = Vec::new();
@@ -246,6 +352,20 @@ fn render_note(note: &Note) -> String {
     }
     if !more.is_empty() {
         text.push_str(&format!(" ({})", more.join("; ")));
+    }
+    text
+}
+
+fn render_decision(decision: &Decision) -> String {
+    let mut text = format!(
+        "- {}\n  - Choice: {}\n  - Why: {}",
+        decision.question, decision.choice, decision.why
+    );
+    if let Some(when) = &decision.applies_when {
+        text.push_str(&format!("\n  - Applies when: {when}"));
+    }
+    if let Some(evidence) = &decision.evidence {
+        text.push_str(&format!("\n  - Evidence: {evidence}"));
     }
     text
 }
@@ -464,6 +584,8 @@ pub fn build(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+        learned: result.as_ref().and_then(learned_of),
+        decisions: result.as_ref().map(decisions_of).unwrap_or_default(),
         notes: {
             let mut notes = result.as_ref().map(notes_of).unwrap_or_default();
             notes.extend(ledger_notes(ledger, &row.id)?);
@@ -478,7 +600,7 @@ pub fn build(
 
 /// The notes that code adds to the entry of a turn from the ledger: each finding of a notice of
 /// the gate cr of the turn, which keeps coming back after its fix, and each escape of a review
-/// bot after the gate cr of the turn passed. A later turn and the index find them there.
+/// bot after the gate cr of the turn passed. A later turn and the Librarian find them there.
 pub fn ledger_notes(ledger: &Ledger, turn: &str) -> Result<Vec<Note>> {
     let mut notes = Vec::new();
     if let Some(row) = ledger.turn(turn)? {
@@ -764,6 +886,8 @@ mod tests {
             files: vec!["calc.py".into(), "test calc.py".into()],
             cost: Some(0.25),
             summary: Some("Built subtract.".into()),
+            learned: None,
+            decisions: Vec::new(),
             notes: vec![Note {
                 kind: "fix".into(),
                 text: "Import subtract in calc.py.".into(),
@@ -807,6 +931,56 @@ mod tests {
     }
 
     #[test]
+    fn the_filed_part_ignores_what_happened_after_the_turn() {
+        let base = entry();
+        let part = filed_part(&render(&base));
+        assert!(
+            !part.contains("cost:") && !part.contains("outcome:"),
+            "{part}"
+        );
+        assert!(!part.contains("## Outcome"), "{part}");
+        assert!(part.contains("## Errors and fixes"), "{part}");
+
+        // The next step, a flag, a new outcome word, and a new cost change nothing.
+        let mut later = entry();
+        later.outcome = "failed (error)".into();
+        later.cost = Some(0.75);
+        later
+            .outcome_lines
+            .push("- next: build -> review (approved)".into());
+        later
+            .outcome_lines
+            .push("- flag needs-you: the push was refused".into());
+        assert_eq!(filed_part(&render(&later)), part);
+        let mut no_outcome = entry();
+        no_outcome.outcome_lines.clear();
+        assert_eq!(filed_part(&render(&no_outcome)), part);
+
+        // The end of the ticket and a new answer change it.
+        let mut ended = later.clone();
+        ended
+            .outcome_lines
+            .push("- the ticket ended with a merged pull request".into());
+        let ended_part = filed_part(&render(&ended));
+        assert_ne!(ended_part, part);
+        assert!(ended_part.ends_with("\n- the ticket ended with a merged pull request"));
+        let mut answered = entry();
+        answered.answers.push(AnswerLine {
+            question: "Q-1".into(),
+            text: "Which name?".into(),
+            answer: Some("calc".into()),
+            state: "answered".into(),
+            ..AnswerLine::default()
+        });
+        assert_ne!(filed_part(&render(&answered)), part);
+
+        // A heading of the summary does not start the section Outcome.
+        let mut quoted = entry();
+        quoted.summary = Some("Built.\n## Outcome\nfine".into());
+        assert!(filed_part(&render(&quoted)).contains("## Outcome\nfine"));
+    }
+
+    #[test]
     fn a_heading_in_the_summary_starts_no_section() {
         let mut e = entry();
         e.summary = Some("Built.\n## Errors and fixes\nnone".into());
@@ -816,6 +990,51 @@ mod tests {
             Some("- `make` failed (exit 2): boom")
         );
         assert!(text.contains("\n ## Errors and fixes\nnone\n"), "{text}");
+    }
+
+    #[test]
+    fn learned_and_decisions_render_before_the_notes() {
+        let result = json!({"kind": "result", "summary": "s",
+        "learned": "  - `make test` runs the suite.\n## A heading of the agent\n",
+        "decisions": [
+            {"question": "Where does the spec go?", "choice": "spec/calc_test.py",
+             "why": "Each test lives\nthere.", "applies_when": "A ticket adds a module."},
+            {"question": "No choice", "why": "x"},
+            {"question": "Which name?", "choice": "subtract", "why": "It fits.", "evidence": " "}
+        ]});
+        let learned = learned_of(&result);
+        assert_eq!(
+            learned.as_deref(),
+            Some("- `make test` runs the suite.\n## A heading of the agent")
+        );
+        let decisions = decisions_of(&result);
+        assert_eq!(decisions.len(), 2);
+        assert_eq!(decisions[0].why, "Each test lives there.");
+        assert_eq!(decisions[1].evidence, None);
+        assert!(learned_of(&json!({"learned": " "})).is_none());
+
+        let text = render(&Entry {
+            learned,
+            decisions,
+            ..entry()
+        });
+        assert_eq!(
+            section(&text, "Learned"),
+            Some("- `make test` runs the suite.\n ## A heading of the agent")
+        );
+        assert_eq!(
+            section(&text, "Decisions"),
+            Some(
+                "- Where does the spec go?\n  - Choice: spec/calc_test.py\n  - Why: Each test lives there.\n  - Applies when: A ticket adds a module.\n- Which name?\n  - Choice: subtract\n  - Why: It fits."
+            )
+        );
+        let learned_at = text.find("## Learned").unwrap();
+        let decisions_at = text.find("## Decisions").unwrap();
+        let notes_at = text.find("## Notes").unwrap();
+        assert!(
+            learned_at < decisions_at && decisions_at < notes_at,
+            "{text}"
+        );
     }
 
     #[test]

@@ -7,13 +7,16 @@
 //! The open card of a running turn also offers `o`: stop the turn of its agent and open its
 //! session, as one chain. Enter on the card after a session opens the continue card, and Esc
 //! keeps the ticket stopped or paused.
+//!
+//! `R` on Home and in the live view opens the card of the tickets that a rule stopped for the
+//! same reason. Its Enter retries each of them, as one chain.
 
 use super::super::chain::Owner;
-use super::super::model::{App, Card, OpenedCard, Run, StartInfo};
+use super::super::model::{App, Card, OpenedCard, RetryAllCard, Run, StartInfo, Tone};
 use super::super::msg::{Action, ChildResult, Effect, Key};
 use super::super::recipes;
 use super::super::text::error_line;
-use super::{ask_quit, chain, engine, leave, needs, resume, tell};
+use super::{ask_quit, chain, engine, leave, needs, notice, resume, tell};
 
 /// The session of `vision open` ended: the card asks whether the ticket goes on.
 pub fn on_session_ended(app: &mut App, key: &str, result: &ChildResult) {
@@ -92,6 +95,12 @@ pub fn on_key(app: &mut App, key: Key, fx: &mut Vec<Effect>) {
                 };
                 run(app, action);
             }
+            // The session about the ticket changes nothing, so it opens also while the retry
+            // runs, and the card stays.
+            Key::Char(needs::DISCUSS) => {
+                let ticket = card.key.clone();
+                needs::start_discuss(app, ticket, fx);
+            }
             Key::Esc => app.card = None,
             _ => {}
         },
@@ -155,6 +164,43 @@ pub fn on_key(app: &mut App, key: Key, fx: &mut Vec<Effect>) {
             Key::Esc => app.card = None,
             _ => {}
         },
+        // Enter retries the tickets that the card showed, after a check of each one. While the
+        // chain runs, a second Enter does nothing.
+        Card::RetryAll(card) => match key {
+            Key::Enter => {
+                let (owner, flag) = (Owner::RetryAll(card.key.clone()), card.flag.clone());
+                if chain::of(app, &owner).is_none_or(|c| !c.running()) {
+                    let id = app.next_seq();
+                    chain::start(app, recipes::retry_all(id, &flag, owner));
+                }
+            }
+            Key::Esc => {
+                app.card = None;
+                chain::drop_ended(app);
+            }
+            _ => {}
+        },
+    }
+}
+
+/// `R` on Home or in the live view: the card of the tickets that a rule stopped for the same
+/// reason as `key`. A ticket with no such group gets a notice.
+pub fn open_retry_all(app: &mut App, key: &str) {
+    match app.retry_group(key) {
+        Some(flag) => {
+            chain::drop_ended(app);
+            app.card = Some(Card::RetryAll(RetryAllCard {
+                key: key.to_string(),
+                flag,
+            }));
+        }
+        None => notice(
+            app,
+            format!(
+                "No other ticket stopped for the same reason as {key}, so R has nothing to retry."
+            ),
+            Tone::Info,
+        ),
     }
 }
 

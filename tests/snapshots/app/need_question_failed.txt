@@ -1,7 +1,7 @@
  ‹  ›  ◆ VISION                                             engine ● on   5h ━━━━━━ 31%  7d ━━━━━━ 71%  14:30
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-    needs you   DEMO-12 · builder asks: Must the export keep the order of the columns?              n needs
+    needs you   DEMO-12 at build · builder asks: Must the export keep the order o…   U unblock all  n needs
 
    In pro╭─ DEMO-12 · builder asks at the step build · your 1 answer ───────────────────────────────╮
  ╭───────│                                                                                          │───────╮
@@ -24,7 +24,7 @@
          │  s send the answer    enter open the question    ↑↓ choose    ←→ the pages               │
          │  C discuss with Claude    esc later                                                      │
          │                                                                                          │
-         ╰──────────────────────────────────────────────────────────────────────────────────────────╯
+         ╰────────────────────────────────────────────────────────────────────────── U unblock all ─╯
   THIS WEEK   $23.84 spent    2 tickets finished    11 of 14 questions answered without you
 
 

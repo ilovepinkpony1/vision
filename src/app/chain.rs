@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::msg::{Action, Handoff};
 use crate::executor::short;
-use crate::pipeline::state::{NEEDS_YOU, STOPPED};
+use crate::pipeline::state::{NEEDS_YOU, PAUSED, STOPPED};
 
 /// The most passes that a chain runs while it waits for the pipeline to ask for a write again.
 pub const MAX_PASSES: u32 = 3;
@@ -61,6 +61,14 @@ pub enum Check {
         op: String,
         verb: String,
     },
+    /// The ticket waits at the step `step` with the flag `needs-you` and the reason `reason`,
+    /// and it is not stopped: the flag that the card showed. The chain of `R` reads it for each
+    /// ticket before its first retry.
+    Flag {
+        ticket: String,
+        step: String,
+        reason: String,
+    },
 }
 
 impl Check {
@@ -70,7 +78,8 @@ impl Check {
             | Check::Mode { ticket, .. }
             | Check::Plan { ticket, .. }
             | Check::Waits { ticket, .. }
-            | Check::Sent { ticket, .. } => ticket,
+            | Check::Sent { ticket, .. }
+            | Check::Flag { ticket, .. } => ticket,
         }
     }
 
@@ -81,7 +90,7 @@ impl Check {
             | Check::Mode { verb, .. }
             | Check::Waits { verb, .. }
             | Check::Sent { verb, .. } => Some(verb),
-            Check::Plan { .. } => None,
+            Check::Plan { .. } | Check::Flag { .. } => None,
         }
     }
 }
@@ -243,6 +252,34 @@ pub fn judge(check: &Check, facts: &CheckFacts) -> Verdict {
             }
             Verdict::Again
         }
+        // The checks of `R` all come before its first retry, so a change stops the chain
+        // before anything changes. The owner of the chain then shows what waits now.
+        Check::Flag {
+            ticket,
+            step,
+            reason,
+        } => {
+            let now = if stopped {
+                format!("{ticket} is stopped now")
+            } else if facts.flags.iter().any(|f| f == PAUSED) {
+                format!("{ticket} is paused now")
+            } else if !flagged {
+                format!("{ticket} no longer waits for you")
+            } else if facts.step.as_deref() != Some(step.as_str()) {
+                format!(
+                    "{ticket} is at the step {} now",
+                    facts.step.as_deref().unwrap_or("-")
+                )
+            } else if facts.reason.as_deref() != Some(reason.as_str()) {
+                format!("{ticket} waits for another reason now")
+            } else {
+                return Verdict::Go;
+            };
+            Verdict::Changed {
+                select: None,
+                note: format!("{now}, so Vision retried none of the tickets."),
+            }
+        }
     }
 }
 
@@ -316,6 +353,8 @@ pub enum Owner {
     Resume(String),
     /// The screen Models: the pin or the reset of the model of this agent.
     Models(String),
+    /// The card of `R` on Home or in the live view, by the ticket that opened it.
+    RetryAll(String),
 }
 
 /// How a chain ended.
@@ -492,5 +531,43 @@ mod tests {
         assert_eq!(judge(&check, &facts), Verdict::Go);
         facts.plan = Some("bbb".into());
         assert!(matches!(judge(&check, &facts), Verdict::Changed { .. }));
+    }
+
+    #[test]
+    fn a_flag_goes_only_with_the_step_and_the_reason_that_the_card_showed() {
+        let check = Check::Flag {
+            ticket: "DEMO-7".into(),
+            step: "regression".into(),
+            reason: "VPN: http://ci.internal does not answer".into(),
+        };
+        let facts = CheckFacts {
+            step: Some("regression".into()),
+            flags: vec!["needs-you".into()],
+            reason: Some("VPN: http://ci.internal does not answer".into()),
+            ..CheckFacts::default()
+        };
+        assert_eq!(judge(&check, &facts), Verdict::Go);
+        let note = |facts: &CheckFacts| match judge(&check, facts) {
+            Verdict::Changed { select: None, note } => note,
+            other => panic!("not a change that keeps the item: {other:?}"),
+        };
+        let mut other = facts.clone();
+        other.reason = Some("the end fact job:precheck did not hold".into());
+        assert_eq!(
+            note(&other),
+            "DEMO-7 waits for another reason now, so Vision retried none of the tickets."
+        );
+        let mut moved = facts.clone();
+        moved.step = Some("ready".into());
+        assert!(note(&moved).starts_with("DEMO-7 is at the step ready now,"));
+        let mut cleared = facts.clone();
+        cleared.flags.clear();
+        assert!(note(&cleared).starts_with("DEMO-7 no longer waits for you,"));
+        let mut paused = facts.clone();
+        paused.flags.push("paused".into());
+        assert!(note(&paused).starts_with("DEMO-7 is paused now,"));
+        let mut stopped = facts;
+        stopped.flags.push("stopped".into());
+        assert!(note(&stopped).starts_with("DEMO-7 is stopped now,"));
     }
 }

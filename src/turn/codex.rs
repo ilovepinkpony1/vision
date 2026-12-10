@@ -331,12 +331,14 @@ pub fn parse_result(text: &str) -> Option<Value> {
     (start < end).then(|| object(&text[start..=end])).flatten()
 }
 
-/// What an error text of Codex says, for the reason of a fallback.
+/// What an error text of Codex or Claude says, such as for the reason of a fallback. Claude
+/// says "You've hit your 5-hour limit · resets 6:30pm" at a usage limit.
 pub fn classify(text: &str) -> &'static str {
     let lower = text.to_lowercase();
     if ["usage limit", "rate limit", "quota", "too many requests"]
         .iter()
         .any(|w| lower.contains(w))
+        || lower.contains("hit your") && lower.contains("limit")
     {
         "a usage limit"
     } else if [
@@ -708,7 +710,15 @@ mod tests {
         );
         assert_eq!(classify(t.error.as_deref().unwrap()), "a usage limit");
         assert_eq!(
+            classify("You've hit your 5-hour limit · resets 6:30pm (Europe/Kiev)"),
+            "a usage limit"
+        );
+        assert_eq!(
             classify("Please log in again: 401 Unauthorized"),
+            "a login problem"
+        );
+        assert_eq!(
+            classify("Failed to authenticate. API Error: 401 OAuth access token has expired."),
             "a login problem"
         );
         assert_eq!(

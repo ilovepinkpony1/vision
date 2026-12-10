@@ -455,6 +455,28 @@ fn take_over(ctx: &Ctx, ledger: &Ledger, key: &TicketKey) -> Result<()> {
             workdir.display()
         );
     }
+    // A ticket that gave its slot while it waited: another ticket works in that clone now.
+    if let Some(clone) = crate::pipeline::slots::lost_clone(ctx, ledger, key.as_str(), &workdir)? {
+        use crate::pipeline::state::{flags_of, NEEDS_YOU, STOPPED, WAITS_FOR_SLOT};
+        let flags = ledger
+            .ticket(key.as_str())?
+            .map(|row| flags_of(&row))
+            .unwrap_or_default();
+        let has = |flag: &str| flags.iter().any(|f| f == flag);
+        let then = if has(STOPPED) {
+            format!("Run `vision take {key}` to start it again")
+        } else if has(NEEDS_YOU) {
+            format!("Run `vision retry {key}`: it takes a clone again when one is free")
+        } else if has(WAITS_FOR_SLOT) {
+            "It waits in the queue of the slots, and it takes a clone again when one is free".into()
+        } else {
+            "Answer its cards first: `vision needs` shows them. Then it takes a clone again when one is free".into()
+        };
+        bail!(
+            "{key} gave its clone {} to another ticket while it waited for you, so its session cannot open there now. {then}",
+            crate::paths::tilde_display(&clone)
+        );
+    }
     let config = ctx.config()?;
     let program = ctx.claude_bin()?;
     let config_dir = config.claude_config_dir(&ctx.paths)?;

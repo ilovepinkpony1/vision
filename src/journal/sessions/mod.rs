@@ -13,10 +13,8 @@
 //!   under the same key: the new copy replaces the old one after the size check.
 //! - The summary of each session ([`summary`]) goes to
 //!   `session-journal/<project folder>/<session id>.md`, after the secrets and the forms of
-//!   tokens are masked, and MemPalace files it with the replace by source of the journal: the
-//!   wing of `sessions.wing`, the project folder as the room. The raw session text never goes
-//!   to MemPalace.
-//! - The ledger table `sessions` keeps what the archive and the index hold.
+//!   tokens are masked. `vision sessions search` reads these files.
+//! - The ledger table `sessions` keeps what the archive holds.
 //!
 //! The tick runs the archive at most once an hour, with the archive run of the turn folders,
 //! and at most [`TICK_FILES`] files or [`TICK_BYTES`] bytes in one run.
@@ -34,8 +32,7 @@ use serde_json::json;
 
 use super::archive::Store;
 use super::errors::cut;
-use super::index::{self, Filed};
-use super::{mcp, Inputs};
+use super::Inputs;
 use crate::adapters::jira_github::proc::{self, How, TempDir};
 use crate::cli::SessionsCommand;
 use crate::config::Archive;
@@ -51,10 +48,6 @@ pub const TICK_FILES: usize = 40;
 pub const TICK_BYTES: u64 = 1_000_000_000;
 /// The event of each run.
 pub const RUN_EVENT: &str = "sessions-run";
-/// The folder of the summaries in the journal.
-/// The room of a project folder with no usable name.
-pub const ROOM_FALLBACK: &str = "sessions";
-
 /// The folder of the summaries under the home. No work turn reads it.
 pub const SUMMARY_FOLDER: &str = "session-journal";
 /// The deepest folder under a session folder that the scan reads.
@@ -91,32 +84,6 @@ pub fn session_key(config: &Archive, rel: &str) -> String {
 /// The summary entry of a session, relative to the home.
 pub fn entry_rel(project: &str, session: &str) -> String {
     format!("{SUMMARY_FOLDER}/{project}/{session}.md")
-}
-
-/// The room of a project folder in MemPalace: the name with each character that is not a
-/// letter, a digit, a space, or one of `_ . ' -` as `-`, with the ends that are not a letter
-/// or a digit left out (MemPalace wants a name that starts and ends with one), and at most 120
-/// characters. `-Users-me-work` gives `Users-me-work`.
-pub fn room_of(project: &str) -> String {
-    let clean: String = project
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '_' | ' ' | '.' | '\'' | '-') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect::<String>()
-        .replace("..", ".");
-    let trimmed = clean.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-    let cut: String = trimmed.chars().take(120).collect();
-    let room = cut.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
-    if room.is_empty() {
-        ROOM_FALLBACK.to_string()
-    } else {
-        room.to_string()
-    }
 }
 
 /// True for a name that is safe as one part of a key and of a path: not empty, not `.` or
@@ -632,71 +599,6 @@ fn summary_of_row(
     Ok(true)
 }
 
-/// Files each summary that waits for the index, at most `limit` of them, in the wing of
-/// `sessions.wing` with the project folder as the room and the path of the entry as the
-/// source. With the index off, it files nothing.
-pub fn file_waiting(ctx: &Ctx, ledger: &Ledger, limit: Option<usize>) -> Result<Filed> {
-    let config = ctx.config()?;
-    let waiting = ledger.session_rows_to_index()?;
-    let mut report = Filed {
-        waiting: waiting.len(),
-        ..Filed::default()
-    };
-    if !config.journal.index_on() || waiting.is_empty() {
-        return Ok(report);
-    }
-    let mut client = match mcp::connect_config(&config.journal) {
-        Ok(client) => client,
-        Err(e) => {
-            report.error = Some(format!("{e:#}"));
-            return Ok(report);
-        }
-    };
-    for row in waiting.iter().take(limit.unwrap_or(usize::MAX)) {
-        let Some(entry) = &row.entry else {
-            continue;
-        };
-        let path = ctx.paths.home().join(entry);
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) => {
-                report.failed.push(format!(
-                    "{}: could not read {}: {e}",
-                    row.session,
-                    path.display()
-                ));
-                continue;
-            }
-        };
-        match index::file_one(
-            &mut client,
-            &config.sessions.wing,
-            &room_of(&row.project),
-            &path.display().to_string(),
-            &text,
-        ) {
-            Ok(()) => {
-                ledger.set_session_filed(
-                    &row.path,
-                    &ids::sha256_hex(text.as_bytes()),
-                    &time::now_rfc3339(),
-                )?;
-                report.filed += 1;
-                report.waiting -= 1;
-            }
-            Err(e) if mcp::is_unreachable(&e) => {
-                report.error = Some(format!("{e:#}"));
-                break;
-            }
-            Err(e) => report.failed.push(format!("{}: {e:#}", row.session)),
-        }
-    }
-    for failure in &report.failed {
-        ctx.log(&format!("sessions: the index refused a summary: {failure}"));
-    }
-    Ok(report)
-}
-
 /// The run of the tick, inside the hourly run of the archive: with the archive of the
 /// sessions on, it copies at most [`TICK_FILES`] files or [`TICK_BYTES`] bytes.
 pub fn tick(ctx: &Ctx, ledger: &Ledger) -> Result<()> {
@@ -914,7 +816,6 @@ pub struct Health {
     pub changing: usize,
     pub archive_bytes: u64,
     pub summaries: usize,
-    pub to_index: usize,
 }
 
 /// Counts what the archive holds and what waits, with no write.
@@ -939,22 +840,12 @@ pub fn health(ctx: &Ctx, ledger: &Ledger) -> Result<Health> {
             .map(|b| u64::try_from(b).unwrap_or(0))
             .sum(),
         summaries: rows.iter().filter(|r| r.summary_hash.is_some()).count(),
-        to_index: rows.iter().filter(|r| r.waits_for_index()).count(),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_room_starts_and_ends_with_a_letter_or_a_digit() {
-        assert_eq!(room_of("-Users-me-work"), "Users-me-work");
-        assert_eq!(room_of("-private-tmp-x--"), "private-tmp-x");
-        assert_eq!(room_of("---"), "sessions");
-        assert_eq!(room_of("a/b..c"), "a-b.c");
-        assert_eq!(room_of(&format!("-{}", "x".repeat(300))).len(), 120);
-    }
 
     #[test]
     fn the_key_and_the_entry_follow_the_project_folder() {

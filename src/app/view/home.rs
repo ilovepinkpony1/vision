@@ -15,6 +15,10 @@
 //! selection and says how many rows are above and below. The top line of the queue then shows
 //! the status of the first row in view.
 //!
+//! While a thing keeps a ticket from going on, the bar "needs you" holds the button
+//! `U unblock all`: the own Claude Code session of the person about each ticket that waits. A
+//! notice and a proposal of the Curator alone show no button.
+//!
 //! A ticket in progress with a pull request shows the GitHub mark of a Nerd Font left of its
 //! key, and a click on the mark opens the page of the pull request in the browser. A ticket
 //! with no pull request, or with no page from the last look, shows no mark, and its key stays
@@ -23,19 +27,21 @@
 //! A click on a ticket selects it, and a click on the selected ticket opens it as Enter does.
 //! The wheel over the box moves the selection as the arrows do, a click on the mark of the rows
 //! above or below the box selects the next row out of view, and a click on the bar "needs you"
-//! acts as `n`.
+//! acts as `n`, except on its button `U unblock all`.
 
 use super::canvas::{ink, Canvas};
 use super::header::{dots, header, keys, spinner};
+use super::need_card::unblock_button;
 use super::theme::{Rgb, T};
 use crate::app::hits::Act;
-use crate::app::model::{App, Held, HomeTab};
+use crate::app::model::{App, Held, HomeTab, Item};
 use crate::app::msg::Key;
 use crate::app::now::{need_line, Tone};
 use crate::app::sections::sections;
 use crate::app::text::{count, cut, error_line, width, wrap};
 use crate::pipeline::commands::PickRow;
 use crate::pipeline::money;
+use crate::pipeline::state::NEEDS_YOU;
 use crate::util::time;
 
 pub fn draw(app: &App, c: &mut Canvas) {
@@ -60,24 +66,33 @@ pub fn draw(app: &App, c: &mut Canvas) {
 
     week(app, c);
     let pause = if app.engine.paused { "resume" } else { "pause" };
-    keys(
-        c,
-        &[
-            ("↑↓", "move"),
-            ("enter", "open or start"),
-            ("tab", "tabs"),
-            ("n", "needs"),
-            ("m", "models"),
-            ("s", "stats"),
-            ("p", pause),
-            ("?", "keys"),
-            // A narrow window drops the keys from the end: the kill switch stays longer than
-            // the reload.
-            ("K", "kill switch"),
-            ("r", "reload"),
-            ("q", "quit"),
-        ],
-    );
+    // `R` retries the tickets that a rule stopped for the same reason as the selected ticket,
+    // so its hint shows only for such a ticket, early in the line.
+    let retry_all = selected
+        .and_then(|i| match &app.items()[i] {
+            Item::Held(held) => Some(app.same_reason(&held.view.key).len()),
+            Item::Queue(_) => None,
+        })
+        .filter(|others| *others > 0)
+        .map(|others| format!("retry all {}", others + 1));
+    let mut list = vec![("↑↓", "move"), ("enter", "open or start")];
+    if let Some(label) = &retry_all {
+        list.push(("R", label.as_str()));
+    }
+    list.extend([
+        ("tab", "tabs"),
+        ("n", "needs"),
+        ("m", "models"),
+        ("s", "stats"),
+        ("p", pause),
+        ("?", "keys"),
+        // A narrow window drops the keys from the end: the kill switch stays longer than
+        // the reload.
+        ("K", "kill switch"),
+        ("r", "reload"),
+        ("q", "quit"),
+    ]);
+    keys(c, &list);
 }
 
 /// The line of the tabs at `y`: each tab with its count, the open one bright. A click on a tab
@@ -220,31 +235,44 @@ fn take_box(
 }
 
 /// The bar "needs you": the first need and the count of the others. A click on it acts as the
-/// key that it names.
+/// key that it names. While a thing keeps a ticket from going on, the bar also holds the button
+/// `U unblock all`.
 fn needs_bar(app: &App, c: &mut Canvas, y: i32) {
     let needs = app.needs();
     c.click(1, y, c.w - 2, 1, Act::Key(Key::Char('n')));
     c.wipe(1, y, c.w - 2, 1, T.warn_bg);
     c.put(3, y, " needs you ", ink(T.bg).on(T.warn).bold());
     let mut r = c.right(c.w - 4, y, "n needs", ink(T.warn).bold());
+    if needs.iter().any(|n| n.kind.blocks()) {
+        r = unblock_button(app, c, r - 2, y);
+    }
     if needs.len() > 1 {
         r = c.right(r - 2, y, &format!("+{} more", needs.len() - 1), ink(T.warn));
     }
     let first = &needs[0];
+    let held = first.ticket.as_deref().and_then(|key| app.held_ticket(key));
+    let flag = first.kind == crate::snapshot::NeedKind::Flag;
     // A flag that the mode shadow or hold set is the first write of a verb, not a rule.
-    let first_write = (first.kind == crate::snapshot::NeedKind::Flag)
-        .then(|| {
-            let key = first.ticket.as_deref()?;
-            app.held_ticket(key)?.facts.first_write.as_deref()
-        })
-        .flatten();
-    let line = match first_write {
-        Some(verb) => format!("the first write {verb} waits for your decision"),
-        None => need_line(first),
+    let first_write = held
+        .filter(|_| flag)
+        .and_then(|h| h.facts.first_write.as_deref());
+    // For a rule, the headline of the Explainer says in plain words what stops the ticket.
+    let explained = held
+        .filter(|_| flag && first.id == NEEDS_YOU && first_write.is_none())
+        .and_then(|h| h.facts.explained.as_ref());
+    let line = match (first_write, explained) {
+        (Some(verb), _) => format!("the first write {verb} waits for your decision"),
+        (None, Some(explained)) => explained.headline.clone(),
+        (None, None) => need_line(first),
     };
-    let text = match &first.ticket {
-        Some(ticket) => format!("{ticket} · {line}"),
-        None => line,
+    // The step where the ticket waits, so that the bar names what is blocked.
+    let step = held
+        .and_then(|h| h.view.step.as_deref())
+        .filter(|s| !s.is_empty());
+    let text = match (&first.ticket, step) {
+        (Some(ticket), Some(step)) => format!("{ticket} at {step} · {line}"),
+        (Some(ticket), None) => format!("{ticket} · {line}"),
+        (None, _) => line,
     };
     let room = (r - 2 - 16).max(1) as usize;
     c.put(16, y, &cut(&text, room), ink(T.fg));

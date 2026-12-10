@@ -18,9 +18,9 @@
  TEAM                      │ 14:05:31 step  moves from plan to plan-ready           │ PR                    -
  ✓ scout     fable-5-2 high│ 14:20:00 you   approved the plan                       │
  ✓ builder   opus-5-5 xhigh│ 14:20:01 step  moves from plan-ready to build          │ LIMITS
- · reviewer  opus-5-5 max  │ 14:24:00 turn  builder starts a turn at the step buil… │ 5h ━━━━━━━━━━ 31% of 60
+ · reviewer  opus-5-5 max  │ 14:24:00 turn  builder starts a turn at the step buil… │ 5h ━━━━━━━━━━       31%
  · tester    opus-5-5 high │ 14:24:20 says  The export writes each row by hand. I   │    resets at 18:00
- · shepherd  opus-5-5 high │                add a CSV writer and keep the order of  │ 7d ━━━━━━━━━━ 71% of 85
+ · shepherd  opus-5-5 high │                add a CSV writer and keep the order of  │ 7d ━━━━━━━━━━       71%
  · judge     fable-5-2 high│                the columns that the plan names.        │
  · curator   fable-5-2 high│ 14:25:03 says  3 tests pass. I add a test for an empty │ ENGINE
                            │                month next.                             │ ● on   last pass 2s ago

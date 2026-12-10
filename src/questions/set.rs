@@ -216,7 +216,7 @@ fn start(ledger: &Ledger, memory: &Memory, answer: &SetAnswer, at: &str) -> Resu
             // `prepare` refuses an empty text, and the memory tests the decision when it
             // writes it.
             let prepared = prepare(ledger, memory, &answer.id, given)?;
-            let decision = record::new_decision(memory, &prepared.question, &prepared.answer)?;
+            let decision = record::new_decision(&prepared.question, &prepared.answer)?;
             let human = answer_human(&prepared.question, &prepared.answer, at, given.seconds);
             Ok(Started::Answer {
                 prepared: Box::new(prepared),
@@ -327,7 +327,7 @@ pub fn answer_set(
                     let decision = decisions
                         .next()
                         .context("the memory gave fewer decision files than answers")?;
-                    ledger.finish_recording(&id, &decision.to_string())?;
+                    ledger.finish_recording(&id, Some(&decision.to_string()))?;
                     ledger.add_event(&answered_event(question, decision, prepared.took))?;
                     out.push(Answered {
                         id,

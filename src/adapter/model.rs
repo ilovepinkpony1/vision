@@ -242,6 +242,11 @@ pub struct Step {
     /// `when`: kind names, `wide`, or `narrow`. The kinds are ORed, the widths are ORed, and
     /// the two groups are ANDed. A step whose `when` does not hold is skipped. Empty: always.
     pub when: Vec<String>,
+    /// `moved` of a turn step or an act step: the step where the ticket goes when a verb of
+    /// `after` or `run` failed because the branch of its push moved after its work started,
+    /// such as a fix for an env whose branch got a new commit. That step starts the work again
+    /// at the new tip. `None`: such a failure sets the flag needs-you, as each other one does.
+    pub moved: Option<String>,
 }
 
 impl Step {
@@ -301,6 +306,7 @@ impl Step {
             before: Vec::new(),
             start: Vec::new(),
             when: member.when.clone(),
+            moved: None,
         }
     }
 }
@@ -457,6 +463,11 @@ pub struct WaitStep {
     /// goes. Each look reads the interrupts before `watch`, from the same answer, and the
     /// paths in their sorted order: the first value that names a step moves the ticket there.
     pub interrupt: BTreeMap<String, BTreeMap<String, String>>,
+    /// `idle`: a path of observe -> a value of that path -> the step where the ticket goes when
+    /// Vision has no other work, in the form of `interrupt`. Each look reads it from the same
+    /// answer. A tick with no other work moves one ticket by it (design section 6, step 7), such
+    /// as a pull request whose branch lacks old work of its base.
+    pub idle: BTreeMap<String, BTreeMap<String, String>>,
     /// `conflict`: the step where the ticket goes when a start verb failed on a merge conflict,
     /// such as a deploy whose head does not merge into the branch of its env. `None`: such a
     /// failure sets the flag needs-you, as each other failure does.
@@ -1936,6 +1947,7 @@ fn allowed_keys(kind: &str) -> &'static [&'static str] {
             "extra_rounds",
             "team",
             "when",
+            "moved",
         ],
         "job" => &[
             "job", "args", "expects", "before", "after", "start", "next", "cap", "when",
@@ -1952,6 +1964,7 @@ fn allowed_keys(kind: &str) -> &'static [&'static str] {
             "cap",
             "from",
             "interrupt",
+            "idle",
             "conflict",
         ],
         "ask" => &["docs", "on", "cap", "when"],
@@ -1962,7 +1975,7 @@ fn allowed_keys(kind: &str) -> &'static [&'static str] {
 }
 
 /// The keys of an act step, next to `id` and `kind`.
-const ACT_KEYS: &[&str] = &["run", "next", "cap", "when"];
+const ACT_KEYS: &[&str] = &["run", "next", "cap", "when", "moved"];
 
 /// The step kinds that the loader knows.
 const STEP_KINDS: [&str; 8] = ["turn", "job", "human", "wait", "ask", "check", "act", "end"];
@@ -2057,14 +2070,21 @@ fn parse_step(index: usize, mut table: Table, problems: &mut Problems) -> Option
             (_, "interrupt") => format!(
                 "a {kind} step has no interrupt: only a wait step looks at the answer of observe, and an interrupt moves it before its watch"
             ),
+            (_, "idle") => format!(
+                "a {kind} step has no idle: only a wait step looks at the answer of observe, and idle moves it when Vision has no other work"
+            ),
             (_, "conflict") => format!(
                 "a {kind} step has no conflict: only a wait step sends a merge conflict of its start verbs to another step"
+            ),
+            (_, "moved") => format!(
+                "a {kind} step has no moved: only a turn step and an act step send a verb whose branch moved to another step"
             ),
             _ => format!("the key `{key}` does not belong to a {kind} step"),
         };
         problems.add(&at, why);
     }
     let next = string(table.remove("next"), &at, problems);
+    let moved = string(table.remove("moved"), &format!("{at} moved"), problems);
     let cap = match table.remove("cap") {
         None => None,
         Some(toml::Value::Integer(n)) if (1..=1000).contains(&n) => Some(n.to_string()),
@@ -2335,6 +2355,7 @@ fn parse_step(index: usize, mut table: Table, problems: &mut Problems) -> Option
         before,
         start,
         when,
+        moved,
     })
 }
 
@@ -2904,7 +2925,14 @@ fn wait_step(table: &mut Table, at: &str, problems: &mut Problems) -> WaitStep {
             time
         }
     };
-    let interrupt = interrupt_table(table.remove("interrupt"), at, problems);
+    let interrupt = path_table(
+        "interrupt",
+        INTERRUPT_SAMPLE,
+        table.remove("interrupt"),
+        at,
+        problems,
+    );
+    let idle = path_table("idle", IDLE_SAMPLE, table.remove("idle"), at, problems);
     let conflict = string(
         table.remove("conflict"),
         &format!("{at} conflict"),
@@ -2918,14 +2946,24 @@ fn wait_step(table: &mut Table, at: &str, problems: &mut Problems) -> WaitStep {
         at_limit,
         from,
         interrupt,
+        idle,
         conflict,
     }
 }
 
-/// `interrupt` of a wait step: a path of observe -> a table from a value of that path to a
-/// step. The steps are tested in [`check_links`]. `head.state` is no path of observe: only a
-/// continue finds it.
-fn interrupt_table(
+/// A sample of a table of [`path_table`] for its messages: a path of observe, one of its
+/// values as TOML writes the key, and a step.
+type Sample = (&'static str, &'static str, &'static str);
+
+const INTERRUPT_SAMPLE: Sample = ("review.state", "comments", "comments");
+const IDLE_SAMPLE: Sample = ("pr.fresh", "\"false\"", "merge-base");
+
+/// `interrupt` or `idle` of a wait step (the name in `key`): a path of observe -> a table from a
+/// value of that path to a step. The steps are tested in [`check_links`]. `head.state` is no
+/// path of observe: only a continue finds it.
+fn path_table(
+    key: &str,
+    (sample_path, sample_value, sample_step): Sample,
     value: Option<toml::Value>,
     at: &str,
     problems: &mut Problems,
@@ -2934,39 +2972,41 @@ fn interrupt_table(
     let Some(value) = value else {
         return out;
     };
-    let example = "such as interrupt = { \"review.state\" = { comments = \"comments\" } }";
+    let example = format!(
+        "such as {key} = {{ \"{sample_path}\" = {{ {sample_value} = \"{sample_step}\" }} }}"
+    );
     let toml::Value::Table(table) = value else {
         problems.add(
             at,
-            format!("interrupt must be a table from a path of observe to its values and their steps, {example}"),
+            format!("{key} must be a table from a path of observe to its values and their steps, {example}"),
         );
         return out;
     };
     if table.is_empty() {
         problems.add(
             at,
-            format!("interrupt is empty, so it moves no ticket. Name one path or more, {example}"),
+            format!("{key} is empty, so it moves no ticket. Name one path or more, {example}"),
         );
     }
     for (path, values) in table {
         if !valid_watch(&path) || path == HEAD_STATE {
             problems.add(
                 at,
-                format!("interrupt names `{path}`, which is not a path into the answer of observe, such as review.state"),
+                format!("{key} names `{path}`, which is not a path into the answer of observe, such as {sample_path}"),
             );
             continue;
         }
         let toml::Value::Table(values) = values else {
             problems.add(
                 at,
-                format!("interrupt.\"{path}\" must be a table from a value to a step, {example}"),
+                format!("{key}.\"{path}\" must be a table from a value to a step, {example}"),
             );
             continue;
         };
         if values.is_empty() {
             problems.add(
                 at,
-                format!("interrupt.\"{path}\" is empty, so it moves no ticket, {example}"),
+                format!("{key}.\"{path}\" is empty, so it moves no ticket, {example}"),
             );
             continue;
         }
@@ -2979,7 +3019,7 @@ fn interrupt_table(
                 other => problems.add(
                     at,
                     format!(
-                        "interrupt.\"{path}\".{value} must name a step, such as \"comments\", not `{}`",
+                        "{key}.\"{path}\".{value} must name a step, such as \"{sample_step}\", not `{}`",
                         toml_to_json(&other)
                     ),
                 ),
@@ -3052,6 +3092,19 @@ fn check_links(adapter: &Adapter, problems: &mut Problems) {
                 );
             }
         }
+        if let Some(target) = &step.moved {
+            if !ids.contains(target.as_str()) {
+                problems.add(
+                    &at,
+                    format!("moved names the step `{target}`, which does not exist"),
+                );
+            } else if *target == step.id {
+                problems.add(
+                    &at,
+                    format!("moved names its own step `{target}`, so the work of the failed verb never starts again. Name the step that starts it"),
+                );
+            }
+        }
         if let StepKind::Wait(wait) = &step.kind {
             if let Some(target) = &wait.conflict {
                 if !ids.contains(target.as_str()) {
@@ -3066,18 +3119,28 @@ fn check_links(adapter: &Adapter, problems: &mut Problems) {
                     );
                 }
             }
-            for (path, values) in &wait.interrupt {
-                for (value, target) in values {
-                    if !ids.contains(target.as_str()) {
-                        problems.add(
-                            &at,
-                            format!("interrupt.\"{path}\".{value} names the step `{target}`, which does not exist"),
-                        );
-                    } else if *target == step.id {
-                        problems.add(
-                            &at,
-                            format!("interrupt.\"{path}\".{value} names its own step `{target}`, so each look enters it again. Name another step"),
-                        );
+            let tables = [
+                ("interrupt", &wait.interrupt, "each look enters it again"),
+                (
+                    "idle",
+                    &wait.idle,
+                    "each tick with no other work enters it again",
+                ),
+            ];
+            for (key, table, again) in tables {
+                for (path, values) in table {
+                    for (value, target) in values {
+                        if !ids.contains(target.as_str()) {
+                            problems.add(
+                                &at,
+                                format!("{key}.\"{path}\".{value} names the step `{target}`, which does not exist"),
+                            );
+                        } else if *target == step.id {
+                            problems.add(
+                                &at,
+                                format!("{key}.\"{path}\".{value} names its own step `{target}`, so {again}. Name another step"),
+                            );
+                        }
                     }
                 }
             }
@@ -3494,6 +3557,7 @@ url = "http://localhost:3000"
                 at_limit: None,
                 from: None,
                 interrupt: BTreeMap::new(),
+                idle: BTreeMap::new(),
                 conflict: None,
             })
         );
@@ -3584,7 +3648,7 @@ url = "http://localhost:3000"
             JobEnv::Session,
             "a precheck runs as a session does"
         );
-        assert_eq!(precheck.timeout, Some(1200 + 6 * 300));
+        assert_eq!(precheck.timeout, Some(1200 + 7 * 300));
         assert_eq!(precheck.settings["specs"], "bin/rspec {files}");
         assert_eq!(precheck.settings["lint"][0]["globs"][0], "**/*.rb");
         assert!(adapter.jobs["lint"].settings.is_empty());
@@ -4902,6 +4966,68 @@ url = "http://localhost:3000"
     }
 
     #[test]
+    fn the_loader_reads_the_idle_moves_of_a_wait_step_and_refuses_each_that_cannot_work() {
+        let text = with(
+            "every = 30\n",
+            "every = 30\nidle = { \"pr.fresh\" = { \"false\" = \"build\" } }\n",
+        );
+        let adapter = parse(&text).unwrap();
+        let StepKind::Wait(wait) = &adapter.step("ci").unwrap().kind else {
+            panic!("ci is a wait step");
+        };
+        assert_eq!(
+            wait.idle,
+            BTreeMap::from([(
+                "pr.fresh".to_string(),
+                BTreeMap::from([("false".to_string(), "build".to_string())])
+            )])
+        );
+        assert!(wait.interrupt.is_empty(), "idle is no interrupt");
+        let cases: Vec<(String, &str)> = vec![
+            (
+                with("every = 30\n", "every = 30\nidle = { \"pr.fresh\" = { \"false\" = \"nowhere\" } }\n"),
+                "step `ci`: idle.\"pr.fresh\".false names the step `nowhere`, which does not exist",
+            ),
+            (
+                with("every = 30\n", "every = 30\nidle = { \"pr.fresh\" = { \"false\" = \"ci\" } }\n"),
+                "step `ci`: idle.\"pr.fresh\".false names its own step `ci`, so each tick with no other work enters it again",
+            ),
+            (
+                with("every = 30\n", "every = 30\nidle = { \"head.state\" = { forward = \"build\" } }\n"),
+                "step `ci`: idle names `head.state`, which is not a path into the answer of observe, such as pr.fresh",
+            ),
+            (
+                with("every = 30\n", "every = 30\nidle = \"pr.fresh\"\n"),
+                "step `ci`: idle must be a table from a path of observe to its values and their steps, such as idle = { \"pr.fresh\" = { \"false\" = \"merge-base\" } }",
+            ),
+            (
+                with("every = 30\n", "every = 30\nidle = { \"pr.fresh\" = \"build\" }\n"),
+                "step `ci`: idle.\"pr.fresh\" must be a table from a value to a step",
+            ),
+            (
+                with("every = 30\n", "every = 30\nidle = { \"pr.fresh\" = { \"false\" = 3 } }\n"),
+                "step `ci`: idle.\"pr.fresh\".false must name a step, such as \"merge-base\", not `3`",
+            ),
+            (
+                with("every = 30\n", "every = 30\nidle = {}\n"),
+                "step `ci`: idle is empty, so it moves no ticket",
+            ),
+            (
+                with("every = 30\n", "every = 30\nidle = { \"pr.fresh\" = {} }\n"),
+                "step `ci`: idle.\"pr.fresh\" is empty, so it moves no ticket",
+            ),
+            (
+                with("action = \"approve-merge\"\n", "action = \"approve-merge\"\nidle = { \"pr.fresh\" = { \"false\" = \"build\" } }\n"),
+                "step `approve`: a human step has no idle: only a wait step looks at the answer of observe, and idle moves it when Vision has no other work",
+            ),
+        ];
+        for (text, expected) in cases {
+            let err = error(&text);
+            assert!(err.contains(expected), "expected `{expected}` in:\n{err}");
+        }
+    }
+
+    #[test]
     fn the_loader_reads_the_conflict_step_of_a_wait_step_and_refuses_one_that_cannot_work() {
         let adapter = parse(&with("every = 30\n", "every = 30\nconflict = \"build\"\n")).unwrap();
         let StepKind::Wait(wait) = &adapter.step("ci").unwrap().kind else {
@@ -4924,6 +5050,53 @@ url = "http://localhost:3000"
             (
                 with("action = \"approve-merge\"\n", "action = \"approve-merge\"\nconflict = \"build\"\n"),
                 "step `approve`: a human step has no conflict: only a wait step sends a merge conflict of its start verbs to another step",
+            ),
+        ];
+        for (text, expected) in cases {
+            let err = error(&text);
+            assert!(err.contains(expected), "expected `{expected}` in:\n{err}");
+        }
+    }
+
+    #[test]
+    fn the_loader_reads_the_moved_step_of_a_turn_step_and_an_act_step_and_refuses_one_that_cannot_work(
+    ) {
+        let turn = parse(&with(
+            "next = \"ci\"\n",
+            "next = \"ci\"\nmoved = \"refine\"\n",
+        ))
+        .unwrap();
+        assert_eq!(turn.step("build").unwrap().moved.as_deref(), Some("refine"));
+        assert_eq!(parse(GOOD).unwrap().step("build").unwrap().moved, None);
+        let act = |body: &str| {
+            with(
+                "[[step]]\nid = \"ci\"",
+                &format!(
+                    "[[step]]\nid = \"push\"\nkind = \"act\"\nrun = [\"git.push\"]\nnext = \"ci\"\n{body}\n\n[[step]]\nid = \"ci\""
+                ),
+            )
+        };
+        let adapter = parse(&act("moved = \"build\"")).unwrap();
+        assert_eq!(
+            adapter.step("push").unwrap().moved.as_deref(),
+            Some("build")
+        );
+        let cases: Vec<(String, &str)> = vec![
+            (
+                act("moved = \"nowhere\""),
+                "step `push`: moved names the step `nowhere`, which does not exist",
+            ),
+            (
+                act("moved = \"push\""),
+                "step `push`: moved names its own step `push`, so the work of the failed verb never starts again",
+            ),
+            (
+                with("action = \"approve-merge\"\n", "action = \"approve-merge\"\nmoved = \"build\"\n"),
+                "step `approve`: a human step has no moved: only a turn step and an act step send a verb whose branch moved to another step",
+            ),
+            (
+                with("every = 30\n", "every = 30\nmoved = \"build\"\n"),
+                "step `ci`: a wait step has no moved",
             ),
         ];
         for (text, expected) in cases {

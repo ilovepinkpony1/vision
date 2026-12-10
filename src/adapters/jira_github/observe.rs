@@ -15,6 +15,9 @@ use super::http::{query, send};
 use super::jira::{self, Jira};
 
 const QUEUE_LIMIT: f64 = 100.0;
+/// The default of `fresh_hours`: a branch that lacks a commit of its base older than this is
+/// not fresh.
+const FRESH_HOURS: f64 = 24.0;
 
 pub fn observe(call: &Map<String, Value>) -> Res<Value> {
     let config = Config::of(call);
@@ -135,7 +138,8 @@ fn ticket(config: &Config, call: &Map<String, Value>) -> Res<Value> {
     let pr = gh.find_pr(pr_number(call.get("pr")), branch)?;
     let (pr_view, review) = match &pr {
         Some(pr) => {
-            let (facts, state) = forge::pr_facts(&gh, pr, config, &seen_marks(call))?;
+            let (mut facts, state) = forge::pr_facts(&gh, pr, config, &seen_marks(call))?;
+            fresh_facts(&gh, config, &mut facts)?;
             (Value::Object(facts), state)
         }
         None => (Value::Null, "none".to_string()),
@@ -190,6 +194,43 @@ fn ticket(config: &Config, call: &Map<String, Value>) -> Res<Value> {
         "ci": ci,
         "envs": envs,
     }))
+}
+
+/// How fresh the branch of an open pull request is, next to the facts of [`forge::pr_facts`]:
+/// `behind` is the number of commits of its base that the branch lacks, `behind_since` is the
+/// commit date of the oldest of them, and `fresh` is false when that commit is older than
+/// `fresh_hours`. A branch that lacks nothing is fresh. Each of the three is null for a merged
+/// or closed pull request, and when GitHub cannot compare the branches: a failed compare never
+/// fails observe.
+fn fresh_facts(gh: &GitHub, config: &Config, facts: &mut Map<String, Value>) -> Res<()> {
+    let hours = config.number("fresh_hours", FRESH_HOURS)?;
+    let open = facts.get("merged") == Some(&Value::Bool(false))
+        && facts.get("closed") == Some(&Value::Bool(false));
+    let branch = facts.get("branch").and_then(Value::as_str);
+    let base = facts.get("base").and_then(Value::as_str);
+    let found = match (open, branch, base) {
+        (true, Some(branch), Some(base)) => gh.behind(branch, base).ok().flatten(),
+        _ => None,
+    };
+    let (behind, since, fresh) = match found {
+        Some((0, _)) => (json!(0), Value::Null, json!(true)),
+        Some((behind, Some(since))) => {
+            let age = crate::util::time::parse_rfc3339(&since)
+                .ok()
+                .map(|at| crate::util::time::seconds_between(at, crate::util::time::now()));
+            let fresh = match age {
+                Some(age) => json!((age as f64) < hours * 3600.0),
+                None => Value::Null,
+            };
+            (json!(behind), json!(since), fresh)
+        }
+        Some((behind, None)) => (json!(behind), Value::Null, Value::Null),
+        None => (Value::Null, Value::Null, Value::Null),
+    };
+    facts.insert("behind".into(), behind);
+    facts.insert("behind_since".into(), since);
+    facts.insert("fresh".into(), fresh);
+    Ok(())
 }
 
 /// The CI of the tip of an env branch that holds the head of the ticket: `ci` is the state of

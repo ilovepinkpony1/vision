@@ -15,6 +15,7 @@ use vision::app::model::{App, Clock, ContinueView, Held, Local, Setup, Week};
 use vision::app::msg::{ChildResult, Effect, JobDone, Msg};
 use vision::app::update::{start, update};
 use vision::app::view::{self, theme::ColorMode};
+use vision::explainer::Explained;
 use vision::ledger::LimitReading;
 use vision::pipeline::commands::PickRow;
 use vision::pipeline::facts::{StateFacts, TurnFact, WaitFacts};
@@ -168,6 +169,21 @@ pub fn needing(key: &str, title: &str, step: &str) -> Held {
     }
 }
 
+/// The reason of a check step that found the stop line of its document, as the tests show it.
+pub const STOP_LINE: &str = "the step fixed-void found the stop line `Fixed in: none` in ci-fix.md, so the person decides: run `vision retry DEMO-12 --step STEP` or `vision stop DEMO-12`";
+
+/// A text of the Explainer for [`STOP_LINE`].
+pub fn explanation() -> Explained {
+    Explained {
+        headline: "CI still fails on void after two fixes".into(),
+        what: "The fix turn found no change that makes the failing spec pass, so it wrote `Fixed in: none` in ci-fix.md. Vision stops, so that you can look before a third try.".into(),
+        options: vec![
+            "Fix the failing spec by hand, then Retry (r)".into(),
+            "Discuss it (C)".into(),
+        ],
+    }
+}
+
 /// A stopped ticket.
 pub fn stopped(key: &str, title: &str, step: &str) -> Held {
     let mut v = view(key, title, step, "stopped: you stopped it with vision stop");
@@ -262,7 +278,6 @@ pub fn read_resume(
 pub fn limits() -> LimitsView {
     LimitsView {
         five_hour: LimitView {
-            stop_at: 0.6,
             reading: Some(LimitReading {
                 part: 0.31,
                 at: minutes_ago(3),
@@ -270,7 +285,6 @@ pub fn limits() -> LimitsView {
             }),
         },
         seven_day: LimitView {
-            stop_at: 0.85,
             reading: Some(LimitReading {
                 part: 0.71,
                 at: minutes_ago(3),

@@ -1,7 +1,7 @@
  ‹  ›  ◆ VISION                                             engine ● on   5h ━━━━━━ 31%  7d ━━━━━━ 71%  14:30
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-    needs you   DEMO-12 · builder asks: Must the export keep the order of the columns?              n needs
+    needs you   DEMO-12 at build · builder asks: Must the export keep the order o…   U unblock all  n needs
 
    In progress 2    To take 2    Ready to merge 0
  ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────╮
@@ -15,12 +15,12 @@
          │                                                                                          │
          │  DEMO-12 is also stopped. Enter opens the card that continues it at the step build, or   │
          │  at a step that you pick.                                                                │
-         │  C opens your own Claude Code session about DEMO-12 in a new tab of Herdr, with a brief  │
-         │  of what Vision knows. The ticket stays as it is.                                        │
+         │  C opens Claude Code in a new Herdr tab, with a brief about DEMO-12. The ticket stays    │
+         │  as it is.                                                                               │
          │                                                                                          │
          │  enter continue    C discuss with Claude    esc later                                    │
          │                                                                                          │
-         ╰──────────────────────────────────────────────────────────────────────────────────────────╯
+         ╰────────────────────────────────────────────────────────────────────────── U unblock all ─╯
 
 
 

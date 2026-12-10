@@ -203,11 +203,36 @@ pub fn flag_item(stopped: bool) -> FlagItem {
         check: None,
         writes_only: false,
         stopped,
+        same: Vec::new(),
+        explained: None,
     }
 }
 
 pub fn flag(stopped: bool) -> NeedItem {
     NeedItem::Flag(flag_item(stopped))
+}
+
+/// The reason of the flags that stop more than one ticket in the tests: a job whose server does
+/// not answer while the work VPN is off.
+pub const VPN: &str = "the job proof before the step build did not pass: the command of the job proof failed with the exit code 1. The last lines of its standard error:\n  VPN: http://ci.internal does not answer. Turn on the work VPN, then retry.";
+
+/// The flags of DEMO-12 and of DEMO-7 with the same reason, as the load links them: each one
+/// names the other. With `third`, DEMO-15 waits for it too, at another step.
+pub fn same_flags(third: bool) -> Vec<NeedItem> {
+    let flag = |key: &str, step: &str| {
+        let mut item = flag_item(false);
+        item.ticket = key.into();
+        item.step = step.into();
+        item.reason = VPN.into();
+        item.branch = Some(format!("vision/{key}"));
+        NeedItem::Flag(item)
+    };
+    let mut items = vec![flag("DEMO-12", "build"), flag("DEMO-7", "build")];
+    if third {
+        items.push(flag("DEMO-15", "proof"));
+    }
+    vision::app::needs::link_same(&mut items);
+    items
 }
 
 pub fn paused(stopped: bool) -> NeedItem {

@@ -39,10 +39,6 @@ reader = 20
 worker = 120
 tester = 120
 
-[limits]                      # no new turn above these parts of the subscription windows
-five_hour = 0.60
-seven_day = 0.85
-
 [caps]
 review_rounds = 3
 ci_fix = 2
@@ -73,11 +69,14 @@ sensitive = [".github/", "db/migrate/"]   # a diff that touches one of these pat
 [plan]
 auto_approve = false          # true: the tick approves each plan itself, and the ticket goes on to the build with no stop
 
-[journal]                     # one entry for each turn in journal/, the source of truth, and an index over it
-mempalace_url = ""            # the MCP server of MemPalace over HTTP, such as "http://127.0.0.1:8765/mcp". "" means: no index, the search reads the files.
-wing = "vision"               # the wing of MemPalace for the entries. The room is the ticket key.
-related = 5                   # the entries that a work turn gets in related.md
-timeout = 5                   # seconds for one call to MemPalace
+[journal]                     # one entry for each turn in journal/, the source of truth that the Librarian files into the wiki
+related = 5                   # the pages of the wiki that a work turn gets in related.md
+
+[librarian]                   # the only writer of the wiki of the agents, wiki/ (section 17)
+batch = 20                    # the most journal entries and inbox notes of one run. A run starts when this many wait.
+wait_minutes = 30             # a run also starts when the oldest entry or note waits this many minutes
+auto = true                   # false: the tick starts no run, and only `vision wiki file` starts one
+retry_minutes = 30            # after a failed run, the tick starts the next run only after this many minutes
 
 [archive]                     # the turn folders and the entries in a local folder or an object store. The aws program does each call to a store with its own credentials.
 dir = ""                      # a local folder, such as "~/vision-archive". "" means: no folder. Never together with bucket.
@@ -92,7 +91,6 @@ region = ""                   # "" means the region of the profile
 enabled = false               # true needs the archive (archive.dir or archive.bucket)
 projects = "~/.claude/projects"   # the folder of the session files. Vision only reads it.
 quiet_hours = 24              # a session file counts as finished when it has not changed for this many hours
-wing = "claude-sessions"      # the wing of MemPalace for the summaries. The room is the project folder.
 
 [escapes]                     # what the review bot of the team found on our pull request that our own review missed
 reviewers = []                # the logins of the review bots, such as ["review-bot[bot]"]. [] means: no check.

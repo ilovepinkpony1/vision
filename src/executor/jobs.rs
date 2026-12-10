@@ -6,6 +6,7 @@
 //! A read verb changes nothing outside: it needs no gate, no approval, and no idempotency key.
 //! Its answer carries documents, which the caller gives to the turn.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
@@ -115,6 +116,26 @@ pub fn prepare(ctx: &Ctx, ledger: &Ledger, run: &JobRun) -> Result<JobCall> {
         "pr": ticket.pr,
         "args": args,
     });
+    // The parts of this job that passed at this commit in an earlier run, each with its kind and
+    // its command. A job such as the precheck does not run such a part again. The newest check
+    // of a kind and a command decides. A part with a cause, such as one that its time limit
+    // stopped, is not in the list.
+    let source = job_source(&run.job);
+    let mut newest: BTreeMap<(String, String), bool> = BTreeMap::new();
+    for check in ledger.checks_of(run.ticket.as_str(), Some(&head))? {
+        if check.source == source && check.kind != JOB_CHECK {
+            let passed = check.result == "pass" && check.cause.is_empty();
+            newest.insert((check.kind, check.command), passed);
+        }
+    }
+    let passed: Vec<Value> = newest
+        .into_iter()
+        .filter(|(_, passed)| *passed)
+        .map(|((kind, command), _)| json!({"kind": kind, "command": command}))
+        .collect();
+    if !passed.is_empty() {
+        input["passed"] = Value::Array(passed);
+    }
     let timeout = spec
         .timeout
         .map(Duration::from_secs)

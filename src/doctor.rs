@@ -100,7 +100,8 @@ pub fn run_checks(ctx: &Ctx) -> (Vec<Check>, Option<Ledger>) {
     checks.push(check_memory(ctx));
     checks.push(check_adapter(ctx));
     checks.extend(check_clones(ctx));
-    checks.push(check_journal(ctx, ledger.as_ref()));
+    checks.push(check_journal(ctx));
+    checks.push(check_wiki(ctx, ledger.as_ref()));
     checks.push(check_archive(ctx));
     checks.push(check_sessions(ctx, ledger.as_ref()));
     (checks, ledger)
@@ -125,7 +126,7 @@ fn check_sessions(ctx: &Ctx, ledger: Option<&Ledger>) -> Check {
     };
     match crate::journal::sessions::health(ctx, ledger) {
         Ok(health) => {
-            let mut detail = format!(
+            let detail = format!(
                 "{} file(s) of {} session(s) archived ({} gzip); {} wait, {} of them still change; {} summar(y/ies)",
                 health.archived,
                 health.sessions,
@@ -134,9 +135,6 @@ fn check_sessions(ctx: &Ctx, ledger: Option<&Ledger>) -> Check {
                 health.changing,
                 health.summaries,
             );
-            if config.journal.index_on() {
-                detail.push_str(&format!(", {} wait for the index", health.to_index));
-            }
             if projects.is_dir() {
                 Check::new("sessions", Level::Ok, detail)
             } else {
@@ -151,51 +149,66 @@ fn check_sessions(ctx: &Ctx, ledger: Option<&Ledger>) -> Check {
     }
 }
 
-/// The journal: the count of its entries, and whether MemPalace answers. The test writes
-/// nothing: it only asks for `initialize` and the list of the tools. MemPalace is never
-/// required, so a server that does not answer is a warning.
-fn check_journal(ctx: &Ctx, ledger: Option<&Ledger>) -> Check {
-    let entries = crate::journal::entry_files(&ctx.paths.journal_dir()).len();
-    let waiting = ledger
-        .and_then(|l| l.journal_rows().ok())
-        .map_or(0, |rows| {
-            rows.iter().filter(|r| r.waits_for_index()).count()
-        });
-    let count = format!("{entries} entr(y/ies)");
-    let journal = match ctx.config() {
-        Ok(config) => &config.journal,
-        Err(e) => return Check::new("journal", Level::Fail, format!("{count}; {e:#}")),
-    };
-    if !journal.index_on() {
+/// The wiki of the agents: its pages, what waits for the Librarian, the last good run, and the
+/// tests of its pages. The test writes nothing.
+fn check_wiki(ctx: &Ctx, ledger: Option<&Ledger>) -> Check {
+    let dir = ctx.paths.wiki_dir();
+    if !dir.join(".git").exists() {
         return Check::new(
-            "journal",
-            Level::Ok,
-            format!("{count}. The index of MemPalace is off (journal.mempalace_url is empty), so the search reads the files"),
+            "wiki",
+            Level::Warn,
+            "the wiki is missing. The next work turn or `vision init` makes it",
         );
     }
-    let answer = crate::journal::mcp::connect_config(journal)
-        .and_then(|mut client| crate::journal::index::missing_tools(&mut client));
-    match answer {
-        Ok(missing) if missing.is_empty() => Check::new(
-            "journal",
-            Level::Ok,
-            format!("{count}, {waiting} wait for the index. MemPalace answers at {}", journal.mempalace_url),
-        ),
-        Ok(missing) => Check::new(
-            "journal",
-            Level::Fail,
-            format!(
-                "{count}. The server at {} lacks the tool(s) {}. Is it MemPalace?",
-                journal.mempalace_url,
-                missing.join(", ")
-            ),
-        ),
-        Err(e) => Check::new(
-            "journal",
+    let pages = crate::wiki::pages(&dir).len();
+    let waiting = ledger
+        .and_then(|l| crate::wiki::librarian::waiting(ctx, l).ok())
+        .map_or(0, |w| w.len());
+    let last = ledger
+        .and_then(|l| crate::wiki::librarian::last_applied(l).ok().flatten())
+        .map_or_else(
+            || "no run yet".to_string(),
+            |at| format!("the last run at {at}"),
+        );
+    let detail = format!(
+        "{pages} page(s); {waiting} journal entr(y/ies) and note(s) wait for the Librarian; {last}"
+    );
+    let streak = ledger
+        .and_then(|l| crate::wiki::librarian::failure_streak(l).ok())
+        .unwrap_or(0);
+    let auto = ctx.config().map_or(true, |c| c.librarian.auto);
+    let detail = if auto {
+        detail
+    } else {
+        format!("{detail}. librarian.auto is false, so only `vision wiki file` starts a run")
+    };
+    let problems = crate::wiki::lint::lint(&dir);
+    if streak >= crate::wiki::librarian::FAILURES_FOR_NOTICE {
+        Check::new(
+            "wiki",
             Level::Warn,
-            format!("{count}, {waiting} wait for the index. MemPalace does not answer, so the search reads the files: {e:#}"),
-        ),
+            format!(
+                "{detail}. The last {streak} runs failed, so the tick starts no run. Read log/vision.log, then run `vision wiki file`"
+            ),
+        )
+    } else if problems.is_empty() {
+        Check::new("wiki", Level::Ok, detail)
+    } else {
+        Check::new(
+            "wiki",
+            Level::Warn,
+            format!(
+                "{detail}. `vision wiki lint` finds {} problem(s)",
+                problems.len()
+            ),
+        )
     }
+}
+
+/// The journal: the count of its entries.
+fn check_journal(ctx: &Ctx) -> Check {
+    let entries = crate::journal::entry_files(&ctx.paths.journal_dir()).len();
+    Check::new("journal", Level::Ok, format!("{entries} entr(y/ies)"))
 }
 
 /// The archive: off, the local folder and its size, or the bucket and whether the aws program

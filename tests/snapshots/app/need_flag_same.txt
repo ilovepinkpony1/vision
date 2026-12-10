@@ -1,0 +1,44 @@
+ ‹  ›  ◆ VISION                                             engine ● on   5h ━━━━━━ 31%  7d ━━━━━━ 71%  14:30
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+    needs you   DEMO-12 at build · builder asks: Must the export keep the order o…   U unblock all  n needs
+
+   In progress 2    To take 2    Ready to merge 0
+ ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+ │ ▸ DEMO╭─ DEMO-12 · 1 of 3 · a rule stopped the ticket ───────────────────────────────────────────╮   38m │
+ │      │                                                                                          │       │
+ │       │  A rule stopped DEMO-12 at the step build.                                               │       │
+ │   DEMO│                                                                                          │2h 10m │
+ │     │  Before the step build, the job proof failed: http://ci.internal does not answer. Turn   │       │
+ ╰───────│  on the work VPN, then retry.                                                            │───────╯
+         │  Press r to try the step again.                                                          │
+         │                                                                                          │
+         │  Details: the job proof before the step build did not pass: the command of the job       │
+         │  proof failed with the exit code 1. The last lines of its standard error: VPN:           │
+         │  http://ci.internal does not answer. Turn on the work VPN, then retry.                   │
+         │                                                                                          │
+         │  The same reason stops 2 more tickets:                                                   │
+         │    DEMO-7   Show the totals under the table of orders                                    │
+         │    DEMO-15  at the step proof                                                            │
+         │                                                                                          │
+         │  r starts the step build again with a new turn of builder. Its message says why the      │
+         │  step stopped.                                                                           │
+         │  R tries the step again for all 3 tickets, as r does for each one. Vision first makes    │
+         │  sure that each one still waits for this reason.                                         │
+         │  o opens the session of builder in this terminal. Vision pauses DEMO-12 while you work   │
+         │  in it, and asks afterwards whether it goes on.                                          │
+         │  x stops DEMO-12. Its branch stays in its clone.                                         │
+         │  C opens Claude Code in a new Herdr tab, with a brief about DEMO-12. The ticket stays    │
+         │  as it is.                                                                               │
+         │                                                                                          │
+         │  r try the step again    R retry all 3    o open the session    x stop the ticket        │
+         │  C discuss with Claude    esc later                                                      │
+         │                                                                                          │
+         ╰────────────────────────────────────────────────────────────────────────── U unblock all ─╯
+
+
+  THIS WEEK   $23.84 spent    2 tickets finished    11 of 14 questions answered without you
+
+
+ ↑↓ move   enter open or start   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
+

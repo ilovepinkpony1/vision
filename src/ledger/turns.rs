@@ -482,7 +482,7 @@ pub enum Window {
 }
 
 impl Window {
-    /// The column of `turns`, which is also the key of `[limits]`.
+    /// The column of `turns`.
     pub fn column(self) -> &'static str {
         match self {
             Window::FiveHour => "five_hour",

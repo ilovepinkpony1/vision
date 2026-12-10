@@ -18,9 +18,9 @@
  TEAM            │                                                                          │               -
  ✓ scout     fabl│  It did not work:                                                        │
  ● builder   opus│  the command failed in the test                                          │
- · reviewer  opus│  Now  The turn of builder still runs.                                    │━━━━━━ 31% of 60
+ · reviewer  opus│  Now  The turn of builder still runs.                                    │━━━━━━       31%
  · tester    opus│                                                                          │ts at 18:00
- · shepherd  opus│  o try again    esc close                                                │━━━━━━ 71% of 85
+ · shepherd  opus│  o try again    esc close                                                │━━━━━━       71%
  · judge     fabl│                                                                          │
  · curator   fabl╰──────────────────────────────────────────────────────────────────────────╯
                            │                month next.                             │ ● on   last pass 0s ago

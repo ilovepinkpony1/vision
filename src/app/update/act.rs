@@ -6,12 +6,14 @@
 //! - The first write of a verb in the mode shadow or hold (`mWrite`): `y` sends it and asks
 //!   each time, `a` sends it and never asks again, `n` leaves it as it is.
 //! - A rule that stopped the ticket: `r` tries the step again, `o` opens the session, `x` stops
-//!   the ticket. When the ticket is also stopped, Enter opens the continue card.
+//!   the ticket. When the ticket is also stopped, Enter opens the continue card. When the flags
+//!   of other tickets have the same reason, `R` tries the step of each of them again too.
 //! - A paused ticket: Enter opens the continue card. On a ticket that is not also stopped, `r`
 //!   continues it at its step with a plain retry, which runs no rule.
 //! - A proposal of the Curator: Enter opens its review in the terminal.
 //! - A notice of a gate: Enter marks it read.
 
+use super::super::chain::Owner;
 use super::super::model::{App, Card, OpenCard, Run, StopCard, Tone};
 use super::super::msg::{Effect, Key};
 use super::super::needs::{FlagItem, NeedItem};
@@ -47,6 +49,10 @@ pub fn on_key(app: &mut App, item: &NeedItem, key: Key, fx: &mut Vec<Effect>) {
         }
         (NeedItem::Flag(flag), Key::Char('r')) if !flag.stopped => {
             Some(recipes::retry(id, flag, false))
+        }
+        (NeedItem::Flag(flag), Key::Char('R')) if !flag.stopped && !flag.same.is_empty() => {
+            let owner = Owner::Need(item.id());
+            Some(recipes::retry_all(id, flag, owner))
         }
         (NeedItem::Flag(flag), Key::Char('o')) if !flag.stopped => {
             open_card(app, flag);

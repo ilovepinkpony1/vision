@@ -1,6 +1,6 @@
 //! The `journal` table (section 16): one row for each turn with a journal entry or an archived
-//! turn folder. It keeps what the index of MemPalace holds and what the object store holds, so
-//! that a later tick or command does only the work that waits.
+//! turn folder. It keeps what the Librarian filed into the wiki (section 17) and what the
+//! object store holds, so that a later tick or command does only the work that waits.
 
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension, Row};
@@ -18,12 +18,16 @@ pub struct JournalRow {
     pub path: Option<String>,
     /// The SHA-256 of the entry text.
     pub hash: Option<String>,
+    /// The SHA-256 of the parts of the entry text that the Librarian files, or `None` in a row
+    /// that no write gave one yet (migration 9).
+    pub wiki_hash: Option<String>,
     /// The hash of the facts of the ledger that the entry shows.
     pub signature: Option<String>,
     /// The last commit of the turn that the first write saw.
     pub head: Option<String>,
     pub written: Option<String>,
-    /// The hash of the text that MemPalace holds.
+    /// The [`JournalRow::hash_for_wiki`] of the entry text that the Librarian filed into the
+    /// wiki.
     pub filed_hash: Option<String>,
     pub filed: Option<String>,
     /// When the object store confirmed the archive of the turn folder.
@@ -36,9 +40,15 @@ pub struct JournalRow {
 }
 
 impl JournalRow {
-    /// True when the entry waits for the index: MemPalace holds no text, or an older one.
-    pub fn waits_for_index(&self) -> bool {
-        self.hash.is_some() && self.filed_hash != self.hash
+    /// The hash that the wiki must hold of the entry: `wiki_hash`, or `hash` in an older row.
+    pub fn hash_for_wiki(&self) -> Option<&str> {
+        self.wiki_hash.as_deref().or(self.hash.as_deref())
+    }
+
+    /// True when the entry waits for the Librarian: the wiki got no text of it, or an older one
+    /// whose filed parts differ.
+    pub fn waits_for_wiki(&self) -> bool {
+        self.hash.is_some() && self.filed_hash.as_deref() != self.hash_for_wiki()
     }
 
     /// True when the entry waits for the object store.
@@ -48,7 +58,7 @@ impl JournalRow {
 }
 
 const COLUMNS: &str = "turn, coalesce(ticket, ''), path, hash, signature, head, written, \
-     filed_hash, filed, archived, archive_bytes, entry_sent, removed";
+     filed_hash, filed, archived, archive_bytes, entry_sent, removed, wiki_hash";
 
 fn journal_row(row: &Row<'_>) -> rusqlite::Result<JournalRow> {
     Ok(JournalRow {
@@ -65,6 +75,7 @@ fn journal_row(row: &Row<'_>) -> rusqlite::Result<JournalRow> {
         archive_bytes: row.get(10)?,
         entry_sent: row.get(11)?,
         removed: row.get(12)?,
+        wiki_hash: row.get(13)?,
     })
 }
 
@@ -75,6 +86,8 @@ pub struct EntryWrite<'a> {
     pub ticket: &'a str,
     pub path: &'a str,
     pub hash: &'a str,
+    /// The SHA-256 of the parts that the Librarian files.
+    pub wiki_hash: &'a str,
     pub signature: &'a str,
     pub head: Option<&'a str>,
     pub written: &'a str,
@@ -98,24 +111,25 @@ impl Ledger {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The rows whose entry waits for the index, oldest turn first.
-    pub fn journal_rows_to_index(&self) -> Result<Vec<JournalRow>> {
+    /// The rows whose entry waits for the Librarian, oldest turn first.
+    pub fn journal_rows_to_file(&self) -> Result<Vec<JournalRow>> {
         let sql = format!(
             "SELECT {COLUMNS} FROM journal
-             WHERE hash IS NOT NULL AND (filed_hash IS NULL OR filed_hash <> hash) ORDER BY turn"
+             WHERE hash IS NOT NULL AND (filed_hash IS NULL OR filed_hash <> coalesce(wiki_hash, hash))
+             ORDER BY turn"
         );
         let mut stmt = self.conn().prepare(&sql)?;
         let rows = stmt.query_map([], journal_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Records a written entry. The columns of the index and of the archive stay.
+    /// Records a written entry. The columns of the wiki and of the archive stay.
     pub fn record_entry(&self, entry: &EntryWrite<'_>) -> Result<()> {
         self.conn().execute(
-            "INSERT INTO journal (turn, ticket, path, hash, signature, head, written)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO journal (turn, ticket, path, hash, signature, head, written, wiki_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (turn) DO UPDATE SET ticket = ?2, path = ?3, hash = ?4, signature = ?5,
-                 head = coalesce(?6, head), written = ?7",
+                 head = coalesce(?6, head), written = ?7, wiki_hash = ?8",
             params![
                 entry.turn,
                 entry.ticket,
@@ -123,7 +137,8 @@ impl Ledger {
                 entry.hash,
                 entry.signature,
                 entry.head,
-                entry.written
+                entry.written,
+                entry.wiki_hash
             ],
         )?;
         Ok(())
@@ -138,7 +153,8 @@ impl Ledger {
         Ok(())
     }
 
-    /// Records that MemPalace holds the text with this hash.
+    /// Records that the Librarian filed the entry text with this [`JournalRow::hash_for_wiki`]
+    /// into the wiki.
     pub fn set_entry_filed(&self, turn: &str, hash: &str, at: &str) -> Result<()> {
         self.conn().execute(
             "UPDATE journal SET filed_hash = ?2, filed = ?3 WHERE turn = ?1",
@@ -147,7 +163,7 @@ impl Ledger {
         Ok(())
     }
 
-    /// Forgets what MemPalace holds, so that each entry waits for the index again.
+    /// Forgets what the Librarian filed, so that each entry waits for the wiki again.
     pub fn forget_filed(&self) -> Result<usize> {
         Ok(self
             .conn()
@@ -267,46 +283,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_entry_keeps_the_columns_of_the_index_and_the_archive() {
+    fn an_entry_keeps_the_columns_of_the_wiki_and_the_archive() {
         let ledger = Ledger::open_in_memory().unwrap();
         let write = EntryWrite {
             turn: "T1",
             ticket: "DEMO-12",
             path: "journal/DEMO-12/T1.md",
             hash: "h1",
+            wiki_hash: "w1",
             signature: "s1",
             head: Some("abc"),
             written: "2026-11-16T14:30:00Z",
         };
         ledger.record_entry(&write).unwrap();
         let row = ledger.journal_row("T1").unwrap().unwrap();
-        assert!(row.waits_for_index());
+        assert!(row.waits_for_wiki());
         assert!(row.entry_waits_for_archive());
-        assert_eq!(ledger.journal_rows_to_index().unwrap(), [row]);
+        assert_eq!(ledger.journal_rows_to_file().unwrap(), [row]);
         ledger
-            .set_entry_filed("T1", "h1", "2026-11-16T14:31:00Z")
+            .set_entry_filed("T1", "w1", "2026-11-16T14:31:00Z")
             .unwrap();
-        assert!(ledger.journal_rows_to_index().unwrap().is_empty());
+        assert!(ledger.journal_rows_to_file().unwrap().is_empty());
         ledger.set_entry_sent("T1", "h1").unwrap();
         ledger
             .set_turn_archived("T1", "DEMO-12", 120, "2026-11-16T15:00:00Z")
             .unwrap();
         let row = ledger.journal_row("T1").unwrap().unwrap();
-        assert!(!row.waits_for_index());
+        assert!(!row.waits_for_wiki());
         assert!(!row.entry_waits_for_archive());
         assert_eq!(row.archive_bytes, Some(120));
 
-        // A rewrite with a new text waits for the index again, and the head of the first write
-        // stays.
+        // A rewrite of the parts that the Librarian does not file waits only for the archive.
         ledger
             .record_entry(&EntryWrite {
                 hash: "h2",
+                ..write.clone()
+            })
+            .unwrap();
+        let row = ledger.journal_row("T1").unwrap().unwrap();
+        assert!(!row.waits_for_wiki());
+        assert!(row.entry_waits_for_archive());
+        assert!(ledger.journal_rows_to_file().unwrap().is_empty());
+
+        // A rewrite with new filed parts waits for the wiki again, and the head of the first
+        // write stays.
+        ledger
+            .record_entry(&EntryWrite {
+                hash: "h3",
+                wiki_hash: "w3",
                 head: None,
                 ..write
             })
             .unwrap();
         let row = ledger.journal_row("T1").unwrap().unwrap();
-        assert!(row.waits_for_index());
+        assert!(row.waits_for_wiki());
+        assert_eq!(
+            ledger.journal_rows_to_file().unwrap(),
+            std::slice::from_ref(&row)
+        );
         assert!(row.entry_waits_for_archive());
         assert_eq!(row.head.as_deref(), Some("abc"));
         assert_eq!(row.archived.as_deref(), Some("2026-11-16T15:00:00Z"));
@@ -322,7 +356,7 @@ mod tests {
             .unwrap();
         let row = ledger.journal_row("T9").unwrap().unwrap();
         assert_eq!(row.path, None);
-        assert!(!row.waits_for_index());
+        assert!(!row.waits_for_wiki());
         ledger
             .set_turn_removed("T9", Some("2026-12-01T00:00:00Z"))
             .unwrap();

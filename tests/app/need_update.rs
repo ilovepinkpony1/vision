@@ -7,6 +7,7 @@ use vision::app::chain::{Check, CheckFacts, End, Owner};
 use vision::app::model::{App, Card, Screen};
 use vision::app::msg::{Action, ChildResult, Effect, Given, Key, Msg};
 use vision::app::needs::{Draft, Input, NeedItem, Reply};
+use vision::snapshot::{Need, NeedKind};
 
 use super::need_support::*;
 use super::support::*;
@@ -660,7 +661,7 @@ fn ladder(modes: &'static [&'static str]) -> impl Fn(&Check) -> CheckFacts {
         Check::Mode { mode, .. } => facts("refine", mode, Vec::new()),
         Check::Waits { .. } => facts("refine", "ask", vec![op_facts("pending", true)]),
         Check::Sent { .. } => facts("plan", "auto", vec![op_facts("confirmed", false)]),
-        Check::Plan { .. } => CheckFacts::default(),
+        Check::Plan { .. } | Check::Flag { .. } => CheckFacts::default(),
     }
 }
 
@@ -832,6 +833,117 @@ fn the_pass_of_a_chain_runs_while_the_engine_is_paused_and_a_check_holds_the_wor
     assert_eq!(done.actions.len(), 3, "{done:?}");
     assert!(done.passes >= 1);
     assert!(app.engine.paused);
+}
+
+/// The facts of a ticket that still waits with the flag that the card showed.
+fn still(check: &Check) -> CheckFacts {
+    match check {
+        Check::Flag { step, reason, .. } => CheckFacts {
+            step: Some(step.clone()),
+            flags: vec!["needs-you".into()],
+            reason: Some(reason.clone()),
+            ..CheckFacts::default()
+        },
+        other => panic!("not the check of a flag: {other:?}"),
+    }
+}
+
+#[test]
+fn r_capital_retries_each_ticket_that_waits_for_the_same_reason() {
+    // The checks of all tickets come before the first retry.
+    let NeedItem::Flag(first) = &same_flags(true)[0] else {
+        panic!("not a flag");
+    };
+    let chain = vision::app::recipes::retry_all(1, first, Owner::Need("flag:DEMO-12".into()));
+    let works: Vec<String> = chain
+        .steps
+        .iter()
+        .map(|s| match &s.work {
+            vision::app::chain::Work::Check(check) => format!("check {}", check.ticket()),
+            vision::app::chain::Work::Act(action) => action.args().join(" "),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        works,
+        [
+            "check DEMO-12",
+            "check DEMO-7",
+            "check DEMO-15",
+            "retry DEMO-12",
+            "retry DEMO-7",
+            "retry DEMO-15",
+        ]
+    );
+    assert!(
+        chain.steps[..3].iter().all(|s| !s.shown),
+        "a check is no row"
+    );
+
+    // A notice waits after the flags, so the card stays after the chain.
+    let mut items = same_flags(true);
+    items.push(notice_item(false));
+    let mut app = open_with(SIZE, items);
+    let fx = key(&mut app, 3.0, Key::Char('R'));
+    let done = drive(&mut app, 3.1, fx, None, still);
+    assert_eq!(done.checks.len(), 3, "{done:?}");
+    assert_eq!(
+        done.actions,
+        [
+            args(&["retry", "DEMO-12"]),
+            args(&["retry", "DEMO-7"]),
+            args(&["retry", "DEMO-15"]),
+        ]
+    );
+    assert_eq!(
+        notice(&app),
+        "DEMO-12, DEMO-7, and DEMO-15 go on at their steps."
+    );
+    // The flags of the other tickets leave the card with the flag of the card, so the notice
+    // shows before the next load, and no card of a ticket that goes on.
+    let card = need_card(&app);
+    assert_eq!(card.len(), 1, "{:?}", card.items);
+    assert!(matches!(card.item(), Some(NeedItem::Notice(_))));
+
+    // The tickets wait at one step: the notice names it, and the card closes after the chain.
+    let mut app = open_with(SIZE, same_flags(false));
+    let fx = key(&mut app, 3.0, Key::Char('R'));
+    let done = drive(&mut app, 3.1, fx, None, still);
+    assert_eq!(done.actions.len(), 2, "{done:?}");
+    assert_eq!(notice(&app), "DEMO-12 and DEMO-7 go on at the step build.");
+    assert!(app.card.is_none(), "{:?}", app.card);
+}
+
+#[test]
+fn r_capital_retries_none_when_a_ticket_changed_after_the_card_showed_it() {
+    let moved = |check: &Check| {
+        let mut facts = still(check);
+        if check.ticket() == "DEMO-7" {
+            facts.step = Some("ready".into());
+        }
+        facts
+    };
+    let mut app = open_with(SIZE, same_flags(true));
+    let fx = key(&mut app, 3.0, Key::Char('R'));
+    let done = drive(&mut app, 3.1, fx, None, moved);
+    assert!(done.actions.is_empty(), "{done:?}");
+    assert_eq!(app.chain, None);
+    assert_eq!(
+        need_card(&app).note.as_deref(),
+        Some("DEMO-7 is at the step ready now, so Vision retried none of the tickets.")
+    );
+
+    // With no other ticket, or on a stopped ticket, R does nothing.
+    let mut app = open_with(SIZE, vec![flag(false)]);
+    assert!(jobs(&key(&mut app, 3.0, Key::Char('R'))).is_empty());
+    assert_eq!(app.chain, None);
+    let mut items = same_flags(false);
+    if let NeedItem::Flag(flag) = &mut items[0] {
+        flag.stopped = true;
+    }
+    let mut app = open_with(SIZE, items);
+    assert!(jobs(&key(&mut app, 3.0, Key::Char('R'))).is_empty());
+    assert_eq!(app.chain, None);
 }
 
 #[test]
@@ -1082,4 +1194,130 @@ fn a_session_that_does_not_open_says_why_and_c_works_again() {
         "{text}"
     );
     assert!(app.discussing.is_empty());
+}
+
+/// True when `fx` asks for `vision unblock --herdr`.
+fn unblocks(fx: &[Effect]) -> bool {
+    fx.contains(&Effect::Unblock)
+}
+
+#[test]
+fn u_on_each_card_opens_the_session_to_unblock_and_the_card_stays() {
+    // `U` acts on each ticket that waits, not only on the item that shows: a notice and a
+    // proposal of the Curator take it too, while a question waits.
+    let items = [
+        flag(false),
+        paused(false),
+        plan_item(false),
+        approval("ask", &[]),
+        first_write("shadow"),
+        notice_item(false),
+        one(false),
+        proposal(false),
+    ];
+    for item in items {
+        let mut app = open_with(SIZE, vec![item.clone()]);
+        let fx = key(&mut app, 3.0, Key::Char('U'));
+        assert!(unblocks(&fx), "{item:?}: {fx:?}");
+        // It runs in a thread of its own: no job of the worker, so no wait for a pass.
+        assert!(jobs(&fx).is_empty(), "{fx:?}");
+        assert!(matches!(app.card, Some(Card::Need(_))), "{item:?}");
+        assert_eq!(
+            notice(&app),
+            "Vision writes a brief of each ticket that waits and opens your session to unblock them in Herdr."
+        );
+        // On a question, U chooses nothing.
+        assert_eq!(input(&app), Input::None, "{item:?}");
+        assert!(need_card(&app).drafts.is_empty(), "{item:?}");
+    }
+}
+
+#[test]
+fn a_second_u_while_the_session_to_unblock_opens_opens_no_second_tab() {
+    let mut app = open_with(SIZE, vec![flag(false)]);
+    key(&mut app, 3.0, Key::Char('U'));
+    let fx = key(&mut app, 3.1, Key::Char('U'));
+    assert!(!unblocks(&fx), "{fx:?}");
+    assert_eq!(
+        notice(&app),
+        "Your session to unblock the tickets opens already."
+    );
+    send(
+        &mut app,
+        3.2,
+        Msg::Unblocked(ChildResult {
+            code: Some(0),
+            ..ChildResult::default()
+        }),
+    );
+    assert_eq!(
+        notice(&app),
+        "Your session to unblock the tickets is open in its Herdr tab `vision unblock`."
+    );
+    assert!(matches!(app.card, Some(Card::Need(_))));
+    // After the end, U opens one more session.
+    assert!(unblocks(&key(&mut app, 3.3, Key::Char('U'))));
+}
+
+#[test]
+fn a_session_to_unblock_that_does_not_open_says_why_and_u_works_again() {
+    let mut app = open_with(SIZE, vec![flag(false)]);
+    key(&mut app, 3.0, Key::Char('U'));
+    send(
+        &mut app,
+        3.1,
+        Msg::Unblocked(ChildResult {
+            code: Some(1),
+            stderr: "error: Your session to unblock the tickets opens only in a tab of Herdr.app, and Herdr is off in config.toml.\n       Set enabled = true under [herdr] in config.toml, or run `vision unblock` in a terminal.\n".into(),
+            ..ChildResult::default()
+        }),
+    );
+    let Some(Card::Error { title, text }) = &app.card else {
+        panic!("no error card: {:?}", app.card)
+    };
+    assert_eq!(title, "Your session to unblock the tickets");
+    assert!(
+        text.contains("run `vision unblock` in a terminal"),
+        "{text}"
+    );
+    assert!(!app.unblocking);
+}
+
+#[test]
+fn u_on_home_opens_the_session_to_unblock_and_a_notice_or_a_proposal_alone_opens_none() {
+    let mut app = home_with(
+        SIZE,
+        local(two_tickets(), vec![card_need("DEMO-12")]),
+        Some(queue()),
+    );
+    assert!(text(&draw(&mut app)).contains("U unblock all"));
+    let fx = key(&mut app, 3.0, Key::Char('U'));
+    assert!(unblocks(&fx), "{fx:?}");
+    assert!(jobs(&fx).is_empty(), "{fx:?}");
+    assert_eq!(app.screen, Screen::Home);
+    assert!(app.card.is_none());
+    // A notice and a proposal of the Curator never stop a ticket: no button, and `U` only says
+    // so.
+    let quiet = vec![
+        Need {
+            kind: NeedKind::Notice,
+            ticket: Some("DEMO-12".into()),
+            id: "notice-1".into(),
+            text: "the gate qa passed with issues that do not block".into(),
+        },
+        Need {
+            kind: NeedKind::Proposal,
+            ticket: None,
+            id: "proposal-1".into(),
+            text: "the Curator proposes a principle".into(),
+        },
+    ];
+    let mut app = home_with(SIZE, local(two_tickets(), quiet), Some(queue()));
+    let screen = text(&draw(&mut app));
+    assert!(screen.contains(" needs you "), "{screen}");
+    assert!(!screen.contains("unblock all"), "{screen}");
+    let fx = key(&mut app, 3.0, Key::Char('U'));
+    assert!(!unblocks(&fx), "{fx:?}");
+    assert_eq!(notice(&app), "No ticket waits for you now.");
+    assert!(!app.unblocking);
 }

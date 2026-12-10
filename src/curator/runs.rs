@@ -53,25 +53,55 @@ pub struct Pending {
     pub started: Started,
 }
 
-/// The runs that wait for their result, oldest first.
-pub fn pending(ledger: &Ledger) -> Result<Vec<Pending>> {
+/// The event kinds of a run of one maintenance turn at a time: `started`, then `applied` or
+/// `failed`, each keyed by the first turn of the run. The Curator and the Librarian (section 17)
+/// keep their runs this way.
+#[derive(Clone, Copy, Debug)]
+pub struct RunEvents {
+    pub started: &'static str,
+    pub applied: &'static str,
+    pub failed: &'static str,
+}
+
+/// The events of the runs of the Curator.
+pub const CURATOR_EVENTS: RunEvents = RunEvents {
+    started: EVENT_STARTED,
+    applied: EVENT_APPLIED,
+    failed: EVENT_FAILED,
+};
+
+/// The `started` events of the runs that have no `applied` and no `failed` event yet, oldest
+/// first. The detail of a `started` event names the first turn of its run in `turn`.
+pub fn open_runs(ledger: &Ledger, events: RunEvents) -> Result<Vec<EventRow>> {
     let mut out = Vec::new();
-    for row in ledger.events_of_kind(EVENT_STARTED, 20)? {
-        let Some(started) = records::detail_of::<Started>(&row) else {
+    for row in ledger.events_of_kind(events.started, 20)? {
+        let Some(turn) = records::detail_of::<Value>(&row)
+            .and_then(|d| d.get("turn").and_then(Value::as_str).map(str::to_string))
+        else {
             continue;
         };
         let done = ledger
-            .event_by_external_id(&records::id_of(EVENT_APPLIED, &started.turn))?
+            .event_by_external_id(&records::id_of(events.applied, &turn))?
             .is_some()
             || ledger
-                .event_by_external_id(&records::id_of(EVENT_FAILED, &started.turn))?
+                .event_by_external_id(&records::id_of(events.failed, &turn))?
                 .is_some();
         if !done {
-            out.push(Pending { row, started });
+            out.push(row);
         }
     }
     out.reverse();
     Ok(out)
+}
+
+/// The runs that wait for their result, oldest first.
+pub fn pending(ledger: &Ledger) -> Result<Vec<Pending>> {
+    Ok(open_runs(ledger, CURATOR_EVENTS)?
+        .into_iter()
+        .filter_map(|row| {
+            records::detail_of::<Started>(&row).map(|started| Pending { row, started })
+        })
+        .collect())
 }
 
 /// Where the chain of turns of a run is.
@@ -106,7 +136,7 @@ pub fn chain(ctx: &Ctx, ledger: &Ledger, first: &str) -> Result<Chain> {
             (TurnStatus::Failed, _) => return Ok(Chain::Failed(id, Box::new(outcome))),
         }
     }
-    bail!("the Curator turn {first} has too many automatic resumes")
+    bail!("the turn {first} has too many automatic resumes")
 }
 
 /// True when `turn.json` of a turn of the Curator says that it ended.
@@ -515,7 +545,7 @@ pub enum Start {
 }
 
 /// Starts a Curator turn with the signals since the last good run, unless a run is open or
-/// the signals are empty. A refusal of the limits or the budget is a [`Refusal`] in the error.
+/// the signals are empty. A refusal of the budget is a [`Refusal`] in the error.
 pub fn start(
     ctx: &Ctx,
     ledger: &Ledger,
@@ -639,7 +669,7 @@ pub fn due(ledger: &Ledger, now: OffsetDateTime) -> Result<Option<String>> {
 }
 
 /// The hook of the tick: applies each run whose turn the collector collected, and starts a
-/// Curator turn when one is due. A refusal of the limits or the budget waits for a later tick.
+/// Curator turn when one is due. A refusal of the budget waits for a later tick.
 pub fn tick(pass: &mut Pass) -> Result<()> {
     let ctx = pass.ctx;
     let memory = Memory::from_ctx(ctx).context("the Curator needs the memory")?;

@@ -75,6 +75,16 @@ fn resume(ctx: &Ctx, ledger: &Ledger, asking: &str) -> Result<()> {
         ));
         return Ok(());
     }
+    // The session works in the clone of the asking turn. A ticket that gave that clone while
+    // its cards waited takes it again first (section 11.3).
+    let workdir = turn::request_of(ctx, ledger, &TurnId::parse(asking)?)?.workdir;
+    if let Some(clone) = crate::pipeline::slots::lost_clone(ctx, ledger, key.as_str(), &workdir)? {
+        ctx.log(&format!(
+            "questions: {key} does not hold the clone {} of {asking} now, so the resume with its answers waits until it takes that clone again",
+            clone.display()
+        ));
+        return Ok(());
+    }
 
     let dropped = dropped_cards(ledger, asking)?;
     append_answers(ctx, &key, asking, &questions)?;
@@ -265,7 +275,7 @@ pub(crate) fn append_correction(
     ctx: &Ctx,
     question: &Question,
     answer: &super::Answer,
-    old: &str,
+    replaced: &str,
     new: &str,
 ) -> Result<()> {
     let key = TicketKey::parse(&question.row.ticket)?;
@@ -275,7 +285,7 @@ pub(crate) fn append_correction(
         text.push_str(if text.ends_with('\n') { "\n" } else { "\n\n" });
     }
     text.push_str(&format!(
-        "## {} corrected: {}\n\n- Answer: {}\n- Writer: {} (the person)\n- Replaces: the answer {old} of the Judge\n- Decision: {new}\n",
+        "## {} corrected: {}\n\n- Answer: {}\n- Writer: {} (the person)\n- Replaces: {replaced}\n- Decision: {new}\n",
         question.row.id,
         question.card.text.trim(),
         answer.text,

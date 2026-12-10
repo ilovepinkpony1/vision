@@ -848,43 +848,25 @@ fn stop_frees_the_clone_and_take_starts_the_ticket_again_in_the_clone_of_its_bra
 }
 
 #[test]
-fn the_limit_flag_clears_by_itself_and_a_budget_refusal_needs_you() {
+fn a_full_window_starts_the_turn_and_a_budget_refusal_needs_you() {
     let world = World::new();
     simple_scenarios(&world);
     world.run(&["take", KEY]).expect_code(0);
-    let resets =
-        vision::util::time::rfc3339(vision::util::time::now() + ::time::Duration::seconds(3));
     world
         .ledger()
         .conn()
         .execute(
-            "INSERT INTO turns (id, ticket, agent, step, started, ended, status, five_hour, five_hour_resets)
-             VALUES ('t-limit', 'DEMO-77', 'scout', 'refine', ?1, ?1, 'done', 0.95, ?2)",
-            rusqlite::params![vision::util::time::now_rfc3339(), resets],
+            "INSERT INTO turns (id, ticket, agent, step, started, ended, status, five_hour, five_hour_resets, seven_day, seven_day_resets)
+             VALUES ('t-full', 'DEMO-77', 'scout', 'refine', ?1, ?1, 'done', 1.0, '2100-01-01T00:00:00Z', 1.0, '2100-01-01T00:00:00Z')",
+            rusqlite::params![vision::util::time::now_rfc3339()],
         )
         .unwrap();
-    world.tick();
-    assert!(has_flag(&world, "waits-for-limit"), "{:?}", world.flags());
-    assert!(world
-        .reason("waits-for-limit")
-        .contains("refused by limits.five_hour"));
-    assert_eq!(step_turns(&world, "refine").len(), 0);
-    assert!(ticket_status(&world, KEY)["now"]
-        .as_str()
-        .unwrap()
-        .starts_with("waits for the limit"));
-    let needs = status(&world)["needs"].as_array().unwrap().clone();
-    assert!(
-        needs.is_empty(),
-        "the limit is no need of the person: {needs:?}"
-    );
-    std::thread::sleep(Duration::from_millis(3200));
     world.tick();
     assert!(world.flags().is_empty(), "{:?}", world.flags());
     assert_eq!(
         step_turns(&world, "refine").len(),
         1,
-        "the same tick starts the turn"
+        "Vision has no limit of its own: only Claude refuses a turn"
     );
     world.settle();
 
@@ -1985,6 +1967,121 @@ fn before_verb_adapter(world: &World) {
 }
 
 #[test]
+fn a_retry_after_a_turn_that_stopped_with_no_result_resumes_it_without_the_before_jobs() {
+    let world = World::new();
+    world.write_adapter(|text| {
+        let old = "turn = \"worker\"\nreads = [\"approved-plan.md\", \"refine.md\", \"answers.md\"]";
+        assert!(text.contains(old));
+        text.replacen(
+            old,
+            "turn = \"worker\"\nbefore = [\"job:second-review\"]\nreads = [\"approved-plan.md\", \"refine.md\", \"answers.md\"]",
+            1,
+        )
+    });
+    simple_scenarios(&world);
+    // The login of Claude expires in the middle of the build: the turn commits a part, leaves a
+    // change that no commit holds, and stops with no result. Its automatic resume stops at the
+    // same error.
+    let expired = "API Error: 401 OAuth access token has expired";
+    world.scenario(
+        "builder",
+        "build",
+        json!([
+            [
+                {"do": "init"},
+                {"do": "run", "command": "echo part > part.txt && git add part.txt && git commit -q -m Part && echo '# more' >> calc.py"},
+                {"do": "exit", "code": 1, "stderr": expired}
+            ],
+            [{"do": "init"}, {"do": "exit", "code": 1, "stderr": expired}],
+            runs_then(
+                BUILD_COMMAND,
+                result(
+                    "Built.",
+                    &[("pr.md", "Add subtract\n\nThe calculator can subtract.")]
+                )
+            )
+        ]),
+    );
+    let reviews = |w: &World| {
+        w.ledger()
+            .checks_of(KEY, None)
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.kind == "job" && c.source == "job:second-review")
+            .count()
+    };
+    take_and_approve(&world);
+    world.tick_until("the flag needs-you", LONG, |w| has_flag(w, "needs-you"));
+    let turns = step_turns(&world, "build");
+    assert_eq!(turns.len(), 2, "the turn and its automatic resume");
+    assert_eq!(turns[1].status.as_deref(), Some("failed"));
+    assert_eq!(turns[1].end_fact, None, "no result, so no end fact");
+    assert_eq!(reviews(&world), 1);
+
+    world.run(&["retry", KEY]).expect_code(0);
+    world.tick_to("review");
+    assert_eq!(
+        reviews(&world),
+        1,
+        "the before job of the visit does not run again on the work of its turn"
+    );
+    let turns = step_turns(&world, "build");
+    assert_eq!(turns.len(), 3);
+    assert_eq!(
+        turns[2].resumes, turns[0].session,
+        "the retry resumes the session that stopped"
+    );
+    let message = facts_of(&world, &turns[2].id)["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        message.contains("The person ran `vision retry`"),
+        "{message}"
+    );
+    assert!(message.contains("401 OAuth access token"), "{message}");
+}
+
+#[test]
+fn a_retry_after_a_turn_whose_session_never_started_starts_a_new_session() {
+    let world = World::new();
+    simple_scenarios(&world);
+    // The session of the build never starts: it ends before its init event, as a session in a
+    // pane does that waits at a dialog. Such a turn gets no automatic resume.
+    world.scenario(
+        "builder",
+        "build",
+        json!([
+            [{"do": "exit", "code": 1, "stderr": "the session did not start"}],
+            runs_then(
+                BUILD_COMMAND,
+                result(
+                    "Built.",
+                    &[("pr.md", "Add subtract\n\nThe calculator can subtract.")]
+                )
+            )
+        ]),
+    );
+    take_and_approve(&world);
+    world.tick_until("the flag needs-you", LONG, |w| has_flag(w, "needs-you"));
+    let turns = step_turns(&world, "build");
+    assert_eq!(turns.len(), 1, "no automatic resume of such a turn");
+    assert_eq!(turns[0].status.as_deref(), Some("failed"));
+    assert_eq!(turns[0].end_fact, None, "no result, so no end fact");
+    assert!(
+        turns[0].session.is_some(),
+        "the row has the session id of the plan"
+    );
+
+    world.run(&["retry", KEY]).expect_code(0);
+    world.tick_to("review");
+    let turns = step_turns(&world, "build");
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[1].resumes, None, "there is no session to resume");
+    assert_ne!(turns[1].session, turns[0].session);
+}
+
+#[test]
 fn a_before_verb_in_the_mode_auto_runs_before_the_turn() {
     let world = World::new();
     before_verb_adapter(&world);
@@ -2165,6 +2262,174 @@ fn a_commit_of_the_shepherd_goes_through_ci_again_before_the_merge() {
         &["rev-parse", "refs/heads/vision/DEMO-12"],
     );
     assert_eq!(remote, fixed, "the commit is on the forge");
+}
+
+/// The verdicts of the one comment of [`ticket_with_a_comment`].
+const VERDICTS: &str = r#"[{"comment_id": 1, "verdict": "valid", "fix_commit": "HEAD", "reply": "Added a test for negative numbers."}]"#;
+
+/// The shell command of the fix of the Shepherd for that comment.
+const FIX_COMMAND: &str = "printf '\\n    def test_negative(self):\\n        self.assertEqual(subtract(-1, 1), -2)\\n' >> test_subtract.py && git commit -q -am 'Test negative numbers'";
+
+/// A ticket at `ready`, with the turns of `shepherd` for the comments. Then the pull request
+/// gets one comment, so the next tick goes to `comments`.
+fn ticket_with_a_comment(world: &World, shepherd: Value, before_comment: impl FnOnce(&World)) {
+    simple_scenarios(world);
+    world.edit_config(|doc| doc["modes"]["review.reply"] = toml_edit::value("auto"));
+    world.scenario(
+        "builder",
+        "build",
+        json!([runs_then(
+            GREEN_BUILD,
+            result(
+                "Built.",
+                &[("pr.md", "Add subtract\n\nThe calculator can subtract.")]
+            )
+        )]),
+    );
+    world.scenario(
+        "reviewer",
+        "review",
+        json!([ends_with(result(
+            "Reviewed.",
+            &[("review.md", "# Review\n\n## Findings\n\nNone.\n")]
+        ))]),
+    );
+    world.scenario("shepherd", "comments", shepherd);
+    take_and_approve(world);
+    world.tick_to("ready");
+    before_comment(world);
+    world.world_cmd(&["ready", world.root(), "1"]);
+    world.world_cmd(&[
+        "comment",
+        world.root(),
+        "1",
+        "Test negative numbers too",
+        "--author",
+        "someone",
+    ]);
+}
+
+/// The shell command of a push by hand to the branch of DEMO-12: a commit of `notes.txt` in a
+/// checkout of the person at `person`, pushed to the remote of the demo world.
+fn push_by_hand_command(world: &World, person: &std::path::Path) -> String {
+    let remote = world.world.join("remote.git");
+    format!(
+        "git clone -q {remote} {person} && git -C {person} checkout -q vision/DEMO-12 && printf 'by hand\\n' > {person}/notes.txt && git -C {person} add notes.txt && git -C {person} -c user.name=person -c user.email=person@example.invalid -c commit.gpgsign=false commit -q -m 'A push by hand' && git -C {person} push -q origin vision/DEMO-12",
+        remote = remote.display(),
+        person = person.display()
+    )
+}
+
+#[test]
+fn a_push_by_hand_while_the_ticket_waits_reaches_the_clone_before_the_next_turn() {
+    let world = World::new();
+    let person = world.world.join("person");
+    ticket_with_a_comment(
+        &world,
+        json!([runs_then(
+            FIX_COMMAND,
+            result("Fixed the comment.", &[("verdicts.json", VERDICTS)])
+        )]),
+        |world| {
+            let push = push_by_hand_command(world, &person);
+            let status = std::process::Command::new("sh")
+                .args(["-c", &push])
+                .status()
+                .unwrap();
+            assert!(status.success(), "the push by hand");
+        },
+    );
+    let by_hand = git(&person, &["rev-parse", "HEAD"]);
+    world.tick_to("ready-to-merge");
+    let kinds = world.event_kinds();
+    assert!(kinds.iter().any(|k| k == "head-synced"), "{kinds:?}");
+    let fixed = git(world.clone(), &["rev-parse", "HEAD"]);
+    assert_eq!(
+        git(world.clone(), &["rev-parse", "HEAD^"]),
+        by_hand,
+        "the Shepherd worked on top of the push by hand"
+    );
+    assert!(world.clone().join("notes.txt").is_file());
+    assert_eq!(world.scenario_runs("shepherd", "comments"), 1);
+    let remote = git(
+        &world.world.join("remote.git"),
+        &["rev-parse", "refs/heads/vision/DEMO-12"],
+    );
+    assert_eq!(remote, fixed, "the push was a fast-forward");
+}
+
+#[test]
+fn a_push_by_hand_during_the_turn_goes_to_its_agent_and_vision_pushes_the_merge() {
+    let world = World::new();
+    let person = world.world.join("person");
+    let first = format!("{} && {FIX_COMMAND}", push_by_hand_command(&world, &person));
+    ticket_with_a_comment(
+        &world,
+        json!([
+            runs_then(
+                &first,
+                result("Fixed the comment.", &[("verdicts.json", VERDICTS)])
+            ),
+            runs_then(
+                "git merge -q --no-ff --no-edit refs/vision/push/vision/DEMO-12",
+                result("Merged the push by hand.", &[("verdicts.json", VERDICTS)])
+            ),
+        ]),
+        |_| {},
+    );
+    world.tick_to("ready-to-merge");
+    let kinds = world.event_kinds();
+    assert!(kinds.iter().any(|k| k == "merge-resume"), "{kinds:?}");
+    assert_eq!(
+        world.scenario_runs("shepherd", "comments"),
+        2,
+        "the session of the Shepherd ran again for the merge"
+    );
+    assert!(world.doc("push-merge.md").is_some());
+    let by_hand = git(&person, &["rev-parse", "HEAD"]);
+    let merge = git(world.clone(), &["rev-parse", "HEAD"]);
+    let parents = git(world.clone(), &["log", "-1", "--format=%P"]);
+    assert!(
+        parents.split(' ').any(|p| p == by_hand),
+        "the merge holds the push by hand: {parents}"
+    );
+    let remote = git(
+        &world.world.join("remote.git"),
+        &["rev-parse", "refs/heads/vision/DEMO-12"],
+    );
+    assert_eq!(remote, merge, "Vision pushed the merge");
+}
+
+#[test]
+fn an_agent_that_does_not_merge_the_push_by_hand_stops_the_ticket() {
+    let world = World::new();
+    let person = world.world.join("person");
+    let first = format!("{} && {FIX_COMMAND}", push_by_hand_command(&world, &person));
+    ticket_with_a_comment(
+        &world,
+        json!([
+            runs_then(
+                &first,
+                result("Fixed the comment.", &[("verdicts.json", VERDICTS)])
+            ),
+            ends_with(result("I did nothing.", &[("verdicts.json", VERDICTS)])),
+        ]),
+        |_| {},
+    );
+    world.tick_until("the flag needs-you", Duration::from_secs(120), |w| {
+        w.flags().iter().any(|f| f == "needs-you")
+    });
+    assert_eq!(world.step().as_deref(), Some("comments"));
+    assert_eq!(
+        world.scenario_runs("shepherd", "comments"),
+        2,
+        "one resume only"
+    );
+    assert!(
+        world.reason("needs-you").contains("git.push failed"),
+        "{}",
+        world.reason("needs-you")
+    );
 }
 
 /// A sample report of `tests/fixtures/gates`.
@@ -2910,6 +3175,60 @@ fn the_resume_after_a_failed_job_names_its_documents() {
         "{message}"
     );
     assert_eq!(facts["documents"]["proof.txt"], ".vision/proof.txt");
+}
+
+#[test]
+fn a_retry_after_a_job_that_failed_on_its_environment_keeps_the_commits_of_the_step() {
+    let world = World::new();
+    simple_scenarios(&world);
+    // The environment breaks the tests, not the change: the proof fails at the commit of the
+    // build and again at its resume.
+    let broken = world.clone().parent().unwrap().join("tests-broken");
+    std::fs::write(&broken, "").unwrap();
+    let command = format!(
+        "test ! -e '{}' && {}",
+        broken.display(),
+        pipeline_support::TEST_COMMAND
+    );
+    world.edit_config(|doc| doc["adapter"]["test_command"] = toml_edit::value(command));
+    let pr = result(
+        "Built.",
+        &[("pr.md", "Add subtract\n\nThe calculator can subtract.")],
+    );
+    world.scenario(
+        "builder",
+        "build",
+        json!([
+            runs_then(BUILD_COMMAND, pr.clone()),
+            ends_with(pr.clone()),
+            ends_with(pr.clone()),
+            ends_with(pr),
+        ]),
+    );
+    take_and_approve(&world);
+    world.tick_until("the flag needs-you", LONG, |w| has_flag(w, "needs-you"));
+    let build = step_turns(&world, "build");
+    assert_eq!(build.len(), 2, "one resume");
+    assert!(build[1]
+        .end_fact
+        .as_deref()
+        .is_some_and(|f| f.starts_with("failed:job:proof")));
+
+    // The person repairs the environment and retries. The change is done, so the new turn
+    // commits nothing, and the commit of the first turn still holds the end fact `commits`.
+    std::fs::remove_file(&broken).unwrap();
+    world.run(&["retry", KEY]).expect_code(0);
+    world.tick_until("the step review or a flag", LONG, |w| {
+        w.step().as_deref() == Some("review") || !w.flags().is_empty()
+    });
+    let build = step_turns(&world, "build");
+    assert_eq!(
+        build[2].end_fact.as_deref(),
+        Some("held"),
+        "the reason: {}",
+        world.reason("needs-you")
+    );
+    assert_eq!(world.step().as_deref(), Some("review"));
 }
 
 /// The `turn.json` of the first turn of a ticket at a step, and its folder.

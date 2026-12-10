@@ -1,7 +1,7 @@
 //! The answers of the person (section 8.4): `vision answer`, `vision answers`, and
 //! `vision correct`, with the library calls that `vision needs` shares.
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
 use serde_json::json;
 
@@ -480,8 +480,9 @@ pub(crate) fn table(header: &[&str], rows: &[Vec<String>]) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Corrected {
     pub id: String,
-    /// The decision file of the Judge, now superseded.
-    pub old: DecisionId,
+    /// The decision file of an older answer of the Judge, now superseded. A newer answer of the
+    /// Judge has no decision file (section 8.4).
+    pub old: Option<DecisionId>,
     /// The decision file of the person.
     pub new: DecisionId,
     /// Where the correction went: `None` when the answers did not go back to the session yet,
@@ -503,9 +504,10 @@ fn superseded_by(memory: &Memory, old: DecisionId) -> Result<Option<DecisionId>>
 }
 
 /// Replaces an answer of the Judge with the right answer of the person: a decision of the
-/// person that supersedes the decision of the Judge, the row, one `human` row of the kind
-/// `correct`, the count `corrected` of each principle that the wrong answer used, and a
-/// message to the ticket. `id` is a card id or the id of a decision file of the Judge.
+/// person, the row, one `human` row of the kind `correct`, the count `corrected` of each
+/// principle that the wrong answer used, and a message to the ticket. The decision of the
+/// person supersedes the decision file of an older answer of the Judge. `id` is a card id, or
+/// the id of such a decision file of the Judge.
 pub fn correct_card(
     ctx: &Ctx,
     ledger: &Ledger,
@@ -539,10 +541,12 @@ pub fn correct_card(
             "the Judge did not answer {qid} alone, so there is nothing to correct. Run `vision answers` to see its answers"
         );
     }
-    let decision_text = question.row.decision.clone().context(
-        "the answer of the Judge has no decision file yet. Try again after the next tick",
-    )?;
-    let current = DecisionId::parse(&decision_text)?;
+    let current = question
+        .row
+        .decision
+        .as_deref()
+        .map(DecisionId::parse)
+        .transpose()?;
     let judge_entry = question.view.judge.clone();
     let wrong = judge_entry
         .as_ref()
@@ -564,24 +568,37 @@ pub fn correct_card(
         bail!("the Judge already answered {qid} with \"{wrong}\", so there is nothing to correct");
     }
     if !by_judge {
+        let current = question.row.decision.as_deref().unwrap_or("-");
         bail!(
             "{qid} was already corrected: its answer is the decision {current} of the person. \
              Change it with `vision memory edit {current}`"
         );
     }
-    let new_decision: NewDecision = record::new_decision(memory, &question, &answer)?;
-    let state = memory.decision(current)?.status;
-    let new = match state {
-        Status::Active => memory.supersede(current, &new_decision)?.id,
-        // A correction that stopped after the commit of the memory.
-        _ => match superseded_by(memory, current)? {
+    let new_decision: NewDecision = record::new_decision(&question, &answer)?;
+    let new = match current {
+        Some(current) => match memory.decision(current)?.status {
+            Status::Active => memory.supersede(current, &new_decision)?.id,
+            // A correction that stopped after the commit of the memory.
+            state => match superseded_by(memory, current)? {
+                Some(id) => id,
+                None => bail!(
+                    "the decision {current} of the Judge has the status {state}, so it cannot be corrected"
+                ),
+            },
+        },
+        // A newer answer of the Judge has no decision file, so the decision of the person is a
+        // new file. A correction that stopped after the commit of the memory finds it again.
+        None => match record::earlier_decision(memory, &new_decision)? {
             Some(id) => id,
-            None => bail!(
-                "the decision {current} of the Judge has the status {state}, so it cannot be corrected"
-            ),
+            None => memory.add_decision(&new_decision)?.id,
         },
     };
     let old = current;
+    // The words of the messages about the answer that the decision of the person replaces.
+    let replaced = match old {
+        Some(old) => format!("the decision {old} of the Judge"),
+        None => format!("the answer \"{wrong}\" of the Judge"),
+    };
     let at = time::now_rfc3339();
     // The row of the card and the `human` row change together. A stop after the commit of the
     // memory leaves both as they were, and `vision correct` again finds the decision that the
@@ -612,17 +629,11 @@ pub fn correct_card(
     }
 
     let told = if ledger.questions_resumed(&question.row.turn)? {
-        super::resume::append_correction(
-            ctx,
-            &question,
-            &answer,
-            &old.to_string(),
-            &new.to_string(),
-        )?;
+        super::resume::append_correction(ctx, &question, &answer, &replaced, &new.to_string())?;
         let key = TicketKey::parse(&question.row.ticket)?;
         let mut text = format!(
             "A correction from the person: the answer to \"{}\" ({qid}) is \"{}\", not \"{}\" as the Judge said. \
-             The decision {new} replaces {old}.",
+             The decision {new} replaces {replaced}.",
             question.card.text.trim(),
             answer.text,
             wrong
@@ -638,10 +649,12 @@ pub fn correct_card(
         &Event::now("user", "correct")
             .ticket(&question.row.ticket)
             .detail(
-                json!({"card": qid, "old": old.to_string(), "new": new.to_string(), "told": told}),
+                json!({"card": qid, "old": old.map(|o| o.to_string()), "new": new.to_string(), "told": told}),
             ),
     )?;
-    ctx.log(&format!("questions: {qid} corrected: {new} replaces {old}"));
+    ctx.log(&format!(
+        "questions: {qid} corrected: {new} replaces {replaced}"
+    ));
     Ok(Corrected {
         id: qid,
         old,
@@ -656,10 +669,16 @@ pub fn correct_command(ctx: &Ctx, id: &str, right: &str, why: Option<&str>) -> R
     let ledger = ctx.ledger()?;
     let memory = Memory::from_ctx(ctx)?;
     let corrected = correct_card(ctx, &ledger, &memory, id, right, why)?;
-    println!(
-        "Corrected {}: {} replaces the decision {} of the Judge.",
-        corrected.id, corrected.new, corrected.old
-    );
+    match corrected.old {
+        Some(old) => println!(
+            "Corrected {}: {} replaces the decision {old} of the Judge.",
+            corrected.id, corrected.new
+        ),
+        None => println!(
+            "Corrected {}: your decision {} replaces the answer of the Judge.",
+            corrected.id, corrected.new
+        ),
+    }
     match &corrected.told {
         Some(Told::Running(turn)) => println!(
             "Sent the correction to the running turn {turn}. The session gets it at its next step."

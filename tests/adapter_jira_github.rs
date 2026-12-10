@@ -24,10 +24,10 @@ mod precheck;
 #[path = "adapter_jira_github/world.rs"]
 mod world;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use vision::adapter::{self, EntryKind, Expect, Origin, StepKind};
+use vision::adapter::{self, EntryKind, Expect, Origin, Step, StepKind};
 use vision::config::{Config, Mode};
 use vision::paths::{Paths, TicketKey};
 use vision::turn::TurnKind;
@@ -215,11 +215,22 @@ fn the_path_goes_through_ci_again_after_the_comments_and_each_loop_has_a_cap() {
         "{:?}",
         turn.reads
     );
-    // Each cycle of the step graph passes a turn step with a cap, or the comments step.
+    // A merge step has no cap: each entry merges a newer tip of the base, and the job
+    // base-merge fails when the branch holds the tip already, so a merge never repeats.
+    let merges = |s: &Step| s.before.iter().any(|e| e.label() == "job:base-merge");
+    for id in ["merge-base-review", "merge-base-ready"] {
+        assert_eq!(step(id).cap, None, "{id}");
+        assert!(merges(step(id)), "{id}");
+    }
+    // Each cycle of the step graph passes a turn step with a cap, the comments step, or a merge
+    // step.
     let capped: BTreeSet<&str> = adapter
         .steps
         .iter()
-        .filter(|s| matches!(s.kind, StepKind::Turn(_)) && (s.cap.is_some() || s.id == "comments"))
+        .filter(|s| {
+            matches!(s.kind, StepKind::Turn(_))
+                && (s.cap.is_some() || s.id == "comments" || merges(s))
+        })
         .map(|s| s.id.as_str())
         .collect();
     for start in &adapter.steps {
@@ -314,13 +325,24 @@ fn the_path_goes_through_ci_again_after_the_comments_and_each_loop_has_a_cap() {
         assert_eq!(step(id).on["comments"], "comments");
     }
     assert_eq!(step("in-review").on["approved"], "ready-to-merge");
-    // A pull request that conflicts with its base: Merger merges the base into the branch, the
-    // branch goes out with a CI run, and the ticket goes back to the step that it came from.
+    // A pull request that conflicts with its base, or whose branch lacks old work of its base
+    // when Vision has no other work: Merger merges the base into the branch, the branch goes
+    // out with a CI run, and the ticket goes back to the step that it came from.
     for (wait, merge) in [
         ("in-review", "merge-base-review"),
         ("ready-to-merge", "merge-base-ready"),
     ] {
         assert_eq!(step(wait).on["conflict"], merge);
+        let StepKind::Wait(waits) = &step(wait).kind else {
+            panic!("{wait} is a wait step")
+        };
+        assert_eq!(
+            waits.idle,
+            BTreeMap::from([(
+                "pr.fresh".to_string(),
+                BTreeMap::from([("false".to_string(), merge.to_string())])
+            )])
+        );
         let m = step(merge);
         let StepKind::Turn(turn) = &m.kind else {
             panic!("{merge} is a turn step: {m:?}")
@@ -332,7 +354,10 @@ fn the_path_goes_through_ci_again_after_the_comments_and_each_loop_has_a_cap() {
         assert_eq!(before, ["job:base-merge"]);
         let after: Vec<String> = m.after.iter().map(|e| e.label()).collect();
         assert_eq!(after, ["git.push", "ci.run"]);
-        assert_eq!(m.cap.as_deref(), Some("merge"));
+        assert_eq!(
+            m.cap, None,
+            "{merge}: the job base-merge ends a loop, not a cap"
+        );
         assert_eq!(m.next.as_deref(), Some(wait));
     }
 }

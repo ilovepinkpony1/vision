@@ -25,7 +25,7 @@
          │                                                                                          │
          │  enter keep it with this why    tab keep it with no why    esc back                      │
          │                                                                                          │
-  THIS WE╰──────────────────────────────────────────────────────────────────────────────────────────╯
+  THIS WE╰────────────────────────────────────────────────────────────────────────── U unblock all ─╯
 
 
  ↑↓ move   enter open or start   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit

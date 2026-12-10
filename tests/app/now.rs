@@ -4,9 +4,7 @@
 
 use vision::app::now::{now, Input, Kind, Pass, Tone};
 use vision::executor::PrFacts;
-use vision::pipeline::facts::{
-    Checks, EntryFact, EntryState, LimitFact, StateFacts, TurnFact, WaitFacts,
-};
+use vision::pipeline::facts::{Checks, EntryFact, EntryState, StateFacts, TurnFact, WaitFacts};
 use vision::pipeline::view::FlagView;
 use vision::running::Running;
 use vision::snapshot::{Need, NeedKind};
@@ -672,24 +670,18 @@ fn cases() -> Vec<Case> {
         ..case("a turn that asked questions is not tested yet", v, f)
     });
 
-    let (mut v, mut f) = base("turn", "build");
+    let (mut v, f) = base("turn", "build");
     v.flags.push(flag("waits-for-limit", "refused by limits"));
-    f.limit = Some(LimitFact {
-        window: "five_hour".into(),
-        part: 0.64,
-        stop: 0.6,
-        resets: Some("2026-11-16T18:00:00Z".into()),
-    });
     out.push(Case {
         kind: Kind::Limit,
         tone: Tone::Wait,
-        short: "waits for the 5-hour limit · 64% of 60%",
-        title: "waits for the 5-hour limit",
+        short: "the next pass goes on with the ticket",
+        title: "the next pass goes on with the ticket",
         lines: &[
-            "The 5-hour window is at 64%, and new turns stop at 60%.",
-            "It resets at 18:00.",
+            "An older Vision held the ticket at a full window of the subscription.",
+            "The next pass clears this flag.",
         ],
-        ..case("a limit", v, f)
+        ..case("the flag of an older limit", v, f)
     });
 
     let (mut v, f) = base("turn", "review");
@@ -755,6 +747,7 @@ fn each_state_and_each_need_has_its_own_words() {
             pass: c.pass,
             wall,
             offset_seconds: 0,
+            same: &[],
         });
         assert_eq!(got.kind, c.kind, "{}", c.name);
         assert_eq!(got.tone, c.tone, "{}", c.name);
@@ -769,6 +762,111 @@ fn each_state_and_each_need_has_its_own_words() {
             assert!(!text.contains("n't"), "{}: {text}", c.name);
         }
     }
+}
+
+#[test]
+fn a_rule_with_a_text_of_the_explainer_gives_its_headline_and_its_first_option() {
+    let (mut v, mut f) = base("check", "fixed-void");
+    v.flags.push(flag("needs-you", STOP_LINE));
+    f.explained = Some(explanation());
+    let input = Input {
+        view: &v,
+        facts: &f,
+        needs: &[],
+        running: None,
+        jobs: &[],
+        pass: Pass::Idle,
+        wall: clock(0.0).wall,
+        offset_seconds: 0,
+        same: &[],
+    };
+    let got = now(&input);
+    assert_eq!(
+        got.short,
+        "needs you: CI still fails on void after two fixes"
+    );
+    assert_eq!(got.title, "a rule stopped the ticket");
+    assert_eq!(
+        got.lines,
+        [
+            "CI still fails on void after two fixes",
+            "Fix the failing spec by hand, then Retry (r)"
+        ]
+    );
+    assert_eq!(got.key, Some(("r", "retry")));
+
+    // With other tickets for the same reason, the second line still names them and R.
+    let same = ["DEMO-7".to_string()];
+    let got = now(&Input {
+        same: &same,
+        ..input
+    });
+    assert_eq!(
+        got.lines[1],
+        "The same reason stops DEMO-7. Fix the cause, then press R to retry all 2."
+    );
+
+    // A first write is no rule, so the text of the Explainer does not show.
+    let mut first = f.clone();
+    first.first_write = Some("tracker.describe".into());
+    let got = now(&Input {
+        facts: &first,
+        ..input
+    });
+    assert_eq!(got.short, "needs you: the first write tracker.describe");
+}
+
+#[test]
+fn a_rule_that_stopped_more_tickets_for_the_same_reason_names_them_and_r() {
+    let (mut v, f) = base("turn", "regression");
+    v.flags
+        .push(flag("needs-you", "VPN: http://ci.internal does not answer"));
+    let same = ["DEMO-7".to_string(), "DEMO-15".to_string()];
+    let input = Input {
+        view: &v,
+        facts: &f,
+        needs: &[],
+        running: None,
+        jobs: &[],
+        pass: Pass::Idle,
+        wall: clock(0.0).wall,
+        offset_seconds: 0,
+        same: &same,
+    };
+    let got = now(&input);
+    assert_eq!(
+        got.short,
+        "needs you · same reason as 2 more: VPN: http://ci.internal does not answer"
+    );
+    assert_eq!(got.title, "a rule stopped the ticket");
+    assert_eq!(
+        got.lines[1],
+        "The same reason stops DEMO-7 and DEMO-15. Fix the cause, then press R to retry all 3."
+    );
+    assert_eq!(got.key, Some(("r", "retry")));
+    assert_eq!(got.also, Some(("R", "retry all 3".to_string())));
+
+    // With no other ticket, the words stay as before.
+    let alone = now(&Input { same: &[], ..input });
+    assert_eq!(
+        alone.short,
+        "needs you: VPN: http://ci.internal does not answer"
+    );
+    assert_eq!(
+        alone.lines[1],
+        "Fix the cause, then press r to start the step regression again."
+    );
+    assert_eq!(alone.also, None);
+
+    // The first write of a verb is no rule: no mark and no R.
+    let mut first = f.clone();
+    first.first_write = Some("tracker.describe".into());
+    let got = now(&Input {
+        facts: &first,
+        ..input
+    });
+    assert_eq!(got.short, "needs you: the first write tracker.describe");
+    assert_eq!(got.also, None);
 }
 
 #[test]
@@ -789,6 +887,7 @@ fn a_wait_before_its_time_names_the_local_time() {
         pass: Pass::Idle,
         wall,
         offset_seconds: 2 * 3600,
+        same: &[],
     });
     assert_eq!(got.short, "waits until 09:00");
     assert_eq!(

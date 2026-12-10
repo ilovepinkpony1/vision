@@ -1,0 +1,32 @@
+ ‹  ›  ◆ VISION ▸ DEMO-12  Export the report of the mont…   engine ● on   5h ━━━━━━ 31%  7d ━━━━━━ 71%  14:30
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ PATH                      │ NOW                                                    │ TICKET
+ ✓ refine          6m      │ ╭────────────────────────────────────────────────────╮ │ cost              $1.03
+ ○ plan          ╭─ Retry DEMO-12 ──────────────────────────────────────────────────────────╮             38m
+ ○ plan-ready    │                                                                          │               3
+ ○ build         │  Start the step fixed-void of DEMO-12 again?                             │    none to push
+ ○ review        │                                                                          │
+ ○ open-pr       │  CI still fails on void after two fixes                                  │NS
+ ○ ci            │  The fix turn found no change that makes the failing spec pass, so it    │               0
+ ○ fix-ci        │  wrote `Fixed in: none` in ci-fix.md. Vision stops, so that you can      │ry             1
+ ○ ready         │  look before a third try.                                                │Judge          0
+ ○ comments      │                                                                          │
+ ○ ci-review     │  · Fix the failing spec by hand, then Retry (r)                          │
+ ○ ready-to-merge│  · Discuss it (C)                                                        │       3f2a1b4 ✓
+ ○ done          │                                                                          │               -
+                 │  Vision reads ci-fix.md again. No agent starts, so the ticket stops      │               -
+ TEAM            │  again unless ci-fix.md changed.                                         │               -
+ ✓ scout     fabl│  C opens Claude Code in a new Herdr tab, with a brief about DEMO-12.     │
+ ✓ builder   opus│  The ticket stays as it is.                                              │
+ · reviewer  opus│                                                                          │━━━━━━       31%
+ · tester    opus│  The rule: the step fixed-void found the stop line `Fixed in: none`      │ts at 18:00
+ · shepherd  opus│  in ci-fix.md, so you decide how the ticket goes on.                     │━━━━━━       71%
+ · judge     fabl│                                                                          │
+ · curator   fabl│  enter retry    C discuss with Claude    esc cancel                      │
+                 │                                                                          │last pass 2s ago
+                 ╰──────────────────────────────────────────────────────────────────────────╯
+                           │                                                        │
+                           │                                                        │
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ r retry   t tell   o open session   x stop   esc home   l log and tool calls   f filter   ? keys
+

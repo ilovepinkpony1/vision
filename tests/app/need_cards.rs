@@ -395,6 +395,28 @@ fn the_cards_of_a_flag_and_of_a_pause() {
 }
 
 #[test]
+fn the_card_of_a_flag_names_the_other_tickets_with_the_same_reason_and_r_capital() {
+    // DEMO-7 is in progress, so the card names its title. DEMO-15 waits at another step, and
+    // Home has no title of it, so the card names its step.
+    let tall = (110, 44);
+    check("need_flag_same", &open_with(tall, same_flags(true)));
+    // The foot never scrolls, so R shows at the usual size too.
+    let app = open_with(SIZE, same_flags(false));
+    let text = screen(&app);
+    assert!(text.contains("R retry all 2"), "{text}");
+    // A stopped ticket gets no R, as it gets no r.
+    let mut items = same_flags(false);
+    if let NeedItem::Flag(flag) = &mut items[0] {
+        flag.stopped = true;
+    }
+    let text = screen(&open_with(tall, items));
+    assert!(
+        !text.contains("retry all") && !text.contains("The same reason"),
+        "{text}"
+    );
+}
+
+#[test]
 fn the_card_of_a_flag_at_a_check_step_says_that_r_reads_the_document_again() {
     let mut item = flag_item(false);
     item.step = "fixed-void".into();
@@ -463,6 +485,71 @@ fn the_card_while_it_loads_and_after_its_load_failed() {
 }
 
 #[test]
+fn the_card_of_a_flag_shows_the_text_of_the_explainer_first_and_the_rule_last() {
+    let mut item = flag_item(false);
+    item.step = "fixed-void".into();
+    item.reason = STOP_LINE.into();
+    item.agent = None;
+    item.check = Some("ci-fix.md".into());
+    item.explained = Some(explanation());
+    let app = open_with(SIZE, vec![NeedItem::Flag(item)]);
+    check("need_flag_explained", &app);
+    // The headline comes before the rule, and the rule keeps its own words.
+    let text = screen(&app);
+    let headline = text.find("CI still fails on void after two fixes").unwrap();
+    let rule = text
+        .find("The rule: the step fixed-void found the stop line")
+        .unwrap();
+    assert!(headline < rule, "{text}");
+    assert!(!text.contains("Details:"), "{text}");
+}
+
+#[test]
+fn the_bar_of_home_names_the_step_and_the_headline_of_the_explainer() {
+    use vision::snapshot::{Need, NeedKind};
+    let mut held = needing("DEMO-12", "Export the report of the month", "fixed-void");
+    held.view.flags.push(vision::pipeline::view::FlagView {
+        flag: "needs-you".into(),
+        reason: STOP_LINE.into(),
+        since: Some(minutes_ago(3)),
+        command: "vision retry DEMO-12".into(),
+    });
+    let need = Need {
+        kind: NeedKind::Flag,
+        ticket: Some("DEMO-12".into()),
+        id: "needs-you".into(),
+        text: format!("needs-you at the step fixed-void: {STOP_LINE}"),
+    };
+    // Before the Explainer gives its text, the bar and the row name the rule.
+    let app = home_with(
+        SIZE,
+        local(vec![held.clone()], vec![need.clone()]),
+        Some(queue()),
+    );
+    let text = screen(&app);
+    assert!(
+        text.contains("DEMO-12 at fixed-void · a rule stopped it: the step fixed-void"),
+        "{text}"
+    );
+    assert!(
+        text.contains("needs you: the step fixed-void found the stop"),
+        "{text}"
+    );
+    // Then the bar and the row give its headline.
+    held.facts.explained = Some(explanation());
+    let app = home_with(SIZE, local(vec![held], vec![need]), Some(queue()));
+    let text = screen(&app);
+    assert!(
+        text.contains("DEMO-12 at fixed-void · CI still fails on void after two fixes"),
+        "{text}"
+    );
+    assert!(
+        text.contains("needs you: CI still fails on void after two fixes"),
+        "{text}"
+    );
+}
+
+#[test]
 fn the_bar_of_home_names_the_first_write_and_not_a_rule() {
     use vision::snapshot::{Need, NeedKind};
     let mut held = needing("DEMO-12", "Export the report of the month", "refine");
@@ -480,15 +567,16 @@ fn the_bar_of_home_names_the_first_write_and_not_a_rule() {
     );
     let text = screen(&app);
     assert!(
-        text.contains("DEMO-12 · the first write tracker.describe waits for your decision"),
+        text.contains("DEMO-12 at refine · the first write tracker.describe waits for"),
         "{text}"
     );
-    // Another flag of the ticket keeps the words of a rule.
+    // Another flag of the ticket keeps the words of a rule. The step and the button `U unblock
+    // all` leave the bar less room, so each line ends with a cut.
     held.facts.first_write = None;
     let app = home_with(SIZE, local(vec![held], vec![need]), Some(queue()));
     let text = screen(&app);
     assert!(
-        text.contains("DEMO-12 · a rule stopped it: tracker.describe is in the mode shadow"),
+        text.contains("DEMO-12 at refine · a rule stopped it: tracker.describe is in"),
         "{text}"
     );
 }

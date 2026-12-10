@@ -12,9 +12,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
@@ -237,6 +237,16 @@ impl Memory {
                 "there is no memory at {}. Run `vision init` to make it",
                 dir.display()
             );
+        }
+        // A tick opens the memory more than one time, and each git process costs time. So the
+        // usual case, a repo with `main` checked out, takes one process. Each other case takes
+        // the three calls below, which name the problem.
+        if let Some(git_dir) = git_dir_on_main(dir) {
+            return Ok(Memory {
+                dir: dir.to_path_buf(),
+                git_dir,
+                person,
+            });
         }
         if !git::is_repo_root(dir) {
             bail!(
@@ -909,32 +919,8 @@ impl Memory {
     /// Takes the lock of the memory, and waits up to [`LOCK_WAIT`] for it.
     pub(crate) fn lock(&self) -> Result<MemoryLock> {
         let path = self.git_dir.join("vision.lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .with_context(|| format!("could not open the lock file {}", path.display()))?;
-        let start = Instant::now();
-        loop {
-            match fs2::FileExt::try_lock_exclusive(&file) {
-                Ok(()) => return Ok(MemoryLock { _file: file }),
-                Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
-                    if start.elapsed() > LOCK_WAIT {
-                        bail!(
-                            "a different vision process held the lock of the memory ({}) for {} seconds. Try again later",
-                            path.display(),
-                            LOCK_WAIT.as_secs()
-                        );
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(e) => {
-                    return Err(e).with_context(|| format!("could not lock {}", path.display()))
-                }
-            }
-        }
+        let file = crate::util::fs::lock_exclusive(&path, LOCK_WAIT, "the memory")?;
+        Ok(MemoryLock { _file: file })
     }
 
     /// The next free decision id. The lock must be held.
@@ -1286,6 +1272,31 @@ fn parse_log_line(line: &str) -> Option<CommitInfo> {
     })
 }
 
+/// The `.git` folder of `dir` when `dir` is the top folder of a repo that has the branch `main`
+/// checked out. One git process gives the three facts: the top folder, the `.git` folder, and
+/// the branch of HEAD. `None` in each other case, also when git fails, as in a repo with no
+/// commit.
+fn git_dir_on_main(dir: &Path) -> Option<PathBuf> {
+    let text = git::run(
+        dir,
+        &[
+            "rev-parse",
+            "--show-toplevel",
+            "--absolute-git-dir",
+            "--symbolic-full-name",
+            "HEAD",
+        ],
+    )
+    .ok()?;
+    let mut lines = text.lines();
+    let (top, git_dir, head) = (lines.next()?, lines.next()?, lines.next()?);
+    let at_top = matches!(
+        (Path::new(top).canonicalize(), dir.canonicalize()),
+        (Ok(top), Ok(dir)) if top == dir
+    );
+    (at_top && head == "refs/heads/main").then(|| PathBuf::from(git_dir))
+}
+
 /// The stamps of the refs of the repo whose `.git` folder is `git_dir`: the file HEAD, the
 /// file `packed-refs`, the folder of the branches, and the folder of the proposals. Git writes
 /// a ref to a new file and renames it over the old one, so a commit, a new or removed branch,
@@ -1415,6 +1426,42 @@ mod tests {
         assert_eq!(memory.next_principle().unwrap().to_string(), "P-008");
         fs::remove_file(repo.join("decisions/D-0005.md")).unwrap();
         assert_eq!(memory.next_decision().unwrap().to_string(), "D-0004");
+    }
+
+    #[test]
+    fn open_takes_only_the_top_folder_of_a_repo_with_main_checked_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let author = Author {
+            name: "t",
+            email: "t@localhost",
+        };
+        // A repo with no commit opens too: main is the branch of HEAD.
+        git::init(repo).unwrap();
+        assert!(Memory::open_dir(repo, "user").is_ok());
+        fs::create_dir_all(repo.join(DECISIONS)).unwrap();
+        fs::write(repo.join("decisions/D-0001.md"), "x").unwrap();
+        git::commit_all(repo, "one", author).unwrap();
+        let memory = Memory::open_dir(repo, "user").unwrap();
+        assert_eq!(memory.git_dir(), repo.join(".git").canonicalize().unwrap());
+        // A folder inside the repo is not its top folder.
+        let inside = Memory::open_dir(&repo.join(DECISIONS), "user").unwrap_err();
+        assert!(inside.to_string().contains("is not a git repo"), "{inside}");
+        // A different branch, and no branch.
+        git::run(repo, &["checkout", "-q", "-b", "proposal/2026-11-16-1"]).unwrap();
+        let other = Memory::open_dir(repo, "user").unwrap_err();
+        assert!(
+            other
+                .to_string()
+                .contains("has `proposal/2026-11-16-1` checked out"),
+            "{other}"
+        );
+        git::run(repo, &["checkout", "-q", "--detach"]).unwrap();
+        let none = Memory::open_dir(repo, "user").unwrap_err();
+        assert!(
+            none.to_string().contains("has no branch checked out"),
+            "{none}"
+        );
     }
 
     #[test]

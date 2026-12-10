@@ -1,7 +1,9 @@
 //! The other cards of the things that wait: the plan (`mPlan` of the design) in a body that
-//! scrolls with its short hash in the title; a rule that stopped the ticket, with its reason in
-//! full and what each key does; a paused ticket; a proposal of the Curator with the number of
-//! its changes that wait; and a notice of a gate with its list of issues.
+//! scrolls with its short hash in the title; a rule that stopped the ticket, with the text of
+//! the Explainer first and the rule under it, the other tickets that the same reason stops, and
+//! what each key does; a paused
+//! ticket; a proposal of the Curator with the number of its changes that wait; and a notice of
+//! a gate with its list of issues.
 
 use super::canvas::ink;
 use super::cards::Rows;
@@ -89,19 +91,36 @@ pub(super) fn flag(app: &App, _card: &NeedsCard, item: &FlagItem) -> Parts {
     };
     body.text(3, first, ink(T.fg).bold());
     body.blank();
-    // What happened and what to do first; the raw reason stays below as the details.
-    let friendly = crate::friendly::explain(&item.reason);
-    body.para(3, &friendly.headline, TEXT, ink(T.warn));
-    if let Some(action) = &friendly.action {
-        body.para(3, action, TEXT, ink(T.fg));
-    }
-    if let Some(details) = &friendly.details {
-        body.blank();
-        body.para(3, &format!("Details: {details}"), TEXT, ink(T.faint));
+    match &item.explained {
+        // The plain text of the Explainer first; the rule stays under it.
+        Some(explained) => {
+            body.explained(3, explained, TEXT);
+            body.blank();
+            body.rule(3, &item.reason, TEXT);
+        }
+        // What happened and what to do first; the raw reason stays below as the details.
+        None => {
+            let friendly = crate::friendly::explain(&item.reason);
+            body.para(3, &friendly.headline, TEXT, ink(T.warn));
+            if let Some(action) = &friendly.action {
+                body.para(3, action, TEXT, ink(T.fg));
+            }
+            if let Some(details) = &friendly.details {
+                body.blank();
+                body.para(3, &format!("Details: {details}"), TEXT, ink(T.faint));
+            }
+        }
     }
     body.blank();
+    // `R` acts on these tickets, so the card names each one.
+    let same = !item.stopped && !item.same.is_empty();
+    if same {
+        same_rows(app, item, &mut body);
+    }
     let mut foot = Rows::default();
-    let discuss = format!("C opens your own Claude Code session about {key} in a new tab of Herdr, with a brief of what Vision knows. The ticket stays as it is.");
+    let discuss = format!(
+        "C opens Claude Code in a new Herdr tab, with a brief about {key}. The ticket stays as it is."
+    );
     if item.stopped {
         body.para(
             3,
@@ -116,16 +135,27 @@ pub(super) fn flag(app: &App, _card: &NeedsCard, item: &FlagItem) -> Parts {
         let retry = if late {
             format!("r starts the step {step} again with a new limit.")
         } else if item.act {
-            format!("r runs the writes of the step {step} again. The step runs no turn, so no agent starts.")
+            format!("r runs the writes of the step {step} again. No agent starts.")
         } else if item.held {
-            format!("r runs the writes of the step {step} again. The turn of the step already gave a result that held, so no new turn starts.")
+            format!("r runs the writes of the step {step} again. Its turn already gave a result, so no agent starts.")
         } else if let Some(doc) = &item.check {
-            format!("r reads {doc} again. The step runs no turn, so no agent starts, and the same flag comes back unless {doc} changed.")
+            format!("r reads {doc} again. No agent starts, so the ticket stops again unless {doc} changed.")
         } else {
             format!("r starts the step {step} again with a new turn of {agent}. Its message says why the step stopped.")
         };
         body.para(3, &retry, TEXT, ink(T.dim));
+        let all = item.same.len() + 1;
+        let retry_all = format!("retry all {all}");
         let mut keys = vec![("r", "try the step again")];
+        if same {
+            body.para(
+                3,
+                &format!("R tries the step again for all {all} tickets, as r does for each one. Vision first makes sure that each one still waits for this reason."),
+                TEXT,
+                ink(T.dim),
+            );
+            keys.push(("R", retry_all.as_str()));
+        }
         if let Some(last) = &item.last {
             body.para(
                 3,
@@ -145,8 +175,9 @@ pub(super) fn flag(app: &App, _card: &NeedsCard, item: &FlagItem) -> Parts {
         keys.push(("x", "stop the ticket"));
         keys.push(DISCUSS);
         keys.push(("esc", "later"));
-        // `r` starts the step again, so a click on it arms first. `o` and `x` only open a card.
-        foot.keys_with(&keys, &[Key::Char('r')], app.armed_act());
+        // `r` and `R` start steps again, so a click on them arms first. `o` and `x` only open
+        // a card.
+        foot.keys_with(&keys, &[Key::Char('r'), Key::Char('R')], app.armed_act());
     }
     let title = if late {
         "the wait passed its limit, and Vision keeps watching"
@@ -159,6 +190,41 @@ pub(super) fn flag(app: &App, _card: &NeedsCard, item: &FlagItem) -> Parts {
         foot,
         ..Parts::default()
     }
+}
+
+/// The other tickets whose flag has the same reason, one row each: the key, then the title of
+/// the ticket, with its step when the step is not the step of the card.
+fn same_rows(app: &App, item: &FlagItem, body: &mut Rows) {
+    body.text(
+        3,
+        format!(
+            "The same reason stops {}:",
+            count(item.same.len(), "more ticket")
+        ),
+        ink(T.fg).bold(),
+    );
+    let width = item
+        .same
+        .iter()
+        .map(|p| p.ticket.chars().count())
+        .max()
+        .unwrap_or(0) as i32;
+    for peer in &item.same {
+        let title = app
+            .held_ticket(&peer.ticket)
+            .map(|h| app.title_of(h))
+            .unwrap_or("");
+        let about = match (peer.step == item.step, title.is_empty()) {
+            (true, _) => title.to_string(),
+            (false, true) => format!("at the step {}", peer.step),
+            (false, false) => format!("at the step {} · {title}", peer.step),
+        };
+        body.rows.push(vec![
+            (5, peer.ticket.clone(), ink(T.fg)),
+            (7 + width, about, ink(T.dim)),
+        ]);
+    }
+    body.blank();
 }
 
 pub(super) fn paused(_app: &App, _card: &NeedsCard, item: &FlagItem) -> Parts {

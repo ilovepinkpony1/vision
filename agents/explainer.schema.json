@@ -1,0 +1,21 @@
+{
+  "type": "object",
+  "required": ["explanations"],
+  "additionalProperties": false,
+  "properties": {
+    "explanations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["item", "headline", "what", "options"],
+        "additionalProperties": false,
+        "properties": {
+          "item": {"type": "string"},
+          "headline": {"type": "string"},
+          "what": {"type": "string"},
+          "options": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    }
+  }
+}

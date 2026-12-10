@@ -8,8 +8,8 @@
 //!   commit into a branch (409 on a conflict), pull requests, reviews, review comments with
 //!   their replies, conversation comments, requested reviewers, and workflow runs with jobs and
 //!   logs. Each comment and each review has a node id. The GraphQL calls give the review
-//!   threads with their state, resolve a thread, hide a comment, and tell which comments are
-//!   hidden. A run runs `ci.sh` of the commit in a temporary folder: its exit code is the
+//!   threads with their state, resolve a thread, hide a comment, tell which comments are
+//!   hidden, and compare a branch with its base. A run runs `ci.sh` of the commit in a temporary folder: its exit code is the
 //!   conclusion and its output is the log of its one job. Each attempt of a run shows `queued`
 //!   at its first read and `in_progress` at its second, and it has ended from its third read on,
 //!   as a real run takes its time.
@@ -567,6 +567,43 @@ impl World {
             .any(|item| item["node_id"] == node)
     }
 
+    /// The compare of a branch with a base branch, as `ref(qualifiedName:) { compare(headRef:) }`
+    /// gives it: `aheadBy` counts the commits of the base that the branch lacks, and the first
+    /// commit is the oldest of them, with its commit date.
+    fn compare_branches(&self, vars: &Value) -> Reply {
+        if text(vars, "owner") != OWNER || format!("{OWNER}/{}", text(vars, "name")) != REPO {
+            return Reply::json(200, json!({"data": {"repository": null}}));
+        }
+        let branch = text(vars, "branch")
+            .strip_prefix("refs/heads/")
+            .and_then(|b| self.branch_head(b));
+        let Some(branch) = branch else {
+            return Reply::json(200, json!({"data": {"repository": {"ref": null}}}));
+        };
+        let Some(base) = self.branch_head(text(vars, "base")) else {
+            return graphql_error(&format!(
+                "Could not resolve to a Ref with the name '{}'",
+                text(vars, "base")
+            ));
+        };
+        let range = format!("{branch}..{base}");
+        let (_, out) = git(&["rev-list", "--reverse", &range], &self.remote);
+        let lacking: Vec<&str> = out.lines().filter(|l| !l.is_empty()).collect();
+        let nodes: Vec<Value> = lacking
+            .first()
+            .map(|sha| {
+                let (_, date) = git(&["log", "-1", "--format=%cI", sha], &self.remote);
+                json!({"committedDate": date.trim()})
+            })
+            .into_iter()
+            .collect();
+        Reply::json(
+            200,
+            json!({"data": {"repository": {"ref": {"compare": {
+                "aheadBy": lacking.len(), "commits": {"nodes": nodes}}}}}}),
+        )
+    }
+
     fn graphql(&mut self, record: &Record) -> Reply {
         let body = body_of(record);
         let query = body.get("query").and_then(Value::as_str).unwrap_or("");
@@ -611,6 +648,9 @@ impl World {
                 200,
                 json!({"data": {"minimizeComment": {"minimizedComment": {"isMinimized": true, "minimizedReason": reason}}}}),
             );
+        }
+        if query.contains("compare(headRef:") {
+            return self.compare_branches(&vars);
         }
         if query.contains("reviewThreads") {
             if text(&vars, "owner") != OWNER || format!("{OWNER}/{}", text(&vars, "name")) != REPO {

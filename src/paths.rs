@@ -124,6 +124,17 @@ impl Paths {
         self.memory_dir().join("ARCHIVE.md")
     }
 
+    /// The wiki of the agents (section 17): a git repo that only the Librarian writes.
+    pub fn wiki_dir(&self) -> PathBuf {
+        self.home.join("wiki")
+    }
+
+    /// The notes that wait for the Librarian next to the journal, such as the vote of a skill of
+    /// the person. A note that the Librarian filed moves to `inbox/filed/`.
+    pub fn inbox_dir(&self) -> PathBuf {
+        self.home.join("inbox")
+    }
+
     /// The private adapters. They win over the adapters of the repo.
     pub fn adapters_dir(&self) -> PathBuf {
         self.home.join("adapters")
@@ -211,9 +222,10 @@ impl TurnPaths {
     }
 }
 
-/// The ticket keys of turns with no ticket: the Curator and the replays of `vision model eval`.
-/// `vision take` refuses them. The test ignores case, because a folder name on macOS does.
-pub const RESERVED_KEYS: [&str; 2] = ["curator", "eval"];
+/// The ticket keys of turns with no ticket: the Curator, the Librarian, the Explainer, and the
+/// replays of `vision model eval`. `vision take` refuses them. The test ignores case, because a
+/// folder name on macOS does.
+pub const RESERVED_KEYS: [&str; 4] = ["curator", "librarian", "explainer", "eval"];
 
 /// A ticket key that is safe as a folder name, such as `DEMO-12`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -239,7 +251,7 @@ impl TicketKey {
         &self.0
     }
 
-    /// True for `curator` and `eval`, the keys of turns with no ticket.
+    /// True for `curator`, `librarian`, and `eval`, the keys of turns with no ticket.
     pub fn is_reserved(&self) -> bool {
         RESERVED_KEYS
             .iter()
@@ -447,7 +459,16 @@ mod tests {
 
     #[test]
     fn reserved_keys_ignore_case() {
-        for key in ["curator", "eval", "CURATOR", "Eval"] {
+        for key in [
+            "curator",
+            "librarian",
+            "explainer",
+            "eval",
+            "CURATOR",
+            "Librarian",
+            "Explainer",
+            "Eval",
+        ] {
             assert!(TicketKey::parse(key).unwrap().is_reserved(), "{key}");
         }
         assert!(!TicketKey::parse("DEMO-12").unwrap().is_reserved());

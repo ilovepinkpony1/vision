@@ -435,6 +435,24 @@ fn each_folder_dialog_gets_down_and_then_enter_only_with_yes_selected() {
 }
 
 #[test]
+fn the_setup_of_claude_code_in_the_pane_ends_the_turn_at_once_as_logged_out() {
+    let (home, _state) = pane_home();
+    let scenario = home.scenario("unused", json!([[]]));
+    let mut request = home.request("DEMO-12", "scout", "refine", TurnKind::Reader, &scenario);
+    request.facts["fake"]["setup"] = json!(true);
+    request.facts["fake"]["pane"] = json!([{"message": result_object("Never.").to_string()}]);
+    let launched = home.launch(&request);
+    // The setup waits for a person, so the turn does not wait for the limit of the start.
+    let ended = home.wait_ended(&launched);
+    assert_eq!(ended.reason, Some(Reason::Error), "{ended:?}");
+    assert_eq!(
+        ended.detail.as_deref(),
+        Some("Claude Code is logged out: its setup screen waits in the pane. Run `claude` in a terminal and log in, then retry"),
+        "{ended:?}"
+    );
+}
+
+#[test]
 fn each_turn_removes_its_terminal_and_the_next_turn_finds_the_space_by_its_name() {
     let (home, state) = pane_home();
     let first = launch(

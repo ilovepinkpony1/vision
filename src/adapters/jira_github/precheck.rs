@@ -10,16 +10,22 @@
 //! - The lint: an offense counts only on a changed line, read as `path:line[:column]: message`.
 //!   A lint that exits with an error and names no offense in that form is broken: the job fails.
 //! - The specs: the changed spec files, and with `specs_map = "rails"` the spec file of each
-//!   changed file of `app/` and `lib/`. A spec that fails at the head and whose file the branch
-//!   did not change runs again in a worktree of the base commit. A spec that fails there too is
-//!   not ours: it passes, and the document names it.
+//!   changed file of `app/` and `lib/`. The examples that fail run again at the head one time,
+//!   only they. An example whose file has no failure in that second run is not stable: it
+//!   passes, and the document names it. A spec that still fails and whose file the branch did
+//!   not change runs again in a worktree of the base commit. A spec that fails there too is not
+//!   ours: it passes, and the document names it.
 //! - The migrations: each added file under a folder `db/<...migrate...>/` whose name starts with
 //!   its version runs the commands of `migrations`. Afterwards, each tracked file that they
 //!   changed goes back to the state of the branch.
 //! - The cap: `cap + cap_per_file x the checked files`, at most `cap_max`, for the lint, the
 //!   specs, and jest together. A lint that the cap stops fails as a hang; specs or jest that the
-//!   cap stops pass with a note, because CI is then their only run. The red specs on the base and
-//!   the migrations always run to their end, each command bounded by `cap` alone.
+//!   cap stops pass with a note, because CI is then their only run. The second run of the red
+//!   specs, the red specs on the base, and the migrations always run to their end, each command
+//!   bounded by `cap` alone.
+//! - The parts that passed: the call has `passed`, the checks of this job that passed at this
+//!   commit in an earlier run. The specs or jest with such a command do not run again. The lint
+//!   always runs.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -36,6 +42,7 @@ use super::jobs::{
 use super::proc::{self, How};
 use crate::adapter::JobEnv;
 use crate::adapters::JobSettings;
+use crate::util::ids::sha256_hex;
 use crate::util::regex::Regex;
 
 /// The keys of the table of the job in adapter.toml.
@@ -66,6 +73,8 @@ pub const DOC: &str = "precheck.md";
 const OUTPUT_KEEP: usize = 6000;
 /// The offenses that the document lists.
 const OFFENSES_SHOWN: usize = 50;
+/// The most characters of the command of a check: the executor keeps this many.
+const COMMAND_KEEP: usize = 500;
 
 fn check_settings(table: &Map<String, Value>) -> Vec<String> {
     match Precheck::parse(table) {
@@ -354,10 +363,11 @@ impl Precheck {
     }
 
     /// The time limit of the job when its table has none: the cap of the lint, the specs, and
-    /// jest, and room for the worktree of the base with its canary, the red specs on the base,
-    /// and the three commands of one migration, each one bounded by `cap`.
+    /// jest, and room for the second run of the red specs, the worktree of the base with its
+    /// canary, the red specs on the base, and the three commands of one migration, each one
+    /// bounded by `cap`.
     pub fn default_timeout(&self) -> u64 {
-        self.cap_max.saturating_add(self.cap.saturating_mul(6))
+        self.cap_max.saturating_add(self.cap.saturating_mul(7))
     }
 
     /// The cap of the lint, the specs, and jest for this many checked files.
@@ -667,12 +677,14 @@ impl Report {
             clean(command, 300),
             ran.word()
         ));
+        // A command that its time limit stopped keeps its cause also when it holds: it did not
+        // run to its end, so a later run at the same commit runs it again.
         self.checks.push(json!({
             "kind": kind,
             "result": if holds { "pass" } else { "fail" },
-            "command": clean(command, 500),
+            "command": stored(command),
             "seconds": ran.seconds,
-            "cause": if holds { "" } else { cause },
+            "cause": if holds && !ran.timed_out { "" } else { cause },
         }));
         if !holds || ran.timed_out {
             self.outputs.push(format!(
@@ -681,6 +693,28 @@ impl Report {
             ));
         }
     }
+}
+
+/// The command of a check, as the ledger keeps it: at most `COMMAND_KEEP` characters. A longer
+/// command is cut, and then it ends with a part of the SHA-256 of its full text. Two long
+/// commands with the same start are thus different texts, so the job can compare this text
+/// with the parts that passed at this commit in an earlier run.
+fn stored(command: &str) -> String {
+    let full = clean(command, usize::MAX);
+    if full.chars().count() <= COMMAND_KEEP {
+        return full;
+    }
+    let start: String = full.chars().take(COMMAND_KEEP - 40).collect();
+    let digest = sha256_hex(full.as_bytes());
+    format!("{start} [cut, sha256 {}]", &digest[..16])
+}
+
+/// The line of the document for a part that passed at this commit in an earlier run.
+fn not_again(label: &str, command: &str) -> String {
+    format!(
+        "- {label}: `{}`: not run again, because it passed at this commit in an earlier run",
+        clean(command, 300)
+    )
 }
 
 /// The paths of the clone as a lint can print them: as given, and with its links followed.
@@ -736,6 +770,26 @@ pub fn precheck(config: &Config, call: &Map<String, Value>) -> Res<Value> {
             ))
         }
     };
+    // The parts that passed at this commit in an earlier run of the job, by their kind and their
+    // command: the executor gives them as `passed`. The specs and jest do not run again then.
+    // The command names the files of the part, so a part with different files runs. The lint
+    // always runs: it is short, and its result is also a result of the changed lines.
+    let earlier: BTreeSet<(String, String)> = call
+        .get("passed")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    Some((
+                        row.get("kind")?.as_str()?.to_string(),
+                        row.get("command")?.as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let passed_before =
+        |kind: &str, command: &str| earlier.contains(&(kind.to_string(), stored(command)));
     let (clone, base, head) = need_commits(call, what)?;
     let at = Git::new(&["rev-parse", "HEAD"], Some(&clone)).text()?;
     if at != head {
@@ -824,7 +878,7 @@ pub fn precheck(config: &Config, call: &Map<String, Value>) -> Res<Value> {
     let total = pre.cap_for(checked.len());
     let mut report = Report::default();
     report.notes.push(format!(
-        "The cap of the lint, the specs, and jest: {} = cap {} + cap_per_file {} x {} checked file(s), at most cap_max {}. The red specs on the base and the migrations are bounded by cap alone.",
+        "The cap of the lint, the specs, and jest: {} = cap {} + cap_per_file {} x {} checked file(s), at most cap_max {}. The second run of the red specs, the red specs on the base, and the migrations are bounded by cap alone.",
         shown(total),
         shown(pre.cap),
         shown(pre.cap_per_file),
@@ -920,17 +974,21 @@ pub fn precheck(config: &Config, call: &Map<String, Value>) -> Res<Value> {
 
     // The specs.
     let mut red: Vec<String> = Vec::new();
+    // The place of the check of the first run that failed, for its cause.
+    let mut red_check: Option<usize> = None;
     if let Some(specs) = &pre.specs {
+        let command = fill(specs, &spec_files, &base, "");
         if spec_files.is_empty() {
             report
                 .ran
                 .push("- specs: not run, because no changed file has a spec file".into());
+        } else if passed_before("precheck-specs", &command) {
+            report.ran.push(not_again("specs", &command));
         } else if hung || left().is_zero() {
             report
                 .unfinished
                 .push("the specs did not run: the cap was spent. CI is their only run".into());
         } else {
-            let command = fill(specs, &spec_files, &base, "");
             let ran = sh(specs, &command, &clone, left(), &[])?;
             if ran.timed_out {
                 report.command("precheck-specs", "specs", &command, &ran, true, "infra");
@@ -943,6 +1001,7 @@ pub fn precheck(config: &Config, call: &Map<String, Value>) -> Res<Value> {
             } else {
                 red = red_specs(&ran.output());
                 report.command("precheck-specs", "specs", &command, &ran, false, "code");
+                red_check = Some(report.checks.len() - 1);
                 if red.is_empty() {
                     let tail = last_lines(&ran.stderr, 10);
                     report.problems.push(format!(
@@ -956,17 +1015,19 @@ pub fn precheck(config: &Config, call: &Map<String, Value>) -> Res<Value> {
 
     // jest.
     if let Some(jest) = &pre.jest {
+        let command = fill(&jest.run, &jest_files, &base, "");
         if jest_files.is_empty() {
             report.ran.push(format!(
                 "- jest: `{}`: not run, because no changed file matches its globs",
                 clean(&jest.run, 300)
             ));
+        } else if passed_before("precheck-jest", &command) {
+            report.ran.push(not_again("jest", &command));
         } else if hung || left().is_zero() {
             report
                 .unfinished
                 .push("jest did not run: the cap was spent. CI is its only run".into());
         } else {
-            let command = fill(&jest.run, &jest_files, &base, "");
             let ran = sh(&jest.run, &command, &clone, left(), &[])?;
             if ran.timed_out {
                 report.command("precheck-jest", "jest", &command, &ran, true, "infra");
@@ -987,6 +1048,66 @@ pub fn precheck(config: &Config, call: &Map<String, Value>) -> Res<Value> {
                     report
                         .problems
                         .push("jest failed on the changed files".into());
+                }
+            }
+        }
+    }
+
+    // The red specs run again at the head one time, only they. A run of many files on a busy
+    // machine can fail an example that passes alone. Such an example is not stable: it does not
+    // fail the precheck, the document names it, and CI runs it again. An example stays red when
+    // an example of its file fails in the second run too.
+    if !red.is_empty() {
+        let specs = pre.specs.clone().unwrap_or_default();
+        let command = fill(&specs, &red, &base, "");
+        let ran = sh(&specs, &command, &clone, cap, &[])?;
+        report.command(
+            "precheck-specs",
+            "the red specs again at the head",
+            &command,
+            &ran,
+            ran.passed(),
+            if ran.timed_out { "infra" } else { "code" },
+        );
+        let still: Vec<String> = if ran.passed() {
+            Vec::new()
+        } else {
+            red_specs(&ran.output())
+        };
+        let red_files: BTreeSet<&str> = still.iter().map(|id| spec_file(id)).collect();
+        let (stays, passes): (Vec<String>, Vec<String>) = red
+            .iter()
+            .cloned()
+            .partition(|id| red_files.contains(spec_file(id)));
+        if ran.timed_out {
+            report.notes.push(format!(
+                "the second run of the red specs did not end within cap ({}), so each one stays red",
+                shown(pre.cap)
+            ));
+        } else if !ran.passed() && stays.is_empty() {
+            // A second run that fails and names none of the red files proves nothing.
+            report.notes.push(
+                "the second run of the red specs failed and named no example of their files, so each one stays red"
+                    .into(),
+            );
+        } else {
+            for id in &passes {
+                report.specs.push(format!(
+                    "- {id}: red in the first run, and green in a second run alone, so it is not stable: it passes"
+                ));
+            }
+            if !passes.is_empty() {
+                report.notes.push(format!(
+                    "{} spec(s) failed in the first run and passed in a second run alone: {}. CI runs them again",
+                    passes.len(),
+                    passes.join(", ")
+                ));
+            }
+            red = stays;
+            if red.is_empty() {
+                // The first run failed for no reason of the code.
+                if let Some(check) = red_check.and_then(|at| report.checks.get_mut(at)) {
+                    check["cause"] = json!("flaky");
                 }
             }
         }
@@ -1307,7 +1428,7 @@ cap_max = "20m"
         assert_eq!((pre.cap, pre.cap_per_file, pre.cap_max), (300, 10, 1200));
         assert_eq!(pre.cap_for(3), 330);
         assert_eq!(pre.cap_for(1000), 1200, "at most cap_max");
-        assert_eq!(pre.default_timeout(), 1200 + 6 * 300);
+        assert_eq!(pre.default_timeout(), 1200 + 7 * 300);
         assert_eq!(Precheck::parse(&Map::new()).unwrap(), Precheck::default());
         let err = Precheck::parse(&table(
             r#"

@@ -257,6 +257,7 @@ mod tests {
             before: Vec::new(),
             start: Vec::new(),
             when: Vec::new(),
+            moved: None,
         }
     }
 

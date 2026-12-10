@@ -19,6 +19,7 @@ use std::process::Command;
 use anyhow::{bail, Context, Result};
 
 use super::needs::{FlagItem, NeedItem, PlanItem, QuestionSet, WriteItem};
+use crate::config::Config;
 use crate::ctx::Ctx;
 use crate::executor::commit_arg;
 use crate::ledger::notices::NoticeRow;
@@ -57,8 +58,23 @@ pub fn command(ctx: &Ctx, key: &TicketKey, herdr_only: bool) -> Result<()> {
         );
     }
     let session = prepare(ctx, key)?;
-    let shell = shell();
     let start = start_line(&config.discuss.command, &session.message);
+    let what = format!("Your session about {key}");
+    launch(config, (key.as_str(), TAB), &what, &session, &start)
+}
+
+/// Starts the line `start` of a session of the person in the shell of the person. With
+/// `[herdr] enabled`, it opens in a new tab `<name> <tab>` of the space of the turns, and the
+/// shell stays in the tab after the session ends. Else it replaces this process in this
+/// terminal. `what` names the session for the person, such as "Your session about DEMO-12".
+pub(super) fn launch(
+    config: &Config,
+    (name, tab): (&str, &str),
+    what: &str,
+    session: &Session,
+    start: &str,
+) -> Result<()> {
+    let shell = shell();
     let brief = tilde_display(&session.brief);
     if config.herdr.enabled {
         // The shell stays in the tab after the session, as after a command that the person
@@ -66,22 +82,22 @@ pub fn command(ctx: &Ctx, key: &TicketKey, herdr_only: bool) -> Result<()> {
         let line = format!("{start}; exec {} -l", shell_quote(&shell));
         let argv = [shell, "-lic".to_string(), line];
         let plan = PanePlan::of(&config.herdr);
-        let pane = pane::open_tab(&plan, key.as_str(), TAB, &session.workdir, &argv)?;
+        let pane = pane::open_tab(&plan, name, tab, &session.workdir, &argv)?;
         println!(
-            "Your session about {key} opens in the tab `{}` of the Herdr space {}. Its brief is {brief}.",
-            pane::tab_label(key.as_str(), TAB),
+            "{what} opens in the tab `{}` of the Herdr space {}. Its brief is {brief}.",
+            pane::tab_label(name, tab),
             pane.session
         );
         return Ok(());
     }
     println!(
-        "Your session about {key} starts in {}. Its brief is {brief}.",
+        "{what} starts in {}. Its brief is {brief}.",
         tilde_display(&session.workdir)
     );
     std::io::stdout().flush()?;
     let err = Command::new(&shell)
         .arg("-lic")
-        .arg(&start)
+        .arg(start)
         .current_dir(&session.workdir)
         .exec();
     bail!("could not start the shell {shell}: {err}")
@@ -157,7 +173,7 @@ pub fn prepare(ctx: &Ctx, key: &TicketKey) -> Result<Session> {
 
 /// The documents of the folder of the ticket: each file, by name. The folders of the turns
 /// and of the briefs, and the hidden entries, stay out.
-fn documents(dir: &Path) -> Vec<String> {
+pub(super) fn documents(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -229,23 +245,14 @@ pub fn brief(f: &Facts) -> String {
     }
     ticket_text(&mut out, f);
     let _ = writeln!(out, "## The last events, newest last\n");
-    let shown = &f.events[f.events.len().saturating_sub(EVENTS)..];
-    if shown.is_empty() {
-        let _ = writeln!(out, "{key} has no history yet.\n");
-    } else {
-        let _ = writeln!(out, "```");
-        for e in shown {
-            let _ = writeln!(out, "{}  {:<9}  {}", e.at, e.source, e.text);
-        }
-        let _ = writeln!(out, "```\n");
-    }
+    events_text(&mut out, key, f.events, EVENTS);
     turns_text(&mut out, f);
     more_text(&mut out, f);
     rules_text(&mut out, f);
     out
 }
 
-fn item_text(out: &mut String, item: &NeedItem) {
+pub(super) fn item_text(out: &mut String, item: &NeedItem) {
     match item {
         NeedItem::Questions(set) => questions_text(out, set),
         NeedItem::Plan(plan) => plan_text(out, plan),
@@ -527,12 +534,27 @@ fn ticket_text(out: &mut String, f: &Facts) {
     out.push('\n');
 }
 
-fn turns_text(out: &mut String, f: &Facts) {
-    let _ = writeln!(out, "## The last turns, newest last\n");
-    let shown = &f.turns[f.turns.len().saturating_sub(TURNS)..];
+/// The last `n` lines of the timeline of the ticket `key` in a block of code, newest last.
+pub(super) fn events_text(out: &mut String, key: &str, events: &[LogEntry], n: usize) {
+    let shown = &events[events.len().saturating_sub(n)..];
     if shown.is_empty() {
-        let _ = writeln!(out, "{} has no turn yet.\n", f.key);
+        let _ = writeln!(out, "{key} has no history yet.\n");
         return;
+    }
+    let _ = writeln!(out, "```");
+    for e in shown {
+        let _ = writeln!(out, "{}  {:<9}  {}", e.at, e.source, e.text);
+    }
+    let _ = writeln!(out, "```\n");
+}
+
+/// The last `n` turns of the ticket `key`, newest last, one line each. False when the ticket
+/// has no turn yet.
+pub(super) fn turn_lines(out: &mut String, key: &str, turns: &[TurnRow], n: usize) -> bool {
+    let shown = &turns[turns.len().saturating_sub(n)..];
+    if shown.is_empty() {
+        let _ = writeln!(out, "{key} has no turn yet.\n");
+        return false;
     }
     for t in shown {
         let agent = t.agent.as_deref().unwrap_or("an agent");
@@ -553,11 +575,18 @@ fn turns_text(out: &mut String, f: &Facts) {
             .unwrap_or_default();
         let _ = writeln!(out, "- {}: {agent}{step}{status}{session}", t.id);
     }
-    let _ = writeln!(
-        out,
-        "\nThe folder of each turn is {}/turns/<turn id>/. Its stream.jsonl holds what the agent said and did, and its result.json holds its result.\n",
-        f.dir.display()
-    );
+    true
+}
+
+fn turns_text(out: &mut String, f: &Facts) {
+    let _ = writeln!(out, "## The last turns, newest last\n");
+    if turn_lines(out, f.key, f.turns, TURNS) {
+        let _ = writeln!(
+            out,
+            "\nThe folder of each turn is {}/turns/<turn id>/. Its stream.jsonl holds what the agent said and did, and its result.json holds its result.\n",
+            f.dir.display()
+        );
+    }
 }
 
 fn more_text(out: &mut String, f: &Facts) {

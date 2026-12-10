@@ -179,7 +179,7 @@ impl StatusView {
     /// Reads the heartbeat, the snapshot, the configuration, and the ledger.
     pub fn read(ctx: &Ctx) -> Result<StatusView> {
         ctx.require_setup()?;
-        let config = ctx.config()?;
+        ctx.config()?;
         let ledger = ctx.ledger()?;
         // A damaged runtime file is a warning: the next tick writes it again.
         let last = read_heartbeat(&ctx.paths).unwrap_or_else(|e| {
@@ -202,7 +202,7 @@ impl StatusView {
             home: ctx.paths.home().display().to_string(),
             off: ctx.paths.off().exists(),
             tick,
-            limits: LimitsView::new(&config.limits, ledger.latest_limits()?),
+            limits: LimitsView::new(ledger.latest_limits()?),
             needs,
             tickets,
             running: crate::running::read(&ctx.paths),
@@ -327,22 +327,12 @@ pub fn read_heartbeat(paths: &Paths) -> Result<Option<OffsetDateTime>> {
     Ok(Some(at))
 }
 
+/// The newest reading of one subscription window. Vision starts turns at any reading: only
+/// Claude refuses a turn when a window is full.
 fn limit_line(name: &str, view: &LimitView) -> String {
-    let stop = percent(view.stop_at);
     match &view.reading {
-        None => format!("{name}  no reading yet; new turns stop at {stop}"),
-        Some(reading) => {
-            let above = if reading.part >= view.stop_at {
-                ", so no new turn starts"
-            } else {
-                ""
-            };
-            format!(
-                "{name}  {} at {}; new turns stop at {stop}{above}",
-                percent(reading.part),
-                reading.at
-            )
-        }
+        None => format!("{name}  no reading yet"),
+        Some(reading) => format!("{name}  {} at {}", percent(reading.part), reading.at),
     }
 }
 
@@ -468,22 +458,17 @@ mod tests {
     }
 
     #[test]
-    fn a_limit_line_says_when_new_turns_stop() {
-        let mut view = LimitView {
-            stop_at: 0.6,
-            reading: None,
-        };
-        assert_eq!(
-            limit_line("five-hour", &view),
-            "five-hour  no reading yet; new turns stop at 60%"
-        );
+    fn a_limit_line_shows_the_newest_reading() {
+        let mut view = LimitView { reading: None };
+        assert_eq!(limit_line("five-hour", &view), "five-hour  no reading yet");
         view.reading = Some(LimitReading {
-            part: 0.75,
+            part: 1.0,
             at: "2026-11-16T14:30:00Z".into(),
             turn: "t".into(),
         });
-        assert!(limit_line("five-hour", &view).ends_with(
-            "75% at 2026-11-16T14:30:00Z; new turns stop at 60%, so no new turn starts"
-        ));
+        assert_eq!(
+            limit_line("five-hour", &view),
+            "five-hour  100% at 2026-11-16T14:30:00Z"
+        );
     }
 }

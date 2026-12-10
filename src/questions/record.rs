@@ -1,15 +1,19 @@
-//! The decision file of an answer, and the uses of the principles.
+//! The decision file of an answer of the person, and the uses of the principles.
 //!
 //! A row first gets the state `recording` with its answer. The decision file is then written
 //! through the memory store, and the row gets its id and the state `answered`. When a process
 //! dies between the two, a later tick finds the row in `recording`, finds the decision file
 //! that the first try wrote (or writes it), and ends the recording, so that an answer never
 //! gets two decision files.
+//!
+//! An answer that the Judge gives alone is a decision of an agent, so it gets no file in the
+//! memory of the person (section 8.4). The journal entry of the asking turn shows it, and the
+//! Librarian files it into the wiki (section 17).
 
 use ::time::OffsetDateTime;
 use anyhow::{Context, Result};
 
-use super::{Agents, Answer, Question};
+use super::{Agents, Answer, Question, JUDGE};
 use crate::ctx::Ctx;
 use crate::ledger::questions::STATE_RECORDING;
 use crate::ledger::Ledger;
@@ -22,64 +26,30 @@ use crate::util::time;
 /// Seconds after which a tick takes over a recording that a different process started.
 pub const RECORDING_GRACE_SECS: i64 = 120;
 
-/// The new decision of the answer of a row.
-pub(crate) fn new_decision(
-    memory: &Memory,
-    question: &Question,
-    answer: &Answer,
-) -> Result<NewDecision> {
-    let (by, basis) = if answer.by_judge() {
-        let basis = match question.row.basis.as_deref() {
-            Some("decision") => Basis::Decision,
-            Some("principle") => Basis::Principle,
-            _ => Basis::Inference,
-        };
-        (Writer::Judge, basis)
-    } else {
-        (Writer::person(&answer.by)?, Basis::Answer)
-    };
-    let mut why = answer.why.trim().to_string();
-    let mut sources = Vec::new();
-    if answer.by_judge() {
-        let mut other = Vec::new();
-        for source in question.sources() {
-            match MemoryId::parse(&source) {
-                Ok(id) if memory.exists(&id.to_string()) => {
-                    if !sources.contains(&id) {
-                        sources.push(id);
-                    }
-                }
-                _ => other.push(source.trim().to_string()),
-            }
-        }
-        other.retain(|s| !s.is_empty());
-        if !other.is_empty() {
-            why = format!("{why}\n\nOther evidence: {}", other.join(", "))
-                .trim()
-                .to_string();
-        }
-    }
+/// The new decision of an answer of the person to the card of a row. An answer of the Judge
+/// has none.
+pub(crate) fn new_decision(question: &Question, answer: &Answer) -> Result<NewDecision> {
     Ok(NewDecision {
         at: None,
-        by,
-        basis,
+        by: Writer::person(&answer.by)?,
+        basis: Basis::Answer,
         ticket: Some(question.row.ticket.clone()),
         step: (!question.step.is_empty()).then(|| question.step.clone()),
         asked_by: Some(question.agent.clone()),
         kind: question.card.memory_kind(),
         area: question.card.area.clone(),
-        sources,
+        sources: Vec::new(),
         question: question.card.text.trim().to_string(),
         choices: question.card.labels(),
         answer: answer.text.clone(),
-        why,
+        why: answer.why.trim().to_string(),
         applies_when: answer.when.trim().to_string(),
     })
 }
 
 /// A decision file that an earlier try wrote for this answer: the same writer, ticket, step,
 /// asking agent, question, and answer.
-fn earlier_decision(memory: &Memory, new: &NewDecision) -> Result<Option<DecisionId>> {
+pub(crate) fn earlier_decision(memory: &Memory, new: &NewDecision) -> Result<Option<DecisionId>> {
     let filter = Filter {
         only: Some(FileType::Decision),
         writer: Some(new.by.name().to_string()),
@@ -104,8 +74,9 @@ fn earlier_decision(memory: &Memory, new: &NewDecision) -> Result<Option<Decisio
     Ok(found)
 }
 
-/// Writes the decision file of a row in `recording` and ends the recording. With
-/// `look_first`, it first looks for the file of an earlier try. Gives the decision id.
+/// Writes the decision file of an answer of the person to a row in `recording`, and ends the
+/// recording. With `look_first`, it first looks for the file of an earlier try. Gives the
+/// decision id.
 pub(crate) fn record(
     ctx: &Ctx,
     ledger: &Ledger,
@@ -114,7 +85,7 @@ pub(crate) fn record(
     answer: &Answer,
     look_first: bool,
 ) -> Result<DecisionId> {
-    let new = new_decision(memory, question, answer)?;
+    let new = new_decision(question, answer)?;
     let earlier = if look_first {
         earlier_decision(memory, &new)?
     } else {
@@ -133,9 +104,21 @@ pub(crate) fn record(
             id
         }
     };
-    ledger.finish_recording(&question.row.id, &id.to_string())?;
+    ledger.finish_recording(&question.row.id, Some(&id.to_string()))?;
     ctx.log(&answered_line(&question.row.id, &answer.by, id));
     Ok(id)
+}
+
+/// Ends the recording of an answer that the Judge gave alone. It writes no decision file: the
+/// answer is a decision of an agent, and the Librarian files it into the wiki.
+pub(crate) fn finish_judged(ctx: &Ctx, ledger: &Ledger, question: &Question) -> Result<()> {
+    if ledger.finish_recording(&question.row.id, None)? {
+        ctx.log(&format!(
+            "questions: {} answered by {JUDGE}, a decision of an agent for the wiki",
+            question.row.id
+        ));
+    }
+    Ok(())
 }
 
 /// The line of the log of an answer whose record ended with its decision file.
@@ -169,6 +152,10 @@ pub(crate) fn recover(
             ));
             continue;
         };
+        if answer.by_judge() {
+            finish_judged(ctx, ledger, &question)?;
+            continue;
+        }
         if let Err(e) = record(ctx, ledger, memory, &question, &answer, true) {
             failed += 1;
             ctx.log(&format!("questions: {e:#}"));

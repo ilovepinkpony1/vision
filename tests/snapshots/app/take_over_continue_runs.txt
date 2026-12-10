@@ -18,9 +18,9 @@
  TEAM        │  ▸ build            stopped here                                                 │           -
  ✓ scout     │    review                                                                        │
  ● builder   │    open-pr                                                                       │
- · reviewer  │    ci                                                                            │━━ 31% of 60
+ · reviewer  │    ci                                                                            │━━       31%
  · tester    │    fix-ci                                                                        │t 18:00
- · shepherd  │    ready                                                                         │━━ 71% of 85
+ · shepherd  │    ready                                                                         │━━       71%
  · judge     │    comments                                                                      │
  · curator   │                                                              ▼ 2 more · ↑↓ pick  │
              │  ⠇ continue DEMO-12 at the step build                                            │ pass 1s ago

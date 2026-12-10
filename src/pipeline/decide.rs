@@ -44,10 +44,20 @@ pub enum OpFact {
 /// A rule of the turn module that refuses a new turn now.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Refused {
-    /// A subscription window: the flag `waits-for-limit`, which clears by itself.
-    Limit(String),
-    /// Any other rule, such as a budget: the flag `needs-you`.
+    /// A rule such as a budget: the flag `needs-you`.
     Other(String),
+}
+
+/// An entry of `after` whose operation failed on a merge that an agent can do (an answer with
+/// `conflict`), at the commit of now, and after the last turn of the visit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Merge {
+    /// The label of the entry, such as `git.push`.
+    pub entry: String,
+    /// The detail of the failed operation.
+    pub detail: String,
+    /// The documents of its answer in the ticket folder, such as `push-merge.md`.
+    pub documents: Vec<String>,
 }
 
 /// Which list of entries an operation belongs to.
@@ -78,6 +88,9 @@ pub enum KindFacts {
         converge: Option<String>,
         /// The entries of `after`, in order, with their label.
         after: Vec<(String, OpFact)>,
+        /// An entry of `after` that failed after the last turn on commits that the agent must
+        /// merge first, such as a push by hand that the remote holds and the clone lacks.
+        merge: Option<Merge>,
         /// The session and the message of the first turn of the visit.
         resume: Option<String>,
         message: Option<String>,
@@ -138,6 +151,10 @@ pub struct Facts {
     /// A turn step with `on`: the step of `on` for the findings of its held turn. It wins over
     /// `next`.
     pub branch: Option<Branch>,
+    /// `moved` of a turn step or an act step when a verb of `after` or `run` failed because the
+    /// branch of its push moved: its step, and the way of the move, such as `moved deploy.fix`.
+    /// It wins over the flag of the failed verb.
+    pub moved: Option<Branch>,
     pub flags: Vec<String>,
     /// A turn of the ticket runs, such as a work turn or a Judge turn.
     pub running: bool,
@@ -192,7 +209,7 @@ pub fn findings_branch(on: &BTreeMap<String, String>, kept: usize) -> Option<Bra
 pub enum Next {
     /// Nothing now. The text says why, for the log.
     Nothing(String),
-    /// Clear the flag `waits-for-limit`: the limit allows a turn again.
+    /// Clear the flag `waits-for-limit` that an older Vision set at a full window.
     ClearLimit,
     /// Set a flag with its reason.
     Flag { flag: &'static str, reason: String },
@@ -214,6 +231,9 @@ pub enum Next {
     },
     /// Serve the read verbs of a turn that ended with requests, then resume its session.
     Serve { turn: String, session: String },
+    /// Resume the session of the last turn, so that its agent merges what an entry of `after`
+    /// found, such as the commits of a push by hand. Its documents go to the visit.
+    Merge { session: String, merge: Merge },
     /// Request the entry `index` of `after`, `start`, or `run` through the executor.
     Request { list: List, index: usize },
     /// Run the job of a job step.
@@ -260,11 +280,10 @@ pub fn decide(facts: &Facts) -> Next {
             return Next::Nothing(format!("nothing starts, because {why}"));
         }
     }
+    // An older Vision set this flag when a subscription window was full. Vision has no limit of
+    // its own now, so the tick clears the flag.
     if facts.flags.iter().any(|f| f == WAITS_FOR_LIMIT) {
-        return match &facts.refusal {
-            Some(Refused::Limit(text)) => Next::Nothing(format!("it waits for the limit: {text}")),
-            _ => Next::ClearLimit,
-        };
+        return Next::ClearLimit;
     }
     if let Some(other) = facts.flags.first() {
         return Next::Nothing(format!("nothing starts, because of the flag {other}"));
@@ -280,6 +299,7 @@ pub fn decide(facts: &Facts) -> Next {
             route,
             converge,
             after,
+            merge,
             resume,
             message,
         } => match last {
@@ -305,6 +325,7 @@ pub fn decide(facts: &Facts) -> Next {
                 route.as_deref(),
                 converge.as_deref(),
                 after,
+                merge.as_ref(),
             ),
         },
         KindFacts::Job {
@@ -431,6 +452,7 @@ pub fn decide(facts: &Facts) -> Next {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn turn_next(
     facts: &Facts,
     turn: &LastTurn,
@@ -439,6 +461,7 @@ fn turn_next(
     route: Option<&str>,
     converge: Option<&str>,
     after: &[(String, OpFact)],
+    merge: Option<&Merge>,
 ) -> Next {
     match turn.status {
         TurnStatus::Running => Next::Nothing(format!("the turn {} runs", turn.id)),
@@ -486,7 +509,27 @@ fn turn_next(
             }
             Some("result") => match turn.end_fact.as_deref() {
                 None => Next::Nothing(format!("the end facts of {} are tested", turn.id)),
-                Some("held") => after_next(facts, List::After, after),
+                // The agent of the turn merges what the entry found, such as the commits of a
+                // push by hand, and then the entries run again at the new commit. A merge that
+                // fails again after that turn is not new, so it flags the ticket.
+                Some("held") => match merge {
+                    Some(merge) => {
+                        if let Some(refused) = refusal_flag(&facts.refusal) {
+                            return refused;
+                        }
+                        match &turn.session {
+                            Some(session) => Next::Merge {
+                                session: session.clone(),
+                                merge: merge.clone(),
+                            },
+                            None => flag(format!(
+                                "{} failed, and the turn {} has no session to resume for the merge: {}",
+                                merge.entry, turn.id, merge.detail
+                            )),
+                        }
+                    }
+                    None => after_next(facts, List::After, after),
+                },
                 Some(failed) => {
                     let fact = failed.strip_prefix("failed:").unwrap_or(failed);
                     let found = failure.unwrap_or("");
@@ -589,15 +632,32 @@ pub fn resume_message(fact: &str, found: &str) -> String {
     )
 }
 
+/// The message of the resume after an entry of `after` failed on a merge for the agent, such
+/// as a push that the remote refused because of a push by hand.
+pub fn merge_message(merge: &Merge) -> String {
+    let read = if merge.documents.is_empty() {
+        String::new()
+    } else {
+        let shown: Vec<String> = merge
+            .documents
+            .iter()
+            .map(|d| format!(".vision/{d}"))
+            .collect();
+        format!(
+            " Read {}: it names what to merge and how.",
+            shown.join(", ")
+        )
+    };
+    format!(
+        "Your turn held its end facts, but {} failed after it: {}.{read} Merge it into the branch, resolve each conflict, run the checks of the files that the merge touches, and commit the merge. Do not push, rebase, reset, or force: Vision runs {} again after this turn. Then end the turn with the kind result again, with each document of the step.",
+        merge.entry, merge.detail, merge.entry
+    )
+}
+
 fn refusal_flag(refusal: &Option<Refused>) -> Option<Next> {
-    match refusal {
-        None => None,
-        Some(Refused::Limit(text)) => Some(Next::Flag {
-            flag: WAITS_FOR_LIMIT,
-            reason: text.clone(),
-        }),
-        Some(Refused::Other(text)) => Some(flag(text.clone())),
-    }
+    refusal
+        .as_ref()
+        .map(|Refused::Other(text)| flag(text.clone()))
 }
 
 fn move_next(facts: &Facts) -> Next {
@@ -620,6 +680,13 @@ fn move_next(facts: &Facts) -> Next {
 }
 
 fn after_next(facts: &Facts, list: List, entries: &[(String, OpFact)]) -> Next {
+    // A verb whose branch moved has no work left to retry: the step of `moved` starts it again.
+    if let Some(moved) = &facts.moved {
+        return Next::Move {
+            to: moved.to.clone(),
+            how: moved.how.clone(),
+        };
+    }
     ops_next(list, entries).unwrap_or_else(|| move_next(facts))
 }
 
@@ -920,11 +987,13 @@ mod tests {
                 route: None,
                 converge: None,
                 after,
+                merge: None,
                 resume: None,
                 message: None,
             },
             next: Some("review".into()),
             branch: None,
+            moved: None,
             flags: Vec::new(),
             running: false,
             open_cards: 0,
@@ -978,25 +1047,16 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_for_a_limit_waits_and_each_other_refusal_needs_you() {
+    fn a_refusal_needs_you() {
         let mut facts = turn_facts(None, Vec::new());
-        facts.refusal = Some(Refused::Limit("refused by limits.five_hour".into()));
-        assert!(is_flag(
-            &decide(&facts),
-            WAITS_FOR_LIMIT,
-            "limits.five_hour"
-        ));
         facts.refusal = Some(Refused::Other("refused by budget.ticket".into()));
         assert!(is_flag(&decide(&facts), NEEDS_YOU, "budget.ticket"));
     }
 
     #[test]
-    fn the_limit_flag_clears_when_the_limit_allows_a_turn() {
+    fn the_flag_of_an_older_limit_clears_at_once() {
         let mut facts = turn_facts(None, Vec::new());
         facts.flags = vec![WAITS_FOR_LIMIT.into()];
-        facts.refusal = Some(Refused::Limit("still at 70%".into()));
-        assert!(matches!(decide(&facts), Next::Nothing(t) if t.contains("still at 70%")));
-        facts.refusal = None;
         assert_eq!(decide(&facts), Next::ClearLimit);
         facts.refusal = Some(Refused::Other("refused by budget.week".into()));
         assert_eq!(
@@ -1042,9 +1102,9 @@ mod tests {
                 session: "s-1".into()
             }
         );
-        let mut limited = facts.clone();
-        limited.refusal = Some(Refused::Limit("x".into()));
-        assert!(is_flag(&decide(&limited), WAITS_FOR_LIMIT, "x"));
+        let mut refused = facts.clone();
+        refused.refusal = Some(Refused::Other("x".into()));
+        assert!(is_flag(&decide(&refused), NEEDS_YOU, "x"));
     }
 
     #[test]
@@ -1881,6 +1941,50 @@ kind = "end"
     }
 
     #[test]
+    fn a_verb_whose_branch_moved_moves_the_ticket_to_the_moved_step_and_no_flag_is_set() {
+        let moved = || {
+            Some(Branch {
+                to: "deployed".into(),
+                how: "moved deploy.fix".into(),
+                detail: None,
+            })
+        };
+        let to_deployed = Next::Move {
+            to: "deployed".into(),
+            how: "moved deploy.fix".into(),
+        };
+        // An act step: the failed verb of `run` moves the ticket.
+        let mut act = act_facts(vec![("deploy.fix".to_string(), known(Outcome::Failed))]);
+        act.moved = moved();
+        assert_eq!(decide(&act), to_deployed);
+        // With no moved route, the failed verb sets the flag as before.
+        act.moved = None;
+        assert!(is_flag(
+            &decide(&act),
+            NEEDS_YOU,
+            "deploy.fix failed: the detail"
+        ));
+        // A turn step whose turn held: the failed verb of `after` moves the ticket.
+        let held = turn(TurnStatus::Done, Some("result"), Some("held"));
+        let mut turn_step = turn_facts(
+            Some(held),
+            vec![("deploy.merge".to_string(), known(Outcome::Failed))],
+        );
+        turn_step.moved = moved();
+        assert_eq!(decide(&turn_step), to_deployed);
+        // The cap of an act step and a flag still win: the move comes only from a visit that
+        // may run its verbs.
+        act.moved = moved();
+        act.cap = Some(("2".into(), 2));
+        act.n = 3;
+        assert!(is_flag(&decide(&act), NEEDS_YOU, "reached its cap"));
+        let mut flagged = act_facts(vec![("deploy.fix".to_string(), known(Outcome::Failed))]);
+        flagged.moved = moved();
+        flagged.flags = vec![NEEDS_YOU.into()];
+        assert!(matches!(decide(&flagged), Next::Nothing(_)));
+    }
+
+    #[test]
     fn a_human_step_waits_for_its_command() {
         let mut facts = turn_facts(None, Vec::new());
         facts.step = "plan-ready".into();
@@ -2079,5 +2183,69 @@ kind = "end"
         assert_eq!(wait_target(&ci.on, Some("red")).as_deref(), Some("fix"));
         assert_eq!(wait_target(&ci.on, Some("pending")), None);
         assert_eq!(wait_target(&ci.on, None), None);
+    }
+
+    fn merge() -> Merge {
+        Merge {
+            entry: "git.push".into(),
+            detail: "the remote has 1 commit that the clone does not have".into(),
+            documents: vec!["push-merge.md".into()],
+        }
+    }
+
+    /// The facts of a held turn whose push failed on commits of the remote for the agent.
+    fn merge_facts() -> Facts {
+        let held = turn(TurnStatus::Done, Some("result"), Some("held"));
+        let mut facts = turn_facts(
+            Some(held),
+            vec![("git.push".to_string(), known(Outcome::Failed))],
+        );
+        if let KindFacts::Turn { merge: m, .. } = &mut facts.kind {
+            *m = Some(merge());
+        }
+        facts
+    }
+
+    #[test]
+    fn a_push_that_found_commits_of_the_remote_resumes_the_agent_to_merge_them() {
+        assert_eq!(
+            decide(&merge_facts()),
+            Next::Merge {
+                session: "s-1".into(),
+                merge: merge(),
+            }
+        );
+        let text = merge_message(&merge());
+        for part in [
+            "git.push failed after it: the remote has 1 commit",
+            "Read .vision/push-merge.md",
+            "commit the merge",
+            "Do not push, rebase, reset, or force",
+            "end the turn with the kind result again",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        // With no merge fact, the same failure flags the ticket, as before.
+        let mut plain = merge_facts();
+        if let KindFacts::Turn { merge: m, .. } = &mut plain.kind {
+            *m = None;
+        }
+        assert!(is_flag(&decide(&plain), NEEDS_YOU, "git.push failed"));
+    }
+
+    #[test]
+    fn a_merge_with_no_session_or_a_refusal_does_not_resume() {
+        let mut refused = merge_facts();
+        refused.refusal = Some(Refused::Other("refused by budget.week".into()));
+        assert!(is_flag(&decide(&refused), NEEDS_YOU, "budget.week"));
+        let mut lost = merge_facts();
+        if let KindFacts::Turn { last: Some(t), .. } = &mut lost.kind {
+            t.session = None;
+        }
+        assert!(is_flag(
+            &decide(&lost),
+            NEEDS_YOU,
+            "has no session to resume for the merge"
+        ));
     }
 }

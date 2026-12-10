@@ -1,13 +1,11 @@
-//! `vision journal search | show | reindex | rebuild` and `vision archive [fetch | status]`.
-
-use std::collections::BTreeSet;
+//! `vision journal search | show | rebuild` and `vision archive [fetch | status]`.
 
 use anyhow::{bail, Result};
 use serde_json::json;
 
 use super::archive::{self, Store};
-use super::search::{self, Source};
-use super::{entry_files, find_entry, index, write_entry, Inputs, Written};
+use super::search;
+use super::{entry_files, find_entry, write_entry, Inputs, Written};
 use crate::cli::{ArchiveArgs, ArchiveCommand, JournalCommand};
 use crate::ctx::Ctx;
 use crate::util::time;
@@ -20,7 +18,6 @@ pub fn journal(ctx: &Ctx, command: JournalCommand) -> Result<()> {
     match command {
         JournalCommand::Search { text, json, limit } => search_command(ctx, &text, json, limit),
         JournalCommand::Show { id } => show(ctx, &id),
-        JournalCommand::Reindex { all } => reindex(ctx, all),
         JournalCommand::Rebuild => rebuild(ctx),
     }
 }
@@ -30,24 +27,20 @@ fn search_command(ctx: &Ctx, text: &str, json: bool, limit: Option<usize>) -> Re
         bail!("give a text to search for, such as `vision journal search \"cannot find value\"`");
     }
     let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, 100);
-    let found = search::search(ctx, &[text.to_string()], limit, &BTreeSet::new())?;
+    let hits = search::search(&ctx.paths, &[text.to_string()], limit);
     if json {
-        println!("{}", serde_json::to_string_pretty(&found)?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "hits": hits }))?
+        );
         return Ok(());
     }
-    let source = match found.source {
-        Source::Mempalace => "MemPalace",
-        Source::Local => "the entry files",
-    };
-    if let Some(note) = &found.note {
-        println!("MemPalace did not answer, so the search read the entry files: {note}");
-    }
-    if found.hits.is_empty() {
-        println!("No entry fits. The search read {source}.");
+    if hits.is_empty() {
+        println!("No entry fits.");
         return Ok(());
     }
-    println!("{} entr(y/ies) from {source}:", found.hits.len());
-    for hit in &found.hits {
+    println!("{} entr(y/ies):", hits.len());
+    for hit in &hits {
         println!("{}  {} {}", hit.id, hit.ticket, hit.step);
         if !hit.summary.is_empty() {
             println!("    {}", hit.summary);
@@ -66,39 +59,9 @@ fn show(ctx: &Ctx, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn reindex(ctx: &Ctx, all: bool) -> Result<()> {
-    let config = ctx.config()?;
-    if !config.journal.index_on() {
-        bail!("the index is off. Set journal.mempalace_url in config.toml, such as \"http://127.0.0.1:8765/mcp\"");
-    }
-    let ledger = ctx.ledger()?;
-    if all {
-        ledger.forget_filed()?;
-    }
-    let report = index::file_waiting(ctx, &ledger, None)?;
-    if let Some(why) = &report.error {
-        bail!(
-            "MemPalace does not answer, so {} entr(y/ies) still wait: {why}",
-            report.waiting
-        );
-    }
-    println!(
-        "{} entr(y/ies) filed in MemPalace, {} still wait",
-        report.filed, report.waiting
-    );
-    for failure in &report.failed {
-        println!("refused: {failure}");
-    }
-    if !report.failed.is_empty() {
-        bail!("{} entr(y/ies) were refused", report.failed.len());
-    }
-    Ok(())
-}
-
 /// Writes the entry of each turn whose folder is still here, also the turns of before the
-/// journal. Then the index files them, when it is on.
+/// journal. The Librarian files each new text into the wiki.
 fn rebuild(ctx: &Ctx) -> Result<()> {
-    let config = ctx.config()?;
     let ledger = ctx.ledger()?;
     let inputs = Inputs::new(ctx);
     // The secrets load first: with no secret, no entry is written.
@@ -123,16 +86,6 @@ fn rebuild(ctx: &Ctx) -> Result<()> {
         "{written} entr(y/ies) written, {same} unchanged, {skipped} turn(s) with no entry, {failed} failed. The journal holds {} entr(y/ies)",
         entry_files(&ctx.paths.journal_dir()).len()
     );
-    if config.journal.index_on() {
-        let report = index::file_waiting(ctx, &ledger, None)?;
-        match &report.error {
-            Some(why) => println!(
-                "MemPalace does not answer, so {} entr(y/ies) wait for `vision journal reindex`: {why}",
-                report.waiting
-            ),
-            None => println!("{} entr(y/ies) filed in MemPalace", report.filed),
-        }
-    }
     if failed > 0 {
         bail!("{failed} entr(y/ies) could not be written");
     }

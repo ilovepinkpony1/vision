@@ -7,7 +7,6 @@ use anyhow::{Context, Result};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
-use crate::config::Limits;
 use crate::ctx::Ctx;
 use crate::ledger::{Ledger, LimitReading, LimitReadings, TicketRow};
 use crate::util::fs::{atomic_write, read_optional};
@@ -84,7 +83,16 @@ pub enum NeedKind {
     Notice,
 }
 
-/// The limits of section 4 with the newest reading of each window.
+impl NeedKind {
+    /// True for a need that keeps its ticket from going on until the person or a fix acts:
+    /// each kind but a proposal of the Curator and a notice.
+    pub fn blocks(self) -> bool {
+        !matches!(self, NeedKind::Proposal | NeedKind::Notice)
+    }
+}
+
+/// The newest reading of each subscription window. Vision has no limit of its own: it starts
+/// turns at any reading, and only Claude refuses a turn when a window is full.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LimitsView {
@@ -95,20 +103,16 @@ pub struct LimitsView {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LimitView {
-    /// No new turn above this part of the window.
-    pub stop_at: f64,
     pub reading: Option<LimitReading>,
 }
 
 impl LimitsView {
-    pub fn new(limits: &Limits, readings: LimitReadings) -> LimitsView {
+    pub fn new(readings: LimitReadings) -> LimitsView {
         LimitsView {
             five_hour: LimitView {
-                stop_at: limits.five_hour,
                 reading: readings.five_hour,
             },
             seven_day: LimitView {
-                stop_at: limits.seven_day,
                 reading: readings.seven_day,
             },
         }

@@ -750,14 +750,18 @@ pub enum Dialog {
 /// interactive session works in a folder that it does not trust: the working folder ("Yes, I
 /// trust this folder") and each folder of `--add-dir` ("Yes, add it"). A headless session never
 /// asks. Only a dialog whose "Enter to confirm" line is among the last lines counts, so an old
-/// dialog above the prompt of the shell is no dialog.
+/// dialog above the prompt of the shell is no dialog. Since Claude Code 2.1.341, the line is in
+/// lower case ("enter to confirm"), so the case does not count.
 pub fn dialog(screen: &str) -> Dialog {
     let lines: Vec<&str> = screen
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    let Some(confirm) = lines.iter().rposition(|l| l.contains("Enter to confirm")) else {
+    let Some(confirm) = lines
+        .iter()
+        .rposition(|l| l.to_ascii_lowercase().contains("enter to confirm"))
+    else {
         return Dialog::None;
     };
     if confirm + 3 < lines.len() {
@@ -784,6 +788,21 @@ pub fn dialog(screen: &str) -> Dialog {
     } else {
         Dialog::None
     }
+}
+
+/// The detail of a turn whose pane shows the setup of Claude Code.
+pub const LOGGED_OUT: &str = "Claude Code is logged out: its setup screen waits in the pane. Run `claude` in a terminal and log in, then retry";
+
+/// True when the screen shows the setup that Claude Code runs after `/logout`: its theme screen
+/// ("Choose the text style that looks best with your terminal", with a preview that ends in
+/// "Syntax theme:") or its login screen ("Select login method:"). No key of the supervisor
+/// gets past the setup, because only a login of the person ends it.
+pub fn setup_screen(screen: &str) -> bool {
+    screen.lines().map(str::trim).any(|l| {
+        l.contains("Choose the text style that looks best with your terminal")
+            || l.starts_with("Syntax theme:")
+            || l.starts_with("Select login method:")
+    })
 }
 
 /// The last lines of a screen, for the detail of a session that did not start.
@@ -1421,6 +1440,12 @@ impl Watch {
                     {
                         last_screen = Some(Instant::now());
                         let screen = herdr.read(pane).unwrap_or_default();
+                        // The setup after a logout waits for the person, so the turn ends now
+                        // and does not wait for START_LIMIT.
+                        if setup_screen(&screen) {
+                            self.stop();
+                            return force(Reason::Error, LOGGED_OUT.into());
+                        }
                         match dialog(&screen) {
                             Dialog::NoSelected => {
                                 answers += 1;
@@ -1614,6 +1639,35 @@ mod tests {
             "another text"
         );
         assert_eq!(screen_tail("a\n\nb\nc\nd\n"), "b c d");
+    }
+
+    #[test]
+    fn a_folder_dialog_with_lower_case_key_hints_gets_down_then_enter() {
+        // The screen of a turn at the start with Claude Code 2.1.341, which writes its key hints
+        // in lower case.
+        let add = " ────────────────────\n Adding a new directory:\n\n /home/me/.vision/wiki\n\n This session hasn't worked here before. Is this a directory you created or one you trust?\n Claude Code'll be able to read, edit, and execute files here. Its skills, commands, and agents load and can run commands, and so can the git settings of its\n repository. Your answer holds for this session. Starting Claude Code in this directory and trusting it there lasts, and covers its whole repository or\n everything below it.\n\n Security guide\n\n ❯ No, exit\n   Yes, add it\n\n enter to confirm · esc to exit\n\n\n\n";
+        assert_eq!(dialog(add), Dialog::NoSelected);
+        let picked = add.replace("❯ No, exit\n   Yes", "  No, exit\n ❯ Yes");
+        assert_eq!(dialog(&picked), Dialog::YesSelected);
+    }
+
+    #[test]
+    fn the_setup_of_claude_code_after_a_logout_is_a_setup_screen() {
+        // The end of the screen of a turn that waited at the setup after a logout.
+        let theme = "  3  }\n ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n  Syntax theme: Monokai Extended (ctrl+t to disable)\n";
+        assert!(setup_screen(theme));
+        assert!(setup_screen(
+            " Let's get started.\n\n Choose the text style that looks best with your terminal\n"
+        ));
+        assert!(setup_screen(
+            " Select login method:\n\n ❯ 1. Claude account with subscription · Pro, Max, Team, or Enterprise\n"
+        ));
+        let trust = " Quick safety check: Is this a project you created or one you trust? (Like your own code)\n\n ❯ No, exit\n   Yes, I trust this folder\n\n Enter to confirm · Esc to cancel";
+        assert!(!setup_screen(trust), "a folder dialog is no setup");
+        assert!(
+            !setup_screen(" ✻ Welcome to Claude Code!\n\n > Try \"fix lint errors\"\n"),
+            "the start of a session is no setup"
+        );
     }
 
     #[test]

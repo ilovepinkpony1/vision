@@ -50,6 +50,9 @@ pub(crate) struct JudgeInput {
     pub documents: Vec<(&'static str, PathBuf)>,
     /// The memory folder that the session reads.
     pub memory: PathBuf,
+    /// The wiki of the agents (section 17) that the session reads, or `None` for a replay: the
+    /// wiki can hold the answers that a replay hides.
+    pub wiki: Option<PathBuf>,
 }
 
 /// The card of a row as the Judge reads it: the card of the agent with its `id`.
@@ -72,9 +75,10 @@ pub(crate) fn ticket_documents(ctx: &Ctx, key: &TicketKey) -> Vec<(&'static str,
 }
 
 /// The launch request of a Judge turn: the agent `judge`, a reader, the role file
-/// `judge.md`, the schema `judge.schema.json`, the memory as an extra folder, and the time
-/// limit `caps.judge_minutes`. The facts name the cards, the documents (null when missing),
-/// the memory, `always_ask`, and the writer name of the person.
+/// `judge.md`, the schema `judge.schema.json`, the memory and the wiki as extra folders, and the
+/// time limit `caps.judge_minutes`. The facts name the cards, the documents (null when
+/// missing), the memory, the wiki (null for a replay), `always_ask`, and the writer name of the
+/// person.
 pub(crate) fn request(config: &Config, input: &JudgeInput) -> Result<LaunchRequest> {
     ensure_dir(&input.staging)?;
     let cards_file = input.staging.join("cards.json");
@@ -109,11 +113,13 @@ pub(crate) fn request(config: &Config, input: &JudgeInput) -> Result<LaunchReque
         "cards": ".vision/turns/{turn}/cards.json",
         "documents": documents,
         "memory": input.memory.display().to_string(),
+        "wiki": input.wiki.as_ref().map(|dir| dir.display().to_string()),
         "always_ask": config.judge.always_ask,
         "person": config.user,
     });
     request.view = view;
     request.add_dirs = vec![input.memory.clone()];
+    request.add_dirs.extend(input.wiki.iter().cloned());
     request.time_limit_secs = Some(u64::from(config.caps.judge_minutes).saturating_mul(60));
     Ok(request)
 }
@@ -236,6 +242,7 @@ fn start(
         },
         documents: ticket_documents(ctx, &key),
         memory: memory_dir.to_path_buf(),
+        wiki: Some(crate::wiki::turn_dir(&ctx.paths)?),
     };
     let request = request(config, &input)?;
     let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
@@ -481,19 +488,14 @@ fn apply_result(
         record::count_ids(ctx, memory, &used, UseKind::Used, &Writer::Judge);
     }
 
-    let mut failed = 0;
+    // An answer of the Judge is a decision of an agent: it gets no file in the memory of the
+    // person, and the Librarian files it into the wiki from the journal entry of the asking turn.
     for id in &recording {
         let Some(row) = ledger.question(id)? else {
             continue;
         };
         let question = Question::load(ledger, row, &mut agents)?;
-        let Some(answer) = question.answer.clone() else {
-            continue;
-        };
-        if let Err(e) = record::record(ctx, ledger, memory, &question, &answer, false) {
-            failed += 1;
-            ctx.log(&format!("questions: {e:#}. A later tick tries again"));
-        }
+        record::finish_judged(ctx, ledger, &question)?;
     }
     ledger.add_event(
         &Event::now("tick", "judge-applied")
@@ -507,9 +509,6 @@ fn apply_result(
         counts.get("propose").unwrap_or(&0),
         counts.get("ask").unwrap_or(&0)
     ));
-    if failed > 0 {
-        bail!("{failed} decision file(s) of the Judge turn {judge_turn} could not be written");
-    }
     Ok(())
 }
 

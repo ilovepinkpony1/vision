@@ -42,16 +42,17 @@ pub struct Config {
     pub discuss: Discuss,
     pub budget: Budget,
     pub time: TimeLimits,
-    pub limits: Limits,
     pub caps: Caps,
     pub judge: Judge,
     pub curator: Curator,
+    /// The Librarian, the only writer of the wiki of the agents (section 17).
+    pub librarian: Librarian,
     pub sandbox: Sandbox,
     pub gates: Gates,
     /// How a plan gets its approval (section 11.3).
     pub plan: PlanValues,
     pub git: Git,
-    /// The journal of the turns and its index in MemPalace (section 16).
+    /// The journal of the turns (section 16).
     pub journal: Journal,
     /// The archive of the turn folders in a local folder or an object store (section 16).
     pub archive: Archive,
@@ -83,10 +84,10 @@ impl Default for Config {
             discuss: Discuss::default(),
             budget: Budget::default(),
             time: TimeLimits::default(),
-            limits: Limits::default(),
             caps: Caps::default(),
             judge: Judge::default(),
             curator: Curator::default(),
+            librarian: Librarian::default(),
             sandbox: Sandbox::default(),
             gates: Gates::default(),
             plan: PlanValues::default(),
@@ -460,23 +461,6 @@ impl TimeLimits {
     }
 }
 
-/// No new turn above these parts (0 to 1) of the subscription windows.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Limits {
-    pub five_hour: f64,
-    pub seven_day: f64,
-}
-
-impl Default for Limits {
-    fn default() -> Limits {
-        Limits {
-            five_hour: 0.60,
-            seven_day: 0.85,
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Caps {
@@ -554,6 +538,34 @@ impl Default for Curator {
     }
 }
 
+/// When the Librarian files the journal into the wiki (section 17).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Librarian {
+    /// The most journal entries and inbox notes of one run. A run also starts when this many
+    /// wait.
+    pub batch: u32,
+    /// A run starts when the oldest entry or note waits this many minutes, even with fewer
+    /// than `batch`.
+    pub wait_minutes: u32,
+    /// True: the tick starts a run when one is due. False: only `vision wiki file` starts a
+    /// run, and the tick still applies a run that ended.
+    pub auto: bool,
+    /// After a failed run, the tick starts the next run only after this many minutes.
+    pub retry_minutes: u32,
+}
+
+impl Default for Librarian {
+    fn default() -> Librarian {
+        Librarian {
+            batch: 20,
+            wait_minutes: 30,
+            auto: true,
+            retry_minutes: 30,
+        }
+    }
+}
+
 /// What a worker session can reach, next to its clone (section 4).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -603,38 +615,18 @@ impl Default for Gates {
     }
 }
 
-/// The journal of the turns (section 16). The entry files are the source of truth, and
-/// MemPalace is the index over them, for the turns and for the person. With no address, the
-/// index is off, and the search reads the files.
+/// The journal of the turns (section 16). The entry files are the source of truth, and the
+/// Librarian files them into the wiki (section 17).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Journal {
-    /// The address of the MCP server of MemPalace over HTTP, such as
-    /// `http://127.0.0.1:8765/mcp`. `""` turns the index off.
-    pub mempalace_url: String,
-    /// The wing of MemPalace that holds the entries. The room is the ticket key.
-    pub wing: String,
-    /// The number of entries that a work turn gets in `related.md`.
+    /// The number of pages of the wiki that a work turn gets in `related.md`.
     pub related: u32,
-    /// Seconds for one call to MemPalace.
-    pub timeout: u64,
 }
 
 impl Default for Journal {
     fn default() -> Journal {
-        Journal {
-            mempalace_url: String::new(),
-            wing: "vision".into(),
-            related: 5,
-            timeout: 5,
-        }
-    }
-}
-
-impl Journal {
-    /// True when the index of MemPalace is on.
-    pub fn index_on(&self) -> bool {
-        !self.mempalace_url.trim().is_empty()
+        Journal { related: 5 }
     }
 }
 
@@ -783,8 +775,6 @@ pub struct Sessions {
     pub projects: String,
     /// A session file counts as finished when it has not changed for this many hours.
     pub quiet_hours: u32,
-    /// The wing of MemPalace for the summaries. The room is the project folder.
-    pub wing: String,
 }
 
 impl Default for Sessions {
@@ -793,7 +783,6 @@ impl Default for Sessions {
             enabled: false,
             projects: "~/.claude/projects".into(),
             quiet_hours: 24,
-            wing: "claude-sessions".into(),
         }
     }
 }
@@ -1001,14 +990,6 @@ impl Config {
     }
 
     fn check(&self) -> Result<()> {
-        for (key, value) in [
-            ("limits.five_hour", self.limits.five_hour),
-            ("limits.seven_day", self.limits.seven_day),
-        ] {
-            if !(0.0..=1.0).contains(&value) {
-                bail!("{key} is {value}, but it must be a part between 0 and 1, such as 0.60");
-            }
-        }
         check_env("claude.env", &self.claude.env)?;
         self.check_clones()?;
         for entry in &self.claude.plugins {
@@ -1031,7 +1012,7 @@ impl Config {
                 bail!("codex.price gives dollars for one million tokens, such as {{ input = 1.25, output = 10.0 }}, each 0 or more");
             }
         }
-        for name in ["judge", "curator"] {
+        for name in ["judge", "curator", "librarian", "explainer"] {
             if self.agents.get(name).and_then(|p| p.runner) == Some(Runner::Codex) {
                 bail!("agents.{name}.runner is codex, but only a reader turn of a work agent runs on Codex. Remove the key");
             }
@@ -1157,27 +1138,29 @@ impl Config {
     }
 
     fn check_journal(&self) -> Result<()> {
-        let journal = &self.journal;
-        if journal.index_on() {
-            check_address(
-                &journal.mempalace_url,
-                "journal.mempalace_url",
-                "http://127.0.0.1:8765/mcp",
-            )?;
-        }
-        if !safe_name(&journal.wing) {
-            bail!("journal.wing must be a name of letters, digits, `-`, `_`, or `.`, such as \"vision\"");
-        }
-        if journal.related > 50 {
+        if self.journal.related > 50 {
             bail!(
-                "journal.related is {}, but a turn gets at most 50 entries",
-                journal.related
+                "journal.related is {}, but a turn gets at most 50 pages",
+                self.journal.related
             );
         }
-        if !(1..=120).contains(&journal.timeout) {
+        let librarian = &self.librarian;
+        if !(1..=100).contains(&librarian.batch) {
             bail!(
-                "journal.timeout is {}, but it must be from 1 to 120 seconds",
-                journal.timeout
+                "librarian.batch is {}, but it must be from 1 to 100",
+                librarian.batch
+            );
+        }
+        if !(1..=10080).contains(&librarian.wait_minutes) {
+            bail!(
+                "librarian.wait_minutes is {}, but it must be from 1 to 10080 minutes",
+                librarian.wait_minutes
+            );
+        }
+        if !(1..=10080).contains(&librarian.retry_minutes) {
+            bail!(
+                "librarian.retry_minutes is {}, but it must be from 1 to 10080 minutes",
+                librarian.retry_minutes
             );
         }
         Ok(())
@@ -1233,12 +1216,6 @@ impl Config {
 
     fn check_sessions(&self) -> Result<()> {
         let sessions = &self.sessions;
-        if !safe_name(&sessions.wing) {
-            bail!("sessions.wing must be a name of letters, digits, `-`, `_`, or `.`, such as \"claude-sessions\"");
-        }
-        if sessions.wing == self.journal.wing {
-            bail!("sessions.wing and journal.wing are both \"{}\": give the summaries of the sessions a wing of their own, such as \"claude-sessions\"", sessions.wing);
-        }
         if !(1..=8760).contains(&sessions.quiet_hours) {
             bail!(
                 "sessions.quiet_hours is {}, but it must be from 1 to 8760 hours",
@@ -1329,7 +1306,6 @@ mod tests {
         assert_eq!(config.project, "demo");
         assert_eq!(config.budget.for_kind(TurnKind::Worker), 25.0);
         assert_eq!(config.time.for_kind(TurnKind::Reader), 20);
-        assert_eq!(config.limits.five_hour, 0.60);
         assert_eq!(config.caps.judge_minutes, 15);
         assert!(config
             .judge
@@ -1593,31 +1569,35 @@ board = "DEMO"
     #[test]
     fn the_journal_and_the_archive_are_off_by_default() {
         let config = Config::default();
-        assert!(!config.journal.index_on());
-        assert_eq!(config.journal.wing, "vision");
         assert_eq!(config.journal.related, 5);
-        assert_eq!(config.journal.timeout, 5);
+        assert_eq!(config.librarian.batch, 20);
+        assert_eq!(config.librarian.wait_minutes, 30);
+        assert_eq!(config.librarian.retry_minutes, 30);
+        assert!(config.librarian.auto);
         assert!(!config.archive.on());
         assert_eq!(config.archive.prefix, "vision/");
         assert_eq!(config.archive.keep_days, 14);
         let on = Config::parse(
-            "[journal]\nmempalace_url = \"http://127.0.0.1:8765/mcp\"\n[archive]\nbucket = \"my-archive\"\nendpoint = \"https://store.example.com\"\nprofile = \"archive\"\n",
+            "[librarian]\nbatch = 5\nauto = false\n[archive]\nbucket = \"my-archive\"\nendpoint = \"https://store.example.com\"\nprofile = \"archive\"\n",
         )
         .unwrap();
-        assert!(on.journal.index_on());
+        assert_eq!(on.librarian.batch, 5);
+        assert!(!on.librarian.auto);
         assert!(on.archive.on());
         for (text, part) in [
+            // The keys of MemPalace are gone: each one is an unknown key now.
             (
-                "[journal]\nmempalace_url = \"http://example.com/mcp\"\n",
-                "journal.mempalace_url",
+                "[journal]\nmempalace_url = \"http://127.0.0.1:8765/mcp\"\n",
+                "mempalace_url",
             ),
-            (
-                "[journal]\nmempalace_url = \"ftp://127.0.0.1/mcp\"\n",
-                "journal.mempalace_url",
-            ),
-            ("[journal]\nwing = \"a/b\"\n", "journal.wing"),
+            ("[journal]\nwing = \"vision\"\n", "wing"),
             ("[journal]\nrelated = 99\n", "journal.related"),
-            ("[journal]\ntimeout = 0\n", "journal.timeout"),
+            ("[librarian]\nbatch = 0\n", "librarian.batch"),
+            ("[librarian]\nwait_minutes = 0\n", "librarian.wait_minutes"),
+            (
+                "[librarian]\nretry_minutes = 0\n",
+                "librarian.retry_minutes",
+            ),
             ("[archive]\nbucket = \"s3://x\"\n", "archive.bucket"),
             ("[archive]\nprefix = \"vision\"\n", "archive.prefix"),
             ("[archive]\nprefix = \"../x/\"\n", "archive.prefix"),
@@ -1699,7 +1679,6 @@ board = "DEMO"
         assert!(!config.sessions.enabled);
         assert_eq!(config.sessions.projects, "~/.claude/projects");
         assert_eq!(config.sessions.quiet_hours, 24);
-        assert_eq!(config.sessions.wing, "claude-sessions");
         let local = Config::parse("[archive]\ndir = \"/srv/archive\"\n").unwrap();
         assert!(local.archive.on() && local.archive.dir_on() && !local.archive.bucket_on());
         assert_eq!(
@@ -1722,8 +1701,7 @@ board = "DEMO"
                 "sessions.enabled needs the archive",
             ),
             ("[sessions]\nquiet_hours = 0\n", "sessions.quiet_hours"),
-            ("[sessions]\nwing = \"a b\"\n", "sessions.wing"),
-            ("[sessions]\nwing = \"vision\"\n", "a wing of their own"),
+            ("[sessions]\nwing = \"claude-sessions\"\n", "wing"),
             ("[sessions]\nprojects = \"x\"\n", "sessions.projects"),
             ("[sessions]\nenable = true\n", "enable"),
         ] {
@@ -1790,7 +1768,6 @@ pinned_at = "2026-11-16T14:30:00Z"
     #[test]
     fn bad_values_are_errors() {
         assert!(Config::parse("[modes]\n\"git.push\" = \"sometimes\"\n").is_err());
-        assert!(Config::parse("[limits]\nfive_hour = 60\n").is_err());
         assert!(Config::parse("[secrets]\nX = { file = \"/tmp/x\" }\n").is_err());
     }
 

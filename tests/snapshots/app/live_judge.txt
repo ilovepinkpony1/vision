@@ -18,9 +18,9 @@
  TEAM                      │ 14:05:31 step  moves from plan to plan-ready           │ PR                    -
  ✓ scout     fable-5-2 high│ 14:20:00 you   approved the plan                       │
  ✓ builder   opus-5-5 xhigh│ 14:20:01 step  moves from plan-ready to build          │ LIMITS
- · reviewer  opus-5-5 max  │ 14:24:00 turn  builder starts a turn at the step buil… │ 5h ━━━━━━━━━━ 31% of 60
+ · reviewer  opus-5-5 max  │ 14:24:00 turn  builder starts a turn at the step buil… │ 5h ━━━━━━━━━━       31%
  · tester    opus-5-5 high │                                                        │    resets at 18:00
- · shepherd  opus-5-5 high │                                                        │ 7d ━━━━━━━━━━ 71% of 85
+ · shepherd  opus-5-5 high │                                                        │ 7d ━━━━━━━━━━       71%
  ● judge     fable-5-2 high│                                                        │
  · curator   fable-5-2 high│                                                        │ ENGINE
                            │                                                        │ ● on   last pass 2s ago

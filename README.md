@@ -6,9 +6,10 @@ Vision is in development. The demo path works from the ticket to the merged pull
 
 ## What it does
 
-- It refines the ticket, plans, builds with tests first, reviews its own branch, tests it on the local app, and only then pushes the branch and opens the pull request. It fixes red CI runs.
+- It refines the ticket, plans, builds with tests first, reviews its own branch, and tests it on the local app. After that, it pushes the branch and opens the pull request. It fixes red CI runs.
 - It asks its questions as cards. It keeps each answer with its reason, and it answers a later question from that memory.
 - The memory is a folder of small text files in a git repo. You can edit each file, and an agent proposes rules that you accept or reject.
+- The agents keep a second memory, a wiki of Markdown pages by topic. One agent, the Librarian, files there what each turn learned and each point that an agent decided alone. Your decisions always win over theirs.
 - No session holds a credential for the tracker or the forge. One executor does each change outside the machine.
 - Each agent has a model that you set. The value stays until you change it.
 
@@ -21,6 +22,20 @@ cargo build --release
 ```
 
 Vision needs a stable Rust toolchain, git, and Claude Code.
+
+## Install
+
+For real tickets, install a copy of the release binary.
+
+```sh
+cargo install --path . --locked
+```
+
+This command builds the release and copies it to `~/.cargo/bin/vision`. With `--root <folder>`, the copy goes to `<folder>/bin/vision`.
+
+Run real tickets with the installed copy, not with `target/release/vision`. A later build in the source folder then does not change the binary of a ticket in progress. To update Vision, run the command again.
+
+`vision --version` shows the commit of a release build, such as `vision 0.1.0 (04868cd)`. If the source had a change that no commit holds, the text is `vision 0.1.0 (04868cd, dirty)`.
 
 ## Try the demo
 
@@ -57,7 +72,7 @@ The demo adapter needs no network. Its tracker is a JSON file, and its forge is 
 4. Give each agent a cheap model for the demo. This step is optional.
 
    ```sh
-   for agent in scout builder reviewer tester shepherd judge curator; do
+   for agent in scout builder reviewer tester shepherd judge curator librarian explainer; do
      vision model set "$agent" haiku --effort low
    done
    ```
@@ -85,7 +100,7 @@ The demo adapter needs no network. Its tracker is a JSON file, and its forge is 
 
 `vision log DEMO-12` shows the timeline of the ticket. `vision report` shows the cost and your minutes.
 
-Vision starts no new turn above the values of `[limits]` in `config.toml`. They are parts of your Claude subscription windows. If the status shows the flag `waits-for-limit`, wait for the reset or raise the value.
+Vision has no limit of its own on your Claude subscription. It starts turns at any reading of the subscription windows, and only Claude refuses a turn when a window is full. The status and the app show the newest reading of each window.
 
 ## Use the app
 
@@ -94,6 +109,7 @@ Type `vision` in a terminal, and press Enter. A loader shows while Vision reads 
 Press Enter on a ticket of the queue to start it. Press Enter on a ticket in progress to open its live view. A ticket of the queue can already have a branch or a pull request that someone made by hand. Then Enter opens its start card. Vision reads every fact of the ticket and suggests the step where it really is. Take the suggestion or pick another step, and Vision takes the ticket there, on its own branch. These keys work on Home:
 
 - `n` opens what waits for you, one card at a time. You answer each card with one key.
+- `R` retries each ticket that a rule stopped for the same reason as the selected ticket. Home marks such tickets with `same reason as N more`. A card lists them first, and Enter retries them.
 - `m` shows the model of each agent, and changes it.
 - `s` shows the stats of the last 7 days, or of all time.
 - `p` pauses the engine, or starts it again.
@@ -108,6 +124,7 @@ The live view shows the path of the ticket, what happens now, and the work of th
 - `o` opens the session of the last turn in this terminal. The ticket pauses. While a turn runs, `o` on its card stops the turn first. Press Enter afterwards to open the continue card.
 - `x` stops the ticket. Enter on a stopped or paused ticket opens the continue card. Vision reads every fact first, such as the Jira status, the pull request, the review, CI, each env, and a push by hand. Then it suggests the step where the ticket really is. Work that you did by hand does not run again, and new work, such as a late comment, can send a tested ticket back. Take the suggestion or pick another step. `v` on the card opens the live view of the ticket.
 - `r` retries a ticket that waits for you.
+- `R` retries each ticket that a rule stopped for the same reason as this ticket, after a card that lists them.
 - `l` shows the log, `p` shows the plan, and `d` shows the commits that the forge does not have yet. In the log, Enter on a turn shows its tool calls.
 - The activity shows only the words of the agents and of Vision, with no line for a tool call. `f` and `F` switch its tab (All, Agents, Questions, Steps, Writes, Problems, You), and the digits 1 to 7 pick one.
 - The arrows scroll the activity, and `G` goes back to its end.
@@ -120,6 +137,7 @@ Each thing that waits for you has its card:
 - The questions of one turn come as one form. A question takes the letter of a choice, your own words with `e`, or `k` for a question that was needless. Then type a reason, or press Tab to skip it. Each answer is only a draft: the arrows and the digits move between the questions, so you can change any draft. The review page lists your drafts, and `s` sends them all at once.
 - A plan takes `a` to approve it.
 - A write that waits takes `y` to approve it.
+- A rule that stopped a ticket first says in plain words what stops it and what you can do. A small agent, the Explainer, writes that text, and the rule shows under it. `r` tries the step again. If the same reason stops more tickets, such as a job that needs the work VPN, the card lists them. Then `R` tries the step of each of them again.
 - The first write of a verb in the mode `shadow` takes `y` or `a`. `y` sends it, and Vision asks you each time for that verb. `a` sends it, and Vision never asks again for that verb.
 
 The app approves only the exact plan or write that the card showed. If it changed, the app approves nothing and shows you the new one.
