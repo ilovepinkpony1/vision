@@ -78,12 +78,19 @@ fn launch(home: &TestHome, replies: Value) -> vision::turn::Launched {
     home.launch(&request)
 }
 
-fn wait_first_prompt(launched: &vision::turn::Launched) {
+/// Waits for the first prompt of the session and for the pane in `turn.json`. The session gets
+/// its first prompt at its start, so it can submit it before the supervisor records the pane.
+fn wait_first_prompt(home: &TestHome, launched: &vision::turn::Launched) {
     let hooks = launched.dir.join("hooks.jsonl");
     wait_for(Duration::from_secs(20), "the first prompt", || {
         std::fs::read_to_string(&hooks)
             .ok()
             .filter(|t| t.contains("UserPromptSubmit"))
+    });
+    let id = launched.id.to_string();
+    wait_for(Duration::from_secs(20), "the pane in turn.json", || {
+        home.state(launched.ticket.as_str(), &id)
+            .and_then(|s| s.pane)
     });
 }
 
@@ -185,7 +192,7 @@ fn a_message_of_the_person_in_the_pane_holds_the_reminder() {
         ]),
     );
     // The person types while the agent works on the first prompt.
-    wait_first_prompt(&launched);
+    wait_first_prompt(&home, &launched);
     let typed = std::fs::read_dir(&state)
         .unwrap()
         .flatten()
@@ -254,7 +261,7 @@ fn a_turn_runs_hidden_when_the_window_does_not_open_and_open_gives_it_its_tab() 
     std::fs::write(state.join("no-window"), "").unwrap();
     // No reply: the session waits for its next prompt, so the turn runs on.
     let launched = launch(&home, json!([]));
-    wait_first_prompt(&launched);
+    wait_first_prompt(&home, &launched);
     let run = hc_calls(&state, "run").remove(0);
     assert_eq!(label(&run, "herdr.space"), None, "{run:?}");
     let log = std::fs::read_to_string(home.vision.join("log/vision.log")).unwrap_or_default();
@@ -309,7 +316,7 @@ fn open_shows_the_running_pane_in_herdr_and_tell_types_into_it() {
     let (home, state) = pane_home();
     // No reply: the session waits for its next prompt, so the turn runs on.
     let launched = launch(&home, json!([]));
-    wait_first_prompt(&launched);
+    wait_first_prompt(&home, &launched);
     let open = home.run(&["open", "DEMO-12", "--herdr"]);
     open.expect_code(0);
     assert!(
