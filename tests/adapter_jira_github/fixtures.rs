@@ -26,6 +26,8 @@ pub struct Issue<'a> {
     pub description: Value,
     pub comments: Vec<(&'a str, &'a str)>,
     pub parent: Option<&'a str>,
+    /// The field `attachment`, as Jira gives it.
+    pub attachments: Vec<Value>,
 }
 
 impl Default for Issue<'_> {
@@ -37,6 +39,7 @@ impl Default for Issue<'_> {
             description: Value::Null,
             comments: Vec::new(),
             parent: None,
+            attachments: Vec::new(),
         }
     }
 }
@@ -61,6 +64,7 @@ impl Issue<'_> {
             "labels": ["reports"],
             "assignee": null,
             "comment": {"comments": comments, "total": self.comments.len()},
+            "attachment": self.attachments,
         });
         if let Some(parent) = self.parent {
             fields["parent"] = json!({"key": parent, "fields": {"summary": "The parent"}});

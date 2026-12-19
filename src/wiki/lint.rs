@@ -25,6 +25,10 @@ const MAX_REMOVED_PART: f64 = 0.10;
 /// Below this many fact lines, the limit of [`MAX_REMOVED_PART`] does not apply yet.
 const MIN_FACTS_FOR_LIMIT: usize = 20;
 
+/// The root files that no agent edits: the person owns `_schema.md`, and Vision writes
+/// `log.md`. A run must leave them as they are, so their size never refuses a run.
+const FIXED_FILES: [&str; 2] = ["_schema.md", "log.md"];
+
 /// A page that a run deleted, and the page that took its lines, as paths from the wiki root.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Move {
@@ -34,13 +38,21 @@ pub struct Move {
 
 /// The problems of the pages of a wiki folder. An empty list means that the wiki passes.
 pub fn lint(dir: &Path) -> Vec<String> {
+    lint_sizes_except(dir, &[])
+}
+
+/// [`lint`] with no size test for the root files of `skip`.
+fn lint_sizes_except(dir: &Path, skip: &[&str]) -> Vec<String> {
     let mut problems = Vec::new();
     for name in ["_schema.md", "_index.md", "SKILL.md"] {
         if !dir.join(name).is_file() {
             problems.push(format!("{name} is missing"));
         }
     }
-    for name in super::ROOT_FILES {
+    for name in super::ROOT_FILES
+        .iter()
+        .filter(|name| !skip.contains(*name))
+    {
         if let Ok(meta) = std::fs::metadata(dir.join(name)) {
             if meta.len() > MAX_PAGE_BYTES as u64 {
                 problems.push(format!("{name} is over 100 KB"));
@@ -181,14 +193,15 @@ pub fn links(text: &str) -> BTreeSet<String> {
 }
 
 /// The problems of the changes of one run: `base` holds the wiki before the run, `copy` the
-/// wiki after it. The pages must pass [`lint`], `_schema.md` and `log.md` must not change, the
-/// copy holds only Markdown files and no link, a page is gone only when `moved` names the page
-/// that took its lines, a run removes at most a tenth of all fact lines, and no changed file
-/// holds a secret. A changed page over [`MAX_GROWING_PAGE_BYTES`] must not grow by more than
-/// [`GROWTH_SLACK_BYTES`], and a description over [`MAX_DESCRIPTION_CHARS`] must not grow.
+/// wiki after it. The pages must pass [`lint`], but with no size test for [`FIXED_FILES`]: they
+/// must not change, so the run cannot make them shorter. The copy holds only Markdown files and
+/// no link, a page is gone only when `moved` names the page that took its lines, a run removes
+/// at most a tenth of all fact lines, and no changed file holds a secret. A changed page over
+/// [`MAX_GROWING_PAGE_BYTES`] must not grow by more than [`GROWTH_SLACK_BYTES`], and a
+/// description over [`MAX_DESCRIPTION_CHARS`] must not grow.
 pub fn check_run(base: &Path, copy: &Path, moved: &[Move], secrets: &Secrets) -> Vec<String> {
-    let mut problems = lint(copy);
-    for name in ["_schema.md", "log.md"] {
+    let mut problems = lint_sizes_except(copy, &FIXED_FILES);
+    for name in FIXED_FILES {
         let read = |dir: &Path| std::fs::read(dir.join(name)).ok();
         if read(base) != read(copy) {
             problems.push(format!("{name} changed, but no agent edits it"));
@@ -385,6 +398,34 @@ mod tests {
         }];
         let problems = check_run(base.path(), copy.path(), &moved, &secrets).join("\n");
         assert!(!problems.contains("tickets/PR-1.md is gone"), "{problems}");
+    }
+
+    #[test]
+    fn the_size_of_a_file_that_no_agent_edits_refuses_no_run() {
+        let base = tempfile::tempdir().unwrap();
+        let copy = tempfile::tempdir().unwrap();
+        wiki(base.path());
+        wiki(copy.path());
+        let long = "a line of the log\n".repeat(MAX_PAGE_BYTES / 18 + 1);
+        for root in [base.path(), copy.path()] {
+            write(root, "log.md", &long);
+            write(root, "_schema.md", &long);
+        }
+        let problems = lint(copy.path()).join("\n");
+        assert!(problems.contains("log.md is over 100 KB"), "{problems}");
+        assert!(problems.contains("_schema.md is over 100 KB"), "{problems}");
+        let secrets = Secrets::default();
+        assert_eq!(
+            check_run(base.path(), copy.path(), &[], &secrets),
+            Vec::<String>::new()
+        );
+        // The size of a root file that the Librarian edits still counts.
+        let index = std::fs::read_to_string(copy.path().join("_index.md")).unwrap();
+        write(copy.path(), "_index.md", &format!("{index}{long}"));
+        assert_eq!(
+            check_run(base.path(), copy.path(), &[], &secrets),
+            ["_index.md is over 100 KB"]
+        );
     }
 
     #[test]

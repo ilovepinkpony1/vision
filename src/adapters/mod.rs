@@ -39,6 +39,14 @@ pub struct JobSettings {
     pub timeout: fn(&serde_json::Map<String, serde_json::Value>) -> (u64, u64),
 }
 
+/// True when the built-in adapter `builtin` runs the job `job` by its name, with no `command`.
+pub fn knows_job(builtin: &str, job: &str) -> bool {
+    match builtin {
+        jira_github::NAME => jira_github::jobs::knows(job),
+        _ => false,
+    }
+}
+
 /// The keys of the job `job` of the built-in adapter `builtin`, or `None` for a job that has
 /// none.
 pub fn job_settings(builtin: &str, job: &str) -> Option<&'static JobSettings> {

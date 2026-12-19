@@ -939,7 +939,8 @@ fn a_turn_that_asks_for_facts_gets_the_read_verbs_and_a_refusal_for_each_other_v
             ends_with(
                 json!({"kind": "requests", "summary": "I need the other ticket.", "requests": [
                     {"verb": "tracker.issue", "args": {"key": "DEMO-13"}},
-                    {"verb": "git.push", "args": {}}
+                    {"verb": "git.push", "args": {}},
+                    {"verb": "base.merge", "args": {}}
                 ]})
             ),
             ends_with(result(
@@ -967,6 +968,14 @@ fn a_turn_that_asks_for_facts_gets_the_read_verbs_and_a_refusal_for_each_other_v
         message.contains("- git.push: refused. It is not a read verb"),
         "{message}"
     );
+    // base.merge needs the key `requests` of the step, and refine has none: no job runs.
+    assert!(
+        message.contains(
+            "- base.merge: refused. The step refine does not list it in requests, so its turn cannot ask for it"
+        ),
+        "{message}"
+    );
+    assert!(!world.event_kinds().iter().any(|k| k == "job-run"));
     assert_eq!(
         facts["documents"]["issue-DEMO-13.json"],
         ".vision/issue-DEMO-13.json"
@@ -986,6 +995,197 @@ fn a_turn_that_asks_for_facts_gets_the_read_verbs_and_a_refusal_for_each_other_v
             "{requests}"
         );
     }
+}
+
+#[test]
+fn a_turn_asks_for_a_job_of_its_step_with_arguments_and_resumes_with_its_document() {
+    let world = World::new();
+    world.write_adapter(|text| {
+        text.replacen(
+            "turn = \"reader\"\nreads = [\"issue.json\"]",
+            "turn = \"reader\"\nreads = [\"issue.json\"]\nrequests = [\"job:signin\"]",
+            1,
+        )
+        .replacen(
+            "[jobs.proof]",
+            "[jobs.signin]\ntimeout = 60\ncommand = 'printf \"%s\" \"$VISION_ARGS\"'\ndoc = \"signin.json\"\nabout = \"A browser that is signed in as a login. args: login\"\n\n[jobs.proof]",
+            1,
+        )
+    });
+    simple_scenarios(&world);
+    world.scenario(
+        "scout",
+        "refine",
+        json!([
+            ends_with(
+                json!({"kind": "requests", "summary": "Two checks need other logins.", "requests": [
+                    {"verb": "job:signin", "args": {"login": "write"}},
+                    {"verb": "job:signin", "args": {"login": "read"}},
+                    {"verb": "job:other", "args": {}}
+                ]})
+            ),
+            ends_with(result(
+                "Refined.",
+                &[("refine.md", "R."), ("description.md", "D.")]
+            ))
+        ]),
+    );
+    world.run(&["take", KEY]).expect_code(0);
+    world.tick_to("plan");
+    assert!(world.flags().is_empty(), "{:?}", world.flags());
+    let turns = step_turns(&world, "refine");
+    assert_eq!(turns.len(), 2, "one turn asks, and the same step resumes");
+    assert_eq!(turns[1].resumes, turns[0].session);
+    // The step lists the job in `requests`, so its facts offer it with the `about` of the job.
+    let requests = facts_of(&world, &turns[0].id)["requests"].clone();
+    let offered = requests
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["verb"] == "job:signin")
+        .and_then(|r| r["about"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(
+        offered, "A browser that is signed in as a login. args: login",
+        "{requests}"
+    );
+    let resumed = facts_of(&world, &turns[1].id);
+    let message = resumed["message"].as_str().unwrap().to_string();
+    assert_eq!(
+        message
+            .matches("- job:signin: .vision/signin.json (the command of the job signin passed)")
+            .count(),
+        2,
+        "{message}"
+    );
+    assert!(
+        message.contains(
+            "- job:other: refused. The step refine does not list it in requests, so its turn cannot ask for it"
+        ),
+        "{message}"
+    );
+    // The jobs ran one after the other, each one with the arguments of its request, so the
+    // document holds the arguments of the second one.
+    assert_eq!(
+        world.doc("signin.json").as_deref(),
+        Some("{\"login\":\"read\"}")
+    );
+    let marks: Vec<String> = world
+        .ledger()
+        .events_of_ticket(KEY)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "job-run")
+        .filter_map(|e| e.external_id)
+        .filter(|m| m.contains(":request:"))
+        .collect();
+    assert_eq!(marks.len(), 2, "{marks:?}");
+    let prefix = format!(":request:{}:signin:", turns[0].id);
+    assert!(marks.iter().all(|m| m.contains(&prefix)), "{marks:?}");
+    assert_ne!(marks[0], marks[1], "each set of arguments has its own run");
+}
+
+#[test]
+fn a_worker_turn_asks_for_base_merge_and_resumes_in_the_same_step_with_the_merge_in_the_clone() {
+    let world = World::new();
+    world.write_adapter(|text| {
+        text.replacen(
+            "reads = [\"approved-plan.md\", \"refine.md\", \"answers.md\"]",
+            "reads = [\"approved-plan.md\", \"refine.md\", \"answers.md\"]\nrequests = [\"base.merge\"]",
+            1,
+        )
+        .replacen(
+            "[jobs.proof]",
+            "[jobs.base-merge]\ntimeout = 120\ncommand = \"git fetch --quiet origin +refs/heads/main:refs/remotes/origin/main && git merge --no-ff --no-commit -m 'Merge main' origin/main\"\ndoc = \"base-merge.md\"\n\n[jobs.proof]",
+            1,
+        )
+    });
+    simple_scenarios(&world);
+    world.scenario(
+        "builder",
+        "build",
+        json!([
+            ends_with(
+                json!({"kind": "requests", "summary": "The change needs the new work of main.", "requests": [
+                    {"verb": "base.merge", "args": {}},
+                    {"verb": "tracker.issue", "args": {"key": "DEMO-13"}}
+                ]})
+            ),
+            runs_then(
+                &format!("git commit -q --no-edit && {BUILD_COMMAND}"),
+                result(
+                    "Built.",
+                    &[("pr.md", "Add subtract\n\nThe calculator can subtract.")]
+                )
+            )
+        ]),
+    );
+    take_and_approve(&world);
+    // The base moves on after the branch starts: another ticket puts NOTES.md on main.
+    let side = world.world.join("side");
+    world.world_cmd(&["clone", world.root(), side.to_str().unwrap()]);
+    let tip = world.commit_in(
+        &side,
+        &[("NOTES.md", "Work of another ticket.\n")],
+        "Add notes",
+    );
+    git(&side, &["push", "--quiet", "origin", "HEAD:main"]);
+
+    world.tick_to("review");
+    assert!(world.flags().is_empty(), "{:?}", world.flags());
+    let turns = step_turns(&world, "build");
+    assert_eq!(turns.len(), 2, "one turn asks, and the same step resumes");
+    assert_eq!(turns[1].resumes, turns[0].session);
+    // The step lists base.merge in `requests`, so its facts offer it with its `about`.
+    let requests = facts_of(&world, &turns[0].id)["requests"].clone();
+    let offered = requests
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["verb"] == "base.merge")
+        .and_then(|r| r["about"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    assert!(offered.contains("git commit --no-edit"), "{requests}");
+    let resumed = facts_of(&world, &turns[1].id);
+    let message = resumed["message"].as_str().unwrap().to_string();
+    assert!(
+        message.contains("- base.merge: .vision/base-merge.md (the command of the job base-merge passed). Resolve each conflict, stage the files, and commit the merge with `git commit --no-edit`"),
+        "{message}"
+    );
+    assert_eq!(
+        resumed["documents"]["base-merge.md"],
+        ".vision/base-merge.md"
+    );
+    assert!(
+        message.contains("- tracker.issue: .vision/issue-DEMO-13.json"),
+        "{message}"
+    );
+    // The runner ran the job one time, for the turn that asked.
+    let marks: Vec<String> = world
+        .ledger()
+        .events_of_ticket(KEY)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "job-run")
+        .filter_map(|e| e.external_id)
+        .filter(|m| m.contains(":request:"))
+        .collect();
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert!(
+        marks[0].ends_with(&format!(":request:{}:base-merge", turns[0].id)),
+        "{marks:?}"
+    );
+    // The turn committed the merge on the branch, then its own change.
+    let clone = world.clone();
+    git(clone, &["merge-base", "--is-ancestor", &tip, "HEAD"]);
+    assert_eq!(
+        git(clone, &["log", "--format=%s", "-n", "2"]),
+        "Add subtract\nMerge main"
+    );
+    let parents = git(clone, &["rev-list", "--parents", "-n", "1", "HEAD~1"]);
+    assert_eq!(parents.split_whitespace().count(), 3, "{parents}");
 }
 
 #[test]

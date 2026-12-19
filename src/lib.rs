@@ -17,10 +17,12 @@ pub mod exit;
 pub mod explainer;
 pub mod friendly;
 pub mod init;
+pub mod inspector;
 pub mod install;
 pub mod journal;
 pub mod ledger;
 pub mod lock;
+pub mod mechanic;
 pub mod memory;
 pub mod models;
 pub mod paths;
@@ -87,6 +89,9 @@ fn dispatch(ctx: &Ctx, command: Command) -> Result<()> {
         Command::Questions(command) => questions::run(ctx, command),
         Command::Memory(args) => memory::run(ctx, args),
         Command::Curate => curator::run(ctx),
+        Command::Inspect => inspector::commands::inspect(ctx),
+        Command::Tasks { all, json } => inspector::commands::list(ctx, all, json),
+        Command::Task(command) => inspector::commands::run(ctx, command),
         Command::Model(args) => models::run(ctx, args),
         Command::Executor(command) => executor::run(ctx, command),
         Command::Journal(command) => journal::run(ctx, command),

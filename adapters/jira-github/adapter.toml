@@ -187,7 +187,10 @@
 #
 # review.state is the first value that holds of: merged, closed, comments (a comment waits),
 # changes (a reviewer asks for changes and is not asked again), conflict (the open pull request
-# conflicts with its base), approved, and waiting. in-review and ready-to-merge send conflict to
+# conflicts with its base), approved, and waiting. After a round answered the change request of
+# a person and rerequest asked the person again, that request no longer stops the approval of
+# another reviewer: the ticket goes on, and a new comment or review of the person sends it back
+# to comments. in-review and ready-to-merge send conflict to
 # a merge step. Its job base-merge fetches the base branch into the base ref, such as
 # origin/main, and starts the merge of its tip into the branch in the clone, with no commit. The
 # job writes base-merge.md with each file with a conflict. Merger resolves the conflicts and
@@ -196,6 +199,11 @@
 # stops the fourth merge of the base in a ticket. A conflict that needs a decision of the
 # person ends the turn of Merger with questions. A wait step with no `conflict` in `on` gives
 # the ticket the flag needs-you at once, with the value in the reason.
+#
+# A merge step goes on to its own next, so it cannot help a builder step. The builder steps
+# have requests = ["base.merge"] instead. If a fix needs newer work of the base, the turn asks
+# for base.merge. The runner runs the job base-merge outside the sandbox, and the ticket stays
+# in the step. The turn resolves the conflicts and commits the merge.
 #
 # Each turn step of a loop has a cap: fix-ci and fix-ci-review (ci_fix), qa and fix-qa
 # (qa_fix), review (review_rounds). comments has no cap: a requested change that it refuses in
@@ -363,7 +371,10 @@
 # of a worktree, so deploy.merge stages those files, commits the merge, and pushes it as a
 # fast-forward of the branch. It refuses a conflict marker left in a file of the list, a change
 # to a file with no conflict, a merge whose parents are not the tip and the head, and a branch
-# that moved.
+# that moved. GitHub can also refuse a merge that git makes with no conflict, such as a merge of
+# two branches that share more than one merge base. Then the merge waits in the folder too, and
+# deploy-conflict.md lists no file: Merger makes sure that the merge is right, and deploy.merge
+# commits it as git made it.
 # With no `conflict`, such a failure sets the flag needs-you, and the merge waits in its folder
 # for the person.
 #
@@ -492,6 +503,7 @@ agent = "builder"
 turn = "worker"
 before = [{ verb = "tracker.move", args = { status = "in_progress" } }]
 reads = ["approved-plan.md", "refine.md", "answers.md"]
+requests = ["base.merge"]
 expects = ["commits", "clean", "doc:pr.md", { job = "proof", args = { plan = "{doc:approved-plan.md}" } }]
 next = "review"
 
@@ -526,6 +538,7 @@ kind = "turn"
 agent = "builder"
 turn = "worker"
 reads = ["qa.md", "approved-plan.md"]
+requests = ["base.merge"]
 with = { env = "local" }
 expects = ["clean", "doc:fix-notes.md"]
 cap = "qa_fix"
@@ -564,6 +577,7 @@ agent = "builder"
 turn = "worker"
 before = ["job:ci-log"]
 reads = ["ci-log.txt", "approved-plan.md"]
+requests = ["base.merge"]
 expects = ["commits", "clean", { job = "proof", args = { plan = "{doc:approved-plan.md}" } }]
 after = ["git.push"]
 cap = "ci_fix"
@@ -620,6 +634,7 @@ agent = "builder"
 turn = "worker"
 before = ["job:ci-log"]
 reads = ["ci-log.txt", "approved-plan.md"]
+requests = ["base.merge"]
 expects = ["commits", "clean", { job = "proof", args = { plan = "{doc:approved-plan.md}" } }]
 after = ["git.push"]
 cap = "ci_fix"
@@ -770,7 +785,16 @@ mode = "auto"
 
 [verbs."jira.issue"]
 read = true
-about = "One Jira issue as issue-<KEY>.json: title, description, status, parent, comments. args: key (default: the ticket)"
+about = "One Jira issue as issue-<KEY>.json: title, description, status, parent, comments, attachments. args: key (default: the ticket)"
+
+# tracker.attachments gives the images of the issue of the ticket as the image documents
+# attachment-<id>.<ext>. At the entry of each turn step, the core asks it for each image of
+# issue.json that the ticket folder does not have yet, and each turn gets the images (design
+# section 7.2). Without this verb, a turn gets no image.
+[verbs."tracker.attachments"]
+read = true
+timeout = 120
+about = "The images attached to the issue as attachment-<id>.<ext>, at most 5 in one call. Each turn gets them already, so ask only for a new one. args: ids (default: each image)"
 
 [verbs."jira.search"]
 read = true
@@ -803,12 +827,21 @@ about = "The end of the log of each failed job of a CI run as ci-log-<run>.txt. 
 #   env = "plain"                        # or "full": the environment of the tick
 #   secrets = true                       # optional: each secret of [secrets], by its name
 #   timeout = 600                        # seconds. The default is 300.
+#   about = "..."                        # optional: a turn can ask for the job (see below)
 #
 # The command runs with `sh -c` in the clone of the ticket, or in the adapter folder when the
 # ticket has no clone. It gets VISION_KEY, VISION_CLONE, VISION_BRANCH, VISION_HEAD, and
-# VISION_BASE, so it reads no argument. Exit code 0 passes, and each other code fails. The last
-# lines of its standard error are the detail of a failure, with each secret masked. The document
-# gets the standard output after a pass and after a failure, so a later turn reads it. The key
+# VISION_BASE, and the arguments of the call as the JSON object VISION_ARGS, so it reads no
+# argument. A turn step can list a job with about in requests, as requests = ["job:signin"]. Its
+# turn then asks for the job with a result of the kind requests and the arguments that it
+# chooses. The runner runs the job outside the sandbox, and the session resumes with its
+# document. about is the line that the facts file gives the turn: what the job does and which
+# arguments it takes. A member of a team lists its jobs in its own requests, and a job of this
+# adapter with no command, such as app-start, can have about too: it gets the arguments as args
+# of its call. The command reads the arguments as data. Exit code 0 passes, and each
+# other code fails. The last lines of its standard error are the detail of a failure, with each
+# secret masked. The document gets the standard output after a pass and after a failure, so a
+# later turn reads it. The key
 # env is plain by default: PATH, HOME, LANG, and TMPDIR. With env = "full", the command gets the
 # environment of the tick, for a command that needs the login of the person, such as a cookie
 # import that reads the Keychain. A variable that holds a secret stays out of it, unless the job

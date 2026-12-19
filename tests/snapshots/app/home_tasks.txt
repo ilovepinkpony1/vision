@@ -1,0 +1,32 @@
+ ‹  ›  ◆ VISION                                             engine ● on   5h ━━━━━━ 31%  7d ━━━━━━ 71%  14:30
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+   In progress 2    To take 2    Ready to merge 0    Vision tasks 2            last review 45m ago · each 4h
+ ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+ │ ▸ V-4    Start the local app again when its login page does not answer     high    agent works       12m │
+ │   V-6    Say in the stop of the regression job that the VPN is off         medium  approved          30m │
+ │   V-7    Merge staging into the deploy branch before the deploy step       high    waits for you     45m │
+ │   V-8    Name the expired login of Claude in the stop of a turn            low     waits for you     45m │
+ │   V-2    Cut log.md of the wiki before the Librarian reads it              medium  done            1d 1h │
+ │   V-3    Ask for the token of the forge once a day                         low     rejected        2d 0h │
+ ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  THIS WEEK   $23.84 spent    2 tickets finished    11 of 14 questions answered without you
+
+
+ ↑↓ move   enter open   i inspect now   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
+

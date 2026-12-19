@@ -57,6 +57,8 @@ mod snapshots;
 mod support;
 #[path = "app/take_over.rs"]
 mod take_over;
+#[path = "app/tasks.rs"]
+mod tasks;
 #[path = "app/update.rs"]
 mod update;
 #[path = "app/worker.rs"]

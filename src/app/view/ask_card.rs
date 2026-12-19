@@ -540,7 +540,11 @@ fn refusal(app: &App, set: &QuestionSet) -> Option<(usize, String)> {
 
 /// One line of input with its cursor. A long text shows the part around the cursor.
 fn line_row(rows: &mut Rows, line: &Line) {
-    let room = TEXT - 2;
+    line_row_in(rows, line, TEXT - 2);
+}
+
+/// [`line_row`] for a card whose text has `room` cells.
+pub(super) fn line_row_in(rows: &mut Rows, line: &Line, room: usize) {
     let chars: Vec<char> = line.text().chars().collect();
     let cursor = line.cursor().min(chars.len());
     let mut start = 0;

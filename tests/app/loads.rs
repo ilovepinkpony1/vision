@@ -200,6 +200,7 @@ fn old_local(paths: &Paths, wall: OffsetDateTime) -> Local {
         jobs_ended: 0,
         panes: Vec::new(),
         resets: [reset(Window::FiveHour), reset(Window::SevenDay)],
+        inspector: Default::default(),
     }
 }
 

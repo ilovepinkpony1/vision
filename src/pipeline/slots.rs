@@ -200,6 +200,7 @@ pub(crate) fn assign(
     let adapter = adapter::load(ctx)?;
     let at = time::rfc3339(now);
     let mut tickets = active_tickets(ledger)?;
+    clean_ended(ctx, ledger, &adapter, &clones, &tickets)?;
     let waits = waits_of(ledger, &tickets);
     let queue = queue_of(ctx, ledger, &adapter, &tickets, &waits, new.is_some());
     let mut slots = slots_of(&clones, &tickets);
@@ -663,6 +664,95 @@ fn session_waits(ledger: &Ledger, ticket: &Ticket) -> bool {
                 .is_some_and(|c| c >= visit.at.as_str())
             && !ledger.questions_resumed(&card.turn).unwrap_or(true)
     })
+}
+
+/// The folder of the refs that keep the changes that a ticket left in its clone at its end:
+/// `refs/vision/leftover/<key>/<commit>`.
+pub const LEFTOVER: &str = "refs/vision/leftover";
+
+/// Cleans each clone that a ticket left with changes at its end, so that the clone is a free
+/// slot again. No ticket that goes on names such a clone, its work tree has changes, and it is
+/// on the branch of a ticket that reached its end. An example is a merge of the job base-merge
+/// that no turn committed before a person merged the pull request. No ticket comes back for
+/// such changes, so else they keep the slot from each other ticket. The changes go under
+/// [`LEFTOVER`] first, and the event `slot` of the ended ticket has `cleaned` and `kept`. A
+/// clone that git cannot clean stays as it is, with a log line.
+fn clean_ended(
+    ctx: &Ctx,
+    ledger: &Ledger,
+    adapter: &Adapter,
+    clones: &[PathBuf],
+    tickets: &[Ticket],
+) -> Result<()> {
+    let dirty: Vec<(&PathBuf, String)> = clones
+        .iter()
+        .filter(|clone| {
+            !tickets
+                .iter()
+                .any(|t| t.clone_dir().is_ok_and(|d| same_dir(&d, clone)))
+        })
+        .filter(|clone| clone.is_dir() && git::is_repo_root(clone))
+        .filter(|clone| dirty_lines(clone).is_ok_and(|d| !d.is_empty()))
+        .filter_map(|clone| {
+            let branch = git::run(clone, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok()?;
+            Some((clone, branch))
+        })
+        .collect();
+    if dirty.is_empty() {
+        return Ok(());
+    }
+    let ended: Vec<Ticket> = ledger
+        .tickets()?
+        .into_iter()
+        .filter_map(|row| Ticket::of(row).ok())
+        .filter(|t| !t.key.is_reserved() && t.counts.finished.is_some())
+        .collect();
+    for (clone, branch) in dirty {
+        let Some(ticket) = ended.iter().find(|t| {
+            let of = t.row.branch.clone().filter(|b| !b.trim().is_empty());
+            of.unwrap_or_else(|| adapter.branch_for(&t.key)) == branch
+        }) else {
+            continue;
+        };
+        let key = ticket.key.as_str();
+        let text = clone.display().to_string();
+        match keep_leftovers(ctx, clone, key) {
+            Ok(kept) => {
+                ledger.add_event(&Event::now("tick", "slot").ticket(key).detail(json!({
+                    "cleaned": text, "kept": kept, "step": ticket.state(),
+                })))?;
+                ctx.log(&format!(
+                    "slots: {key} left changes in the clone {text} at its end: they are in {kept}, and the clone is clean again"
+                ));
+            }
+            Err(e) => ctx.log(&format!(
+                "slots: could not clean the clone {text}, which {key} left with changes at its end: {e:#}"
+            )),
+        }
+    }
+    Ok(())
+}
+
+/// Keeps each change of the work tree of `clone` under a ref of [`LEFTOVER`], with each new
+/// file and an unfinished merge as it is. Then the work tree is clean at the last commit, and no
+/// merge waits. The branch keeps its commits. Gives the ref.
+fn keep_leftovers(ctx: &Ctx, clone: &Path, key: &str) -> Result<String> {
+    let config = ctx.config()?;
+    let (name, email) = crate::turn::identity(&config.user, &config.git);
+    let author = git::Author {
+        name: &name,
+        email: &email,
+    };
+    git::run(clone, &["add", "--all"])?;
+    let message = format!("vision: the changes that {key} left at its end");
+    let commit = git::run_as(clone, &["stash", "create", &message], author)?;
+    if commit.trim().is_empty() {
+        bail!("git stash create kept no change");
+    }
+    let kept = format!("{LEFTOVER}/{key}/{}", short(&commit));
+    git::run(clone, &["update-ref", &kept, &commit])?;
+    git::run(clone, &["reset", "--hard", "--quiet"])?;
+    Ok(kept)
 }
 
 /// The slots in the order of `clones`: who holds each one, and whether it is free.

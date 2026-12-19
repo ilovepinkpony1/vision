@@ -269,9 +269,9 @@ impl Step {
     }
 
     /// One member of a team step as a step of its own: its agent, its kind of turn, its reads
-    /// (after the reads of the step), its end facts, and its rounds. It has no `before`, no
-    /// `after`, no `fail`, and no cap: those belong to the team step. Its `next` says that
-    /// the member is done.
+    /// (after the reads of the step), its requests, its end facts, and its rounds. It has no
+    /// `before`, no `after`, no `fail`, and no cap: those belong to the team step. Its `next`
+    /// says that the member is done.
     pub fn member_view(&self, member: &Member) -> Step {
         let (reads, with) = match &self.kind {
             StepKind::Turn(turn) => (turn.reads.clone(), turn.with.clone()),
@@ -293,6 +293,7 @@ impl Step {
                 findings: None,
                 team: Vec::new(),
                 fixes: None,
+                requests: member.requests.clone(),
             }),
             next: self.next.clone(),
             on: BTreeMap::new(),
@@ -327,6 +328,10 @@ pub struct Member {
     /// The turns that one visit gets for failed end facts of this member: `rounds` of the
     /// member, else `rounds` of the step.
     pub rounds: u32,
+    /// `requests` of the member: the jobs (`job:<name>`) that only its own turn can ask for, as
+    /// with `requests` of a step without team. Never [`BASE_MERGE`]: the merge changes the
+    /// clone that each member works in.
+    pub requests: Vec<String>,
 }
 
 /// The kinds of step (section 11).
@@ -391,6 +396,30 @@ pub struct TurnStep {
     /// `fixes`: the document of the step that lists the findings that its turn fixed, such as
     /// `cr-fixed.md`. With the key `minor` of `on`, fixes of minor findings only go there.
     pub fixes: Option<String>,
+    /// `requests`: the verbs that the turn can ask for next to the read verbs: [`BASE_MERGE`],
+    /// and a job of `[jobs]` as `job:<name>` (see [`JOB_REQUEST`]). Empty for a team step: a
+    /// member lists its jobs in its own `requests` (see [`Member::requests`]).
+    pub requests: Vec<String>,
+}
+
+/// The verb that a worker turn step can add with `requests`: the runner runs the job
+/// [`BASE_MERGE_JOB`] outside the sandbox, and the merge waits in the clone for the turn.
+pub const BASE_MERGE: &str = "base.merge";
+
+/// The job of [`BASE_MERGE`]. It starts the merge of the newest base into the branch of the
+/// ticket, with no commit.
+pub const BASE_MERGE_JOB: &str = "base-merge";
+
+/// The start of an entry of `requests` that names a job, such as `job:browser-signin`. The turn
+/// asks for that verb with a result of the kind `requests`. The runner runs the job outside the
+/// sandbox with the arguments of the request, and the session resumes with its documents.
+pub const JOB_REQUEST: &str = "job:";
+
+/// The job that an entry of `requests` names, such as `browser-signin` for
+/// `job:browser-signin`. `None` for each other entry.
+pub fn requested_job(verb: &str) -> Option<&str> {
+    verb.strip_prefix(JOB_REQUEST)
+        .filter(|name| !name.is_empty())
 }
 
 impl TurnStep {
@@ -708,6 +737,11 @@ pub struct Job {
     pub doc: Option<String>,
     /// `env`: the environment of the call. Only a job with `command` can have `full`.
     pub env: JobEnv,
+    /// `about`: one line for a session: what the job does and which arguments it takes. A job
+    /// with `command` can have it, and so can a job that a built-in adapter runs by its name,
+    /// such as app-start. A step, or a member of a team, lists such a job in `requests` as
+    /// `job:<name>`, and its turn can ask for it. `None`: no turn can ask for the job.
+    pub about: Option<String>,
     /// The keys of the table of a job that a built-in adapter knows by its name, such as the
     /// precheck of jira-github, as JSON. The call of `bin/job` gets them in `table`. Empty for
     /// each other job.
@@ -1806,6 +1840,28 @@ fn parse_jobs(
                 );
             }
         }
+        let about = string(fields.remove("about"), &format!("{at} about"), problems)
+            .map(|text| text.trim().to_string());
+        if about.as_deref().is_some_and(str::is_empty) {
+            problems.add(
+                &at,
+                "about is one line for a session: what the job does and which arguments it takes",
+            );
+        }
+        // A turn can ask only for a job that runs: a job with command, or a job that the
+        // built-in adapter runs by its name, such as app-start.
+        if about.is_some()
+            && command.is_none()
+            && !builtin.is_some_and(|b| crate::adapters::knows_job(b, &name))
+        {
+            problems.add(
+                &at,
+                match builtin {
+                    Some(b) => format!("about belongs to a job with command, or to a job that the built-in adapter {b} runs by its name, such as app-start. {b} has no job {name}"),
+                    None => "about belongs to a job with command: a turn asks for such a job with requests job:<name>".to_string(),
+                },
+            );
+        }
         // A job that a built-in adapter knows by its name can have keys of its own, such as
         // the commands of the precheck.
         let kind = builtin.and_then(|b| crate::adapters::job_settings(b, &name));
@@ -1879,7 +1935,7 @@ fn parse_jobs(
             problems.add(
                 &at,
                 format!(
-                    "`{key}` is not a key of a job. The keys: timeout, secrets, command, doc, env{more}"
+                    "`{key}` is not a key of a job. The keys: timeout, secrets, command, doc, env, about{more}"
                 ),
             );
         }
@@ -1892,6 +1948,7 @@ fn parse_jobs(
                 command: command.map(|c| c.trim().to_string()),
                 doc,
                 env,
+                about,
                 settings,
             },
         );
@@ -1948,6 +2005,7 @@ fn allowed_keys(kind: &str) -> &'static [&'static str] {
             "team",
             "when",
             "moved",
+            "requests",
         ],
         "job" => &[
             "job", "args", "expects", "before", "after", "start", "next", "cap", "when",
@@ -2737,10 +2795,23 @@ fn team(value: toml::Value, at: &str, problems: &mut Problems, rounds: u32) -> V
                 rounds
             }
         };
+        let requests = strings(
+            fields.remove("requests"),
+            &format!("{here} requests"),
+            problems,
+        );
+        for verb in &requests {
+            if requested_job(verb).is_none() {
+                problems.add(
+                    &format!("{here} requests"),
+                    format!("`{verb}` is not a verb that a member can add. A member adds only a job as {JOB_REQUEST}<name>, because {BASE_MERGE} changes the clone that each member works in"),
+                );
+            }
+        }
         for key in fields.keys() {
             problems.add(
                 &here,
-                format!("`{key}` is not a key of a member. The keys: agent, turn, expects, reads, when, rounds"),
+                format!("`{key}` is not a key of a member. The keys: agent, turn, expects, reads, when, rounds, requests"),
             );
         }
         members.push(Member {
@@ -2751,6 +2822,7 @@ fn team(value: toml::Value, at: &str, problems: &mut Problems, rounds: u32) -> V
             expect_args,
             when,
             rounds: member_rounds,
+            requests,
         });
     }
     members
@@ -2779,6 +2851,12 @@ fn turn_step(table: &mut Table, at: &str, problems: &mut Problems, rounds: u32) 
                 "a step with team moves by next when each member is done, so it has no fixes",
             );
         }
+        if table.remove("requests").is_some() {
+            problems.add(
+                at,
+                format!("a step with team has no requests: {BASE_MERGE} changes the clone that each member works in. A member lists its jobs in its own requests"),
+            );
+        }
         return TurnStep {
             agent: String::new(),
             turn: TurnKind::Reader,
@@ -2787,6 +2865,7 @@ fn turn_step(table: &mut Table, at: &str, problems: &mut Problems, rounds: u32) 
             findings,
             team: members,
             fixes: None,
+            requests: Vec::new(),
         };
     }
     let agent = string(table.remove("agent"), at, problems).unwrap_or_default();
@@ -2819,6 +2898,27 @@ fn turn_step(table: &mut Table, at: &str, problems: &mut Problems, rounds: u32) 
             );
         }
     }
+    let requests = strings(
+        table.remove("requests"),
+        &format!("{at} requests"),
+        problems,
+    );
+    for verb in &requests {
+        if verb != BASE_MERGE && requested_job(verb).is_none() {
+            problems.add(
+                &format!("{at} requests"),
+                format!("`{verb}` is not a verb that a step can add. A turn asks for each read verb with no key, and requests adds only {BASE_MERGE} and a job as {JOB_REQUEST}<name>"),
+            );
+        }
+    }
+    if requests.iter().any(|v| v == BASE_MERGE) && turn != TurnKind::Worker {
+        problems.add(
+            at,
+            format!(
+                "requests {BASE_MERGE} needs a worker turn, because the turn commits the merge"
+            ),
+        );
+    }
     TurnStep {
         agent,
         turn,
@@ -2827,6 +2927,7 @@ fn turn_step(table: &mut Table, at: &str, problems: &mut Problems, rounds: u32) 
         findings,
         team: Vec::new(),
         fixes,
+        requests,
     }
 }
 
@@ -3187,6 +3288,36 @@ fn check_links(adapter: &Adapter, problems: &mut Problems) {
         if let StepKind::Job(job) = &step.kind {
             if !job.job.is_empty() && !adapter.jobs.contains_key(&job.job) {
                 problems.add(&at, missing_job(&job.job, "job"));
+            }
+        }
+        if let StepKind::Turn(turn) = &step.kind {
+            if turn.requests.iter().any(|v| v == BASE_MERGE)
+                && !adapter.jobs.contains_key(BASE_MERGE_JOB)
+            {
+                problems.add(
+                    &at,
+                    missing_job(BASE_MERGE_JOB, &format!("requests {BASE_MERGE}")),
+                );
+            }
+            // The jobs of the step, and the jobs of each member of its team.
+            let asks = turn.requests.iter().map(|verb| (at.clone(), verb)).chain(
+                turn.team.iter().flat_map(|member| {
+                    let here = format!("{at} team member `{}`", member.agent);
+                    member.requests.iter().map(move |verb| (here.clone(), verb))
+                }),
+            );
+            for (here, verb) in asks {
+                let Some(job) = requested_job(verb) else {
+                    continue;
+                };
+                match adapter.jobs.get(job) {
+                    None => problems.add(&here, missing_job(job, &format!("requests {verb}"))),
+                    Some(spec) if spec.about.is_none() => problems.add(
+                        &here,
+                        format!("requests {verb}: the job {job} has no about, the line that tells a session what the job does and which arguments it takes"),
+                    ),
+                    Some(_) => {}
+                }
             }
         }
         if let Some(cap) = &step.cap {
@@ -3659,7 +3790,7 @@ url = "http://localhost:3000"
             ("timeout = 60\ncap_max = \"10m\"", "timeout is 60 s, but the job precheck needs more than 600 s"),
             ("lint = [\"ssh deploy@host make\"]", "the executor refuses: a shell on a remote machine (ssh)"),
             ("command = \"x\"\nspecs = \"y\"", "a job with command runs that command, so it has none of the keys of the job precheck"),
-            ("speks = \"x\"", "`speks` is not a key of a job. The keys: timeout, secrets, command, doc, env, lint, specs"),
+            ("speks = \"x\"", "`speks` is not a key of a job. The keys: timeout, secrets, command, doc, env, about, lint, specs"),
         ] {
             let text = builtin.replacen("[jobs.lint]", &format!("[jobs.precheck]\n{keys}\n\n[jobs.lint]"), 1);
             let err = error(&text);
@@ -4889,6 +5020,180 @@ url = "http://localhost:3000"
             let err = error(&text);
             assert!(err.contains(expected), "expected `{expected}` in:\n{err}");
         }
+    }
+
+    #[test]
+    fn a_worker_turn_step_can_add_base_merge_to_its_requests_and_the_loader_refuses_each_misuse() {
+        let text = with(
+            "cap = \"review_rounds\"",
+            "cap = \"review_rounds\"\nrequests = [\"base.merge\"]",
+        )
+        .replacen("[jobs.lint]", "[jobs.base-merge]\n\n[jobs.lint]", 1);
+        let adapter = parse(&text).unwrap();
+        let StepKind::Turn(build) = &adapter.step("build").unwrap().kind else {
+            panic!("build is a turn step");
+        };
+        assert_eq!(build.requests, [BASE_MERGE]);
+        let StepKind::Turn(refine) = &adapter.step("refine").unwrap().kind else {
+            panic!("refine is a turn step");
+        };
+        assert!(refine.requests.is_empty());
+        let on_reader = text.replacen(
+            "after = [\"tracker.describe\"]",
+            "after = [\"tracker.describe\"]\nrequests = [\"base.merge\"]",
+            1,
+        );
+        let on_team = investigate_with(
+            "reads = [\"issue.json\", \"refine.md\"]\nteam",
+            "reads = [\"issue.json\", \"refine.md\"]\nrequests = [\"base.merge\"]\nteam",
+        );
+        let cases: Vec<(String, &str)> = vec![
+            (text.replacen("requests = [\"base.merge\"]", "requests = [\"git.push\"]", 1), "step `build` requests: `git.push` is not a verb that a step can add"),
+            (text.replacen("requests = [\"base.merge\"]", "requests = \"base.merge\"", 1), "step `build` requests: it must be a list of strings"),
+            (text.replacen("[jobs.base-merge]\n\n", "", 1), "step `build`: requests base.merge names the job `base-merge`, which is not in [jobs]"),
+            (on_reader, "step `refine`: requests base.merge needs a worker turn, because the turn commits the merge"),
+            (on_team, "step `investigate`: a step with team has no requests"),
+        ];
+        for (text, expected) in cases {
+            let err = error(&text);
+            assert!(err.contains(expected), "expected `{expected}` in:\n{err}");
+        }
+    }
+
+    #[test]
+    fn a_turn_step_can_ask_for_a_job_with_about_and_the_loader_refuses_each_misuse() {
+        let about = "about = \"A browser that is signed in. args: login\"\n";
+        let text = with(
+            "after = [\"tracker.describe\"]",
+            "after = [\"tracker.describe\"]\nrequests = [\"job:signin\"]",
+        )
+        .replacen(
+            "[jobs.lint]",
+            &format!("[jobs.signin]\ncommand = \"./bin/signin\"\n{about}\n[jobs.lint]"),
+            1,
+        );
+        let adapter = parse(&text).unwrap();
+        // A reader turn can ask for a job: the job, not the turn, changes what it changes.
+        let StepKind::Turn(refine) = &adapter.step("refine").unwrap().kind else {
+            panic!("refine is a turn step");
+        };
+        assert_eq!(refine.requests, ["job:signin"]);
+        assert_eq!(
+            adapter.jobs["signin"].about.as_deref(),
+            Some("A browser that is signed in. args: login")
+        );
+        assert_eq!(requested_job("job:signin"), Some("signin"));
+        assert_eq!(requested_job("job:"), None);
+        assert_eq!(requested_job(BASE_MERGE), None);
+        let cases: Vec<(String, &str)> = vec![
+            (
+                text.replacen("requests = [\"job:signin\"]", "requests = [\"job:\"]", 1),
+                "step `refine` requests: `job:` is not a verb that a step can add",
+            ),
+            (
+                text.replacen(
+                    "requests = [\"job:signin\"]",
+                    "requests = [\"job:login\"]",
+                    1,
+                ),
+                "step `refine`: requests job:login names the job `login`, which is not in [jobs]",
+            ),
+            (
+                text.replacen(about, "", 1),
+                "step `refine`: requests job:signin: the job signin has no about",
+            ),
+            (
+                text.replacen("command = \"./bin/signin\"\n", "", 1),
+                "about belongs to a job with command",
+            ),
+            (
+                text.replacen(about, "about = \" \"\n", 1),
+                "about is one line for a session",
+            ),
+        ];
+        for (text, expected) in cases {
+            let err = error(&text);
+            assert!(err.contains(expected), "expected `{expected}` in:\n{err}");
+        }
+    }
+
+    #[test]
+    fn a_member_of_a_team_can_ask_for_a_job_of_its_own_and_the_loader_refuses_each_misuse() {
+        let repro = "{ agent = \"repro\", turn = \"worker\", expects = [\"doc:findings-repro.md\", \"clean\"], when = [\"bug\"] }";
+        let about = "about = \"A browser outside the sandbox. args: none\"\n";
+        let text = investigate_with(
+            repro,
+            &repro.replacen(" }", ", requests = [\"job:browser\"] }", 1),
+        )
+        .replacen(
+            "[jobs.proof]",
+            &format!("[jobs.browser]\ncommand = \"./bin/browser\"\n{about}\n[jobs.proof]"),
+            1,
+        );
+        let adapter = parse(&text).unwrap();
+        let step = adapter.step("investigate").unwrap();
+        let StepKind::Turn(turn) = &step.kind else {
+            panic!("investigate is a turn step");
+        };
+        // The step lists no request of its own: the job belongs to the member.
+        assert!(turn.requests.is_empty());
+        let member = step.member("repro").unwrap();
+        assert_eq!(member.requests, ["job:browser"]);
+        let StepKind::Turn(view) = &step.member_view(member).kind else {
+            panic!("a member view is a turn step");
+        };
+        assert_eq!(
+            view.requests,
+            ["job:browser"],
+            "the turn of the member can ask"
+        );
+        let StepKind::Turn(other) = &step.member_view(step.member("cause").unwrap()).kind else {
+            panic!("a member view is a turn step");
+        };
+        assert!(other.requests.is_empty(), "another member cannot ask");
+        let here = "step `investigate` team member `repro`";
+        let cases: Vec<(String, String)> = vec![
+            (text.replacen("requests = [\"job:browser\"]", "requests = [\"base.merge\"]", 1), format!("{here} requests: `base.merge` is not a verb that a member can add")),
+            (text.replacen("requests = [\"job:browser\"]", "requests = \"job:browser\"", 1), format!("{here} requests: it must be a list of strings")),
+            (text.replacen("requests = [\"job:browser\"]", "requests = [\"job:login\"]", 1), format!("{here}: requests job:login names the job `login`, which is not in [jobs]")),
+            (text.replacen(about, "", 1), format!("{here}: requests job:browser: the job browser has no about")),
+            (text.replacen("requests = [\"job:browser\"]", "requsts = [\"job:browser\"]", 1), format!("{here}: `requsts` is not a key of a member. The keys: agent, turn, expects, reads, when, rounds, requests")),
+        ];
+        for (text, expected) in cases {
+            let err = error(&text);
+            assert!(err.contains(&expected), "expected `{expected}` in:\n{err}");
+        }
+    }
+
+    #[test]
+    fn a_job_that_the_built_in_adapter_runs_by_its_name_can_have_about() {
+        let builtin = with(
+            "base = \"origin/trunk\"",
+            "scripts = \"builtin:jira-github\"",
+        );
+        let about = "about = \"Starts the app of the clone. args: env\"\n";
+        let text = builtin.replacen(
+            "[jobs.app-start]\n",
+            &format!("[jobs.app-start]\n{about}"),
+            1,
+        );
+        let adapter = parse(&text).unwrap();
+        assert_eq!(
+            adapter.jobs["app-start"].about.as_deref(),
+            Some("Starts the app of the clone. args: env")
+        );
+        assert!(adapter.jobs["app-start"].command.is_none());
+        // A job with no command that the built-in adapter does not run cannot have about: no
+        // turn could get an answer from it.
+        let err = error(&builtin.replacen(
+            "[jobs.lint]",
+            &format!("[jobs.signin]\n{about}\n[jobs.lint]"),
+            1,
+        ));
+        assert!(
+            err.contains("about belongs to a job with command, or to a job that the built-in adapter jira-github runs by its name, such as app-start. jira-github has no job signin"),
+            "{err}"
+        );
     }
 
     #[test]

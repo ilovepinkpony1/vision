@@ -1374,9 +1374,48 @@ pub fn retry(ctx: &Ctx, key: &TicketKey, to: Option<&str>, new_branch: bool) -> 
     ctx.require_setup()?;
     let _lock = wait_for_lock(ctx)?;
     let ledger = ctx.ledger()?;
+    let text = retry_with(ctx, &ledger, key, to, new_branch, None)?;
+    println!("{text}");
+    Ok(())
+}
+
+/// The retry of the Mechanic (section 11.8), in a pass that holds the lock of the tick: the step
+/// starts again, as after `vision retry KEY`, because the repair jobs of the Mechanic passed.
+/// `why` says what the Mechanic found, and the next turn gets it in its message. The tick records
+/// the retry, and the person gets no row. Gives the text of the retry.
+pub fn retry_after_repair(
+    ctx: &Ctx,
+    ledger: &Ledger,
+    key: &TicketKey,
+    why: &str,
+) -> Result<String> {
+    retry_with(ctx, ledger, key, None, false, Some(why))
+}
+
+/// The work of [`retry`], in a pass that holds the lock. `repaired` is the finding of the
+/// Mechanic for its retry, and `None` for a retry of the person. Gives the text for the person.
+fn retry_with(
+    ctx: &Ctx,
+    ledger: &Ledger,
+    key: &TicketKey,
+    to: Option<&str>,
+    new_branch: bool,
+    repaired: Option<&str>,
+) -> Result<String> {
     let config = ctx.config()?;
+    // Who started the step again, and what the Mechanic found, for the message of the next turn.
+    let (who, found) = match repaired {
+        Some(why) => {
+            let why = why.trim().trim_end_matches('.');
+            (
+                "Vision's Mechanic repaired the tools of the machine",
+                format!(" What the Mechanic found: {why}."),
+            )
+        }
+        None => ("The person ran `vision retry`", String::new()),
+    };
     let adapter = adapter::load_with(config, &ctx.paths)?;
-    let mut ticket = ticket_of(&ledger, key)?;
+    let mut ticket = ticket_of(ledger, key)?;
     if ticket.counts.finished.is_some() {
         bail!("{key} is done, so there is nothing to retry");
     }
@@ -1384,7 +1423,7 @@ pub fn retry(ctx: &Ctx, key: &TicketKey, to: Option<&str>, new_branch: bool) -> 
         bail!("{key} is stopped. Run `vision take {key}` to start it again");
     }
     let target = to.map(|name| known_step(&adapter, name)).transpose()?;
-    refuse_busy(ctx, &ledger, key)?;
+    refuse_busy(ctx, ledger, key)?;
     let Some(step) = adapter.step(ticket.state()).cloned() else {
         bail!(
             "{key} is at the step {}, which is not in the adapter {}. Fix adapter.toml, or run `vision stop {key}`",
@@ -1398,14 +1437,13 @@ pub fn retry(ctx: &Ctx, key: &TicketKey, to: Option<&str>, new_branch: bool) -> 
         // starts a new session, because the old one knows only the old branch.
         let target = target.unwrap_or_else(|| step.clone());
         refuse_end(&adapter, key, &target, None)?;
-        let text = new_branch_move(ctx, &ledger, &adapter, ticket, &target)?;
-        println!("{text}");
-        return Ok(());
+        let text = new_branch_move(ctx, ledger, &adapter, ticket, &target)?;
+        return Ok(text);
     }
     // The person continues a paused ticket at a named step: the rules run, with one call of
     // observe, before anything changes.
     let checked = match (&target, paused) {
-        (Some(_), true) => resume::check(ctx, &ledger, &adapter, &ticket, false),
+        (Some(_), true) => resume::check(ctx, ledger, &adapter, &ticket, false),
         _ => None,
     };
     if let Some(target) = &target {
@@ -1422,16 +1460,15 @@ pub fn retry(ctx: &Ctx, key: &TicketKey, to: Option<&str>, new_branch: bool) -> 
                 "run `vision retry {key} --step {}` again",
                 to.unwrap_or(&step.id)
             );
-            Some(head_for_continue(ctx, &ledger, &ticket, checked, &again)?)
+            Some(head_for_continue(ctx, ledger, &ticket, checked, &again)?)
         }
         None => None,
     };
     if let Some(target) = target.filter(|t| t.id != step.id) {
-        let text = move_ticket(ctx, &ledger, ticket, &target, resumed.as_ref(), None)?;
-        println!("{text}");
-        return Ok(());
+        let text = move_ticket(ctx, ledger, ticket, &target, resumed.as_ref(), None)?;
+        return Ok(text);
     }
-    let released = executor::release_failed(&ledger, key)?;
+    let released = executor::release_failed(ledger, key)?;
     let cleared = clear(&mut ticket, &[NEEDS_YOU, PAUSED]);
     // A step whose turn result held and that stopped at an operation goes on with its `after`
     // verbs: a new turn would redo work that is done.
@@ -1441,7 +1478,7 @@ pub fn retry(ctx: &Ctx, key: &TicketKey, to: Option<&str>, new_branch: bool) -> 
     if visit.step == step.id && !paused {
         for member in step.team() {
             let turns =
-                super::machine::agent_turns(&ledger, &ticket, &step.id, &member.agent, true)?;
+                super::machine::agent_turns(ledger, &ticket, &step.id, &member.agent, true)?;
             if visit.team_held.contains(&member.agent)
                 || turns
                     .last()
@@ -1455,7 +1492,7 @@ pub fn retry(ctx: &Ctx, key: &TicketKey, to: Option<&str>, new_branch: bool) -> 
     // the visit stopped.
     let visit_rows = match &step.kind {
         StepKind::Turn(turn) if turn.team.is_empty() && !paused && visit.step == step.id => {
-            visit_turns(&ledger, key, &step.id, visit.turns)?
+            visit_turns(ledger, key, &step.id, visit.turns)?
         }
         _ => Vec::new(),
     };
@@ -1534,19 +1571,19 @@ pub fn retry(ctx: &Ctx, key: &TicketKey, to: Option<&str>, new_branch: bool) -> 
                 next.resume = session;
             } else if let (Some(session), Some(reason)) = (&session, &cleared.reason) {
                 next.message = Some(format!(
-                    "Your last turn of this step stopped with no result: {reason}. The person ran `vision retry`, and this turn resumes your session. Your work of that turn is in the clone. Read the state of the clone first, then finish the step."
+                    "Your last turn of this step stopped with no result: {reason}. {who}, and this turn resumes your session. Your work of that turn is in the clone. Read the state of the clone first, then finish the step.{found}"
                 ));
                 next.resume = Some(session.clone());
             } else if let Some(reason) = &cleared.reason {
                 next.message = Some(format!(
-                    "This step starts again after it stopped: {reason}. The person ran `vision retry`. Read the state of the clone first, then do the step."
+                    "This step starts again after it stopped: {reason}. {who}. Read the state of the clone first, then do the step.{found}"
                 ));
             }
         }
         ticket.counts.visit = Some(next.clone());
         new_visit = Some(next);
     }
-    in_tx(&ledger, |ledger| {
+    in_tx(ledger, |ledger| {
         ledger.set_ticket_state(
             key.as_str(),
             &step.id,
@@ -1575,26 +1612,44 @@ pub fn retry(ctx: &Ctx, key: &TicketKey, to: Option<&str>, new_branch: bool) -> 
                 ))?;
             }
             None => {
-                ledger.add_human(&HumanRow {
-                    at: now.clone(),
-                    ticket: Some(key.to_string()),
-                    kind: "retry".into(),
-                    object: key.to_string(),
-                    value: Some(step.id.clone()),
-                    reason: cleared.reason.clone(),
-                    seconds: cleared.seconds,
-                })?;
-                ledger.add_event(&Event::now("user", "retry").ticket(key.as_str()).detail(
-                    json!({
-                        "step": step.id, "cleared": cleared.flags, "released": released,
-                        "new_visit": new_visit.as_ref().map(|v| v.seq),
-                    }),
-                ))?;
+                // A retry of the Mechanic is no action of the person: the tick records it.
+                if repaired.is_none() {
+                    ledger.add_human(&HumanRow {
+                        at: now.clone(),
+                        ticket: Some(key.to_string()),
+                        kind: "retry".into(),
+                        object: key.to_string(),
+                        value: Some(step.id.clone()),
+                        reason: cleared.reason.clone(),
+                        seconds: cleared.seconds,
+                    })?;
+                }
+                let mut detail = json!({
+                    "step": step.id, "cleared": cleared.flags, "released": released,
+                    "new_visit": new_visit.as_ref().map(|v| v.seq),
+                });
+                if repaired.is_some() {
+                    detail["by"] = json!(crate::mechanic::MECHANIC);
+                }
+                let actor = if repaired.is_some() { "tick" } else { "user" };
+                ledger.add_event(
+                    &Event::now(actor, "retry")
+                        .ticket(key.as_str())
+                        .detail(detail),
+                )?;
             }
         }
         Ok(())
     })?;
-    ctx.log(&format!("retry: {key} at the step {}", step.id));
+    ctx.log(&format!(
+        "retry: {key} at the step {}{}",
+        step.id,
+        if repaired.is_some() {
+            ", after a repair of the Mechanic"
+        } else {
+            ""
+        }
+    ));
     let mut text = format!("{key} goes on at the step {}", step.id);
     if !cleared.flags.is_empty() {
         text.push_str(&format!(" (cleared: {})", cleared.flags.join(", ")));
@@ -1624,8 +1679,7 @@ pub fn retry(ctx: &Ctx, key: &TicketKey, to: Option<&str>, new_branch: bool) -> 
             text.push_str(&format!(". {line}"));
         }
     }
-    println!("{text}.");
-    Ok(())
+    Ok(format!("{text}."))
 }
 
 /// `vision retry KEY --new-branch`: the ticket enters the step on a new branch, the branch of the
@@ -1940,6 +1994,12 @@ pub fn event_entry(e: &EventRow) -> Option<LogEntry> {
                 "the ticket waits in the background"
             },
             field("step")
+        ),
+        "slot" if detail.get("cleaned").is_some() => format!(
+            "{} cleaned the clone {} after the end of the ticket: its changes are in {}",
+            e.actor,
+            field("cleaned"),
+            field("kept")
         ),
         "slot" => format!(
             "{} took the clone {} at the step {}",

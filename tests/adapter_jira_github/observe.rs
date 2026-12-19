@@ -630,13 +630,79 @@ fn ticket_a_change_request_of_an_app_at_the_head_lets_a_later_approval_go_on() {
         .push(comment(20, "review-bot[bot]", "Typo here"));
     assert_eq!(state_of(&t), "comments");
 
-    // A person who asks for changes still stops a later approval.
+    // A person who asks for changes and is not asked again still stops a later approval.
     {
         let mut s = w.lock();
         s.comments.truncate(2);
         s.reviews = vec![request("other"), approval("2026-11-02T12:30:00Z")];
     }
     assert_eq!(state_of(&t), "changes");
+}
+
+#[test]
+fn ticket_an_answered_change_request_of_a_person_lets_the_approval_of_another_go_on() {
+    let (t, w) = ticket_test();
+    let asked = |logins: &[&str]| {
+        Pull {
+            draft: false,
+            requested: logins.iter().map(|l| l.to_string()).collect(),
+            ..Pull::default()
+        }
+        .json()
+    };
+    {
+        let mut s = w.lock();
+        // A round answered the comment of the change request, and review.rerequest asked the
+        // person again.
+        s.pr = Some(asked(&["other"]));
+        s.comments = vec![
+            comment(10, "other", "Rename this"),
+            reply(11, "vision-bot", "Renamed.", 10),
+        ];
+        s.reviews = vec![
+            at(
+                review(5, "lead", "APPROVED"),
+                "submitted_at",
+                "2026-11-02T09:00:00Z",
+            ),
+            at(
+                review(6, "other", "CHANGES_REQUESTED"),
+                "submitted_at",
+                "2026-11-02T09:30:00Z",
+            ),
+        ];
+    }
+    // The approval goes on, also one from before the change request: the ticket does not wait
+    // for the new review of the person.
+    let facts = observe_ticket(&t, json!(7), json!({}));
+    assert_eq!(facts["review"]["state"], "approved", "{facts}");
+    assert_eq!(facts["pr"]["approved_by"], json!(["lead"]));
+    assert_eq!(facts["pr"]["changes_by"], json!(["other"]));
+
+    // A new comment of the person waits, and the ticket goes back to a round of comments.
+    w.lock().comments.push(comment(12, "other", "And this?"));
+    assert_eq!(state_of(&t), "comments");
+
+    // A comment of the person with no answer is not fixed yet, so it waits, also when it is
+    // older than the approval.
+    {
+        let mut s = w.lock();
+        s.comments.truncate(1);
+        s.reviews[0]["submitted_at"] = json!("2026-11-02T12:00:00Z");
+    }
+    assert_eq!(state_of(&t), "comments");
+
+    // A new review of the person ends the request of GitHub: a round answers it first.
+    {
+        let mut s = w.lock();
+        s.comments.push(reply(11, "vision-bot", "Renamed.", 10));
+        s.pr = Some(asked(&[]));
+    }
+    assert_eq!(state_of(&t), "changes");
+
+    // While that request waits for a round, the approval answers no comment from before it.
+    w.lock().comments.push(comment(20, "outsider", "Typo here"));
+    assert_eq!(state_of(&t), "comments");
 }
 
 #[test]

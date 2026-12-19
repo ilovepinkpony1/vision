@@ -380,6 +380,104 @@ fn a_clone_with_changes_is_no_free_slot_and_the_take_waits_until_it_is_clean() {
     assert!(flags_of(&world, KEY).is_empty());
 }
 
+/// A private demo adapter whose act step `first` runs `ci.run` in the mode ask, so the ticket
+/// holds its slot until `vision approve`. Then the ticket reaches its end.
+fn end_adapter(world: &World) {
+    world.write_adapter(|text| {
+        let scripts = text
+            .lines()
+            .find(|l| l.starts_with("scripts = "))
+            .unwrap()
+            .to_string();
+        format!(
+            r#"name = "demo"
+base = "origin/main"
+{scripts}
+
+[[step]]
+id = "first"
+kind = "act"
+run = ["ci.run"]
+next = "done"
+
+[[step]]
+id = "done"
+kind = "end"
+
+[verbs."ci.run"]
+mode = "ask"
+"#
+        )
+    });
+}
+
+#[test]
+fn a_ticket_that_ends_with_changes_in_its_clone_leaves_them_under_a_ref_and_frees_the_slot() {
+    let world = World::with_clones(1);
+    end_adapter(&world);
+    let clone = world.clone().to_path_buf();
+    let clone_text = clone.display().to_string();
+
+    // DEMO-12 holds the slot while its verb waits. A merge with no commit waits in its clone,
+    // as the job base-merge leaves one for the turn of Merger, and a file of a turn stays there.
+    world.run(&["take", KEY]).expect_code(0);
+    world.tick_until("the verb of DEMO-12 waits", LONG, |w| {
+        waits_for_approval(w, KEY)
+    });
+    let branch = branch_of(&clone);
+    git(&clone, &["switch", "--quiet", "-c", "side"]);
+    world.commit_in(
+        &clone,
+        &[("side.txt", "work of the base\n")],
+        "Work of the base",
+    );
+    git(&clone, &["switch", "--quiet", &branch]);
+    git(
+        &clone,
+        &["merge", "--quiet", "--no-ff", "--no-commit", "side"],
+    );
+    std::fs::write(clone.join("notes.txt"), "a note of a turn\n").unwrap();
+    world.run(&["take", "DEMO-13"]).expect_code(0);
+    assert_eq!(flags_of(&world, "DEMO-13"), [WAITS]);
+
+    // DEMO-12 reaches its end. No ticket can come back for its changes, so they go under a
+    // ref of Vision, and DEMO-13 takes the clean clone.
+    approve(&world, KEY);
+    world.tick_until("DEMO-13 holds the clone", LONG, |w| {
+        clone_of(w, "DEMO-13").is_some()
+    });
+    assert!(counts_of(&world, KEY)["finished"].is_string());
+    assert_eq!(branch_of(&clone), "vision/DEMO-13");
+    let merge_head = git(&clone, &["rev-parse", "--git-path", "MERGE_HEAD"]);
+    assert!(
+        !clone.join(merge_head).exists(),
+        "the merge no longer waits"
+    );
+    let cleaned: Vec<Value> = slot_events(&world, KEY)
+        .into_iter()
+        .filter(|e| e.get("cleaned").is_some())
+        .collect();
+    assert_eq!(cleaned.len(), 1, "{cleaned:?}");
+    assert_eq!(cleaned[0]["cleaned"], clone_text.as_str());
+    let kept = cleaned[0]["kept"].as_str().unwrap();
+    assert!(kept.starts_with("refs/vision/leftover/DEMO-12/"), "{kept}");
+    assert_eq!(
+        git(&clone, &["show", &format!("{kept}:notes.txt")]),
+        "a note of a turn"
+    );
+    assert_eq!(
+        git(&clone, &["show", &format!("{kept}:side.txt")]),
+        "work of the base"
+    );
+    let log = world.run(&["log", KEY]);
+    assert!(
+        log.stdout.contains(&format!(
+            "cleaned the clone {clone_text} after the end of the ticket: its changes are in {kept}"
+        )),
+        "{log:?}"
+    );
+}
+
 /// A private demo adapter whose first step opens a pull request for a branch that was never
 /// pushed: the write fails, so the ticket gets the flag `needs-you` and waits for the person.
 fn failing_adapter(world: &World) {

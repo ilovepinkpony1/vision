@@ -6,7 +6,7 @@ use super::adf;
 use super::core::{check_key, secret, truthy, Config, Error, Res};
 use super::http::{basic, check_base, segment, Call, Client};
 
-pub const ISSUE_FIELDS: [&str; 9] = [
+pub const ISSUE_FIELDS: [&str; 10] = [
     "summary",
     "status",
     "description",
@@ -16,6 +16,7 @@ pub const ISSUE_FIELDS: [&str; 9] = [
     "labels",
     "assignee",
     "priority",
+    "attachment",
 ];
 const API: &str = "/rest/api/3";
 
@@ -91,6 +92,21 @@ impl Jira {
             vec![("fields".into(), fields.join(","))],
         )?;
         Ok(truthy(Some(&value)).cloned().unwrap_or(json!({})))
+    }
+
+    /// The content of the attachment `id`. With `redirect=false`, Jira sends the file itself, and
+    /// not a redirect to its media host, which this client never follows.
+    pub fn attachment(&self, id: &str) -> Res<Vec<u8>> {
+        let response = self.client.call(
+            "GET",
+            &format!("{API}/attachment/content/{}", segment(id)),
+            &format!("read the attachment {id}"),
+            Call {
+                query: vec![("redirect".into(), "false".into())],
+                ..Call::default()
+            },
+        )?;
+        Ok(response.body)
     }
 
     pub fn set_description(&self, key: &str, doc: &Value) -> Res<()> {
@@ -203,9 +219,30 @@ impl Jira {
             "assignee": if assignee.is_empty() { Value::Null } else { json!(assignee) },
             "parent": parent,
             "comments": comments,
+            "attachments": attachments_of(&fields),
             "url": format!("{}/browse/{key}", self.base),
         }))
     }
+}
+
+/// The files attached to an issue, each with its id, file name, type, size, and time.
+pub fn attachments_of(fields: &Map<String, Value>) -> Vec<Value> {
+    let Some(Value::Array(items)) = truthy(fields.get("attachment")) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(Value::as_object)
+        .map(|a| {
+            json!({
+                "id": super::core::py_str(truthy(a.get("id")).unwrap_or(&json!(""))),
+                "name": text_or_empty(a.get("filename")),
+                "type": text_or_empty(a.get("mimeType")),
+                "size": a.get("size").and_then(Value::as_u64).unwrap_or(0),
+                "created": text_or_empty(a.get("created")),
+            })
+        })
+        .collect()
 }
 
 /// The `fields` object of an issue, or an empty one.

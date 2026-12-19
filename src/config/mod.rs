@@ -60,6 +60,12 @@ pub struct Config {
     pub sessions: Sessions,
     /// The escape check: the findings of a review bot of the team that our review missed.
     pub escapes: Escapes,
+    /// The Mechanic, which repairs the tools of the machine when a job fails on them (section
+    /// 11.8).
+    pub mechanic: Mechanic,
+    /// The Inspector, which reviews how Vision worked and proposes tasks that change Vision
+    /// (section 11.9).
+    pub inspector: Inspector,
     /// The values of the full-screen app (section 15).
     pub app: AppValues,
     /// Verb -> mode. Only `vision promote` and `vision demote` change them.
@@ -96,6 +102,8 @@ impl Default for Config {
             archive: Archive::default(),
             sessions: Sessions::default(),
             escapes: Escapes::default(),
+            mechanic: Mechanic::default(),
+            inspector: Inspector::default(),
             app: AppValues::default(),
             modes: BTreeMap::new(),
             secrets: BTreeMap::new(),
@@ -597,6 +605,25 @@ pub struct Gates {
     pub sensitive: Vec<String>,
 }
 
+/// The Mechanic (section 11.8): the jobs of the adapter that it can pick to repair the tools
+/// of the machine, such as a job that installs the gems. An empty list turns it off.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Mechanic {
+    /// The names of jobs of `adapter.toml`, each one with `command`. Vision runs only a job of
+    /// this list, outside the sandbox.
+    pub jobs: Vec<String>,
+}
+
+/// The Inspector (section 11.9): how often it reviews Vision by itself.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Inspector {
+    /// The hours between two runs that the tick starts. 0 means: no run starts by itself, and
+    /// `vision inspect` still starts one.
+    pub every_hours: u32,
+}
+
 /// How a plan gets its approval (section 11.3).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1001,6 +1028,7 @@ impl Config {
         self.check_archive()?;
         self.check_sessions()?;
         self.check_escapes()?;
+        self.check_mechanic()?;
         self.check_app()?;
         if self.codex.bin.trim().is_empty() || self.codex.bin.contains(['\0', '\n', '\r']) {
             bail!("codex.bin is the Codex binary, such as \"codex\"");
@@ -1012,7 +1040,17 @@ impl Config {
                 bail!("codex.price gives dollars for one million tokens, such as {{ input = 1.25, output = 10.0 }}, each 0 or more");
             }
         }
-        for name in ["judge", "curator", "librarian", "explainer"] {
+        if self.inspector.every_hours > 24 * 7 {
+            bail!("inspector.every_hours is the hours between two runs of the Inspector, from 0 (no run by itself) to 168");
+        }
+        for name in [
+            "judge",
+            "curator",
+            "librarian",
+            "explainer",
+            "mechanic",
+            "inspector",
+        ] {
             if self.agents.get(name).and_then(|p| p.runner) == Some(Runner::Codex) {
                 bail!("agents.{name}.runner is codex, but only a reader turn of a work agent runs on Codex. Remove the key");
             }
@@ -1082,6 +1120,19 @@ impl Config {
                 );
             }
             seen.push((real, name));
+        }
+        Ok(())
+    }
+
+    fn check_mechanic(&self) -> Result<()> {
+        let mut seen = std::collections::BTreeSet::new();
+        for job in &self.mechanic.jobs {
+            if job.trim().is_empty() || job.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                bail!("mechanic.jobs holds `{job}`, but each entry is the name of a job of adapter.toml, such as \"repair-gems\"");
+            }
+            if !seen.insert(job.as_str()) {
+                bail!("mechanic.jobs names the job {job} twice. Name each job once");
+            }
         }
         Ok(())
     }
@@ -1641,6 +1692,42 @@ board = "DEMO"
             ("[escapes]\nevery = 5\n", "escapes.every"),
             ("[escapes]\nlines = 5000\n", "escapes.lines"),
             ("[escapes]\nverb = \"\"\n", "escapes.verb"),
+        ] {
+            let err = Config::parse(text).unwrap_err();
+            assert!(format!("{err:#}").contains(part), "{text}: {err:#}");
+        }
+    }
+
+    #[test]
+    fn the_inspector_is_off_by_default_and_takes_the_hours_between_two_runs() {
+        assert_eq!(Config::default().inspector.every_hours, 0);
+        let config = Config::parse("[inspector]\nevery_hours = 4\n").unwrap();
+        assert_eq!(config.inspector.every_hours, 4);
+        let error = Config::parse("[inspector]\nevery_hours = 200\n").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("inspector.every_hours is the hours between two runs"),
+            "{error:#}"
+        );
+        assert!(Config::parse("[inspector]\nevery = 4\n").is_err());
+    }
+
+    #[test]
+    fn the_mechanic_is_off_by_default_and_names_each_job_once() {
+        assert!(Config::default().mechanic.jobs.is_empty());
+        let config =
+            Config::parse("[mechanic]\njobs = [\"repair-tools\", \"repair-gems\"]\n").unwrap();
+        assert_eq!(config.mechanic.jobs, ["repair-tools", "repair-gems"]);
+        for (text, part) in [
+            ("[mechanic]\njobs = [\"\"]\n", "mechanic.jobs holds ``"),
+            (
+                "[mechanic]\njobs = [\"brew upgrade\"]\n",
+                "each entry is the name of a job of adapter.toml",
+            ),
+            (
+                "[mechanic]\njobs = [\"repair-gems\", \"repair-gems\"]\n",
+                "names the job repair-gems twice",
+            ),
+            ("[mechanic]\ncommands = []\n", "commands"),
         ] {
             let err = Config::parse(text).unwrap_err();
             assert!(format!("{err:#}").contains(part), "{text}: {err:#}");

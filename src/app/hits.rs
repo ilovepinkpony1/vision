@@ -112,6 +112,7 @@ pub fn card_place(card: &Card) -> String {
         Card::Open(c) => format!("open {}", c.key),
         Card::Opened(c) => format!("opened {}", c.key),
         Card::RetryAll(c) => format!("retry all {}", c.key),
+        Card::Task(c) => format!("task {} {}", c.task.id, c.task.state.as_str()),
     }
 }
 

@@ -19,7 +19,7 @@
                  It resolves the merge conflicts of a deploy and of the base branch. A wrong mer…
     judge        claude-fable-5-2       high    default                                no turn yet
                  It can answer alone, so a wrong answer costs the most. Its turns are short.
-  ╭─ recommendation for scout ──────────────────────────────────────────────────────── ▼ 11 more ╮
+  ╭─ recommendation for scout ──────────────────────────────────────────────────────── ▼ 13 more ╮
   │  Fewer than 20 measured turns for a second model, so the default stays.                      │
   │                                                                                              │
   │  No turn of this agent ended yet, so nothing is measured.                                    │

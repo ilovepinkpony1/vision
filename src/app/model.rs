@@ -9,6 +9,7 @@ use time::OffsetDateTime;
 
 use super::chain::Chain;
 use super::hits::{card_place, Act, Armed, HitMap};
+use super::line::Line;
 use super::model_table::ModelsState;
 use super::msg::{Job, JobKind};
 use super::nav::{Nav, Place};
@@ -17,6 +18,7 @@ use super::now::{self, Now, Pass};
 use super::picture::{Fitted, Picture};
 use super::stats::StatsState;
 use super::view::theme::ColorMode;
+use crate::inspector::tasks::Task;
 use crate::pipeline::commands::PickRow;
 use crate::pipeline::facts::StateFacts;
 use crate::pipeline::state::{NEEDS_YOU, PAUSED};
@@ -114,6 +116,20 @@ pub enum Card {
     /// `R` on Home or in the live view: the tickets that a rule stopped for the same reason,
     /// and the retry of each one.
     RetryAll(RetryAllCard),
+    /// Enter on a row of the tab "Vision tasks": the finding of the Inspector, and the decision
+    /// of the person about it.
+    Task(TaskCard),
+}
+
+/// The card of a Vision task (section 11.9), as it showed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskCard {
+    pub task: Task,
+    /// The first row of its text that shows, for a text that is longer than the card.
+    pub scroll: usize,
+    /// The line of the reason, while the person rejects the task.
+    pub why: Option<Line>,
+    pub run: Run,
 }
 
 /// The card of `R`, as it showed: the ticket of the row or of the live view, and the flags of
@@ -415,6 +431,9 @@ pub struct Local {
     /// The reset time of the reading of each window that is in force, RFC 3339 UTC: the 5-hour
     /// window, then the 7-day window.
     pub resets: [Option<String>; 2],
+    /// The state of the Inspector and the Vision tasks that show (section 11.9). It is in a box
+    /// so that the message of the local data stays small.
+    pub inspector: Box<crate::inspector::Status>,
 }
 
 /// One ticket in progress.
@@ -525,24 +544,22 @@ pub enum HomeTab {
     Take,
     /// The tickets in progress at a merge step (`app.merge_steps`).
     Merge,
+    /// The Vision tasks: what the Inspector proposes to change in Vision itself (section
+    /// 11.9). It shows only while the Inspector is on or a task shows ([`App::tabs`]).
+    Tasks,
 }
 
 impl HomeTab {
-    /// The tabs in order: the keys `1`, `2`, and `3` open them.
-    pub const ALL: [HomeTab; 3] = [HomeTab::Work, HomeTab::Take, HomeTab::Merge];
+    /// The tabs in order: the keys `1`, `2`, `3`, and `4` open them.
+    pub const ALL: [HomeTab; 4] = [HomeTab::Work, HomeTab::Take, HomeTab::Merge, HomeTab::Tasks];
 
     pub fn label(self) -> &'static str {
         match self {
             HomeTab::Work => "In progress",
             HomeTab::Take => "To take",
             HomeTab::Merge => "Ready to merge",
+            HomeTab::Tasks => "Vision tasks",
         }
-    }
-
-    /// The tab after this one; the last tab is followed by the first.
-    pub fn next(self) -> HomeTab {
-        let at = HomeTab::ALL.iter().position(|t| *t == self).unwrap_or(0);
-        HomeTab::ALL[(at + 1) % HomeTab::ALL.len()]
     }
 }
 
@@ -622,6 +639,8 @@ pub enum Tone {
 pub enum Item<'a> {
     Held(&'a Held),
     Queue(&'a PickRow),
+    /// A Vision task, with its id as the key.
+    Task(&'a Task),
 }
 
 impl Item<'_> {
@@ -629,6 +648,7 @@ impl Item<'_> {
         match self {
             Item::Held(held) => &held.view.key,
             Item::Queue(row) => &row.key,
+            Item::Task(task) => &task.id,
         }
     }
 }
@@ -837,7 +857,7 @@ impl App {
         let held: Vec<&Held> = match tab {
             HomeTab::Work => self.held().iter().filter(|h| !self.at_merge(h)).collect(),
             HomeTab::Merge => self.held().iter().filter(|h| self.at_merge(h)).collect(),
-            HomeTab::Take => Vec::new(),
+            HomeTab::Take | HomeTab::Tasks => Vec::new(),
         };
         let (mut works, rest): (Vec<&Held>, Vec<&Held>) = held
             .into_iter()
@@ -850,8 +870,37 @@ impl App {
     pub fn items_of(&self, tab: HomeTab) -> Vec<Item<'_>> {
         match tab {
             HomeTab::Take => self.queue_rows().into_iter().map(Item::Queue).collect(),
+            HomeTab::Tasks => self.tasks().iter().map(Item::Task).collect(),
             _ => self.held_of(tab).into_iter().map(Item::Held).collect(),
         }
+    }
+
+    /// The Vision tasks of the local data: the open ones, and the ones that ended in the last
+    /// days.
+    pub fn tasks(&self) -> &[Task] {
+        self.inspector().map_or(&[], |i| i.tasks.as_slice())
+    }
+
+    /// What the local data says about the Inspector.
+    pub fn inspector(&self) -> Option<&crate::inspector::Status> {
+        self.local.data.as_ref().map(|l| &*l.inspector)
+    }
+
+    /// The tabs of Home in order. The tab "Vision tasks" shows only while the Inspector starts
+    /// runs by itself, or while a task shows.
+    pub fn tabs(&self) -> Vec<HomeTab> {
+        let tasks = self.inspector().is_some_and(|i| i.every_hours > 0) || !self.tasks().is_empty();
+        HomeTab::ALL
+            .into_iter()
+            .filter(|tab| *tab != HomeTab::Tasks || tasks)
+            .collect()
+    }
+
+    /// The tab after the open one. The last tab is followed by the first.
+    pub fn next_tab(&self) -> HomeTab {
+        let tabs = self.tabs();
+        let at = tabs.iter().position(|t| *t == self.home.tab).unwrap_or(0);
+        tabs[(at + 1) % tabs.len()]
     }
 
     /// The rows of the open tab of Home, in order.
@@ -895,6 +944,7 @@ impl App {
             Some(Card::Kill(card)) => card.run.job().is_some(),
             Some(Card::Stop(card)) => card.run.job().is_some(),
             Some(Card::Retry(card)) => card.run.job().is_some(),
+            Some(Card::Task(card)) => card.run.job().is_some(),
             Some(Card::Need(card)) => card.items.is_none(),
             _ => false,
         };

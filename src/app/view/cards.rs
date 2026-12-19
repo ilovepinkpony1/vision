@@ -1,6 +1,6 @@
 //! The cards over a screen (`modal`, `mStart`, `mQuit`, and `mHelp` of the design): the start
 //! card, the kill switch card, the quit card, the keys card of each screen, and the card of a
-//! long error. The continue card has its own module. A card keeps its width and stays in the center; the screen
+//! long error. The continue card and the card of a Vision task have their own modules. A card keeps its width and stays in the center; the screen
 //! behind it dims. Each card is a list of rows, so that its height follows its text. The card
 //! of the things that wait has its own modules.
 //!
@@ -11,7 +11,7 @@ use super::canvas::{ink, Canvas, Ink};
 use super::header::spinner;
 use super::theme::{agent_color, Rgb, T};
 use crate::app::hits::{hint, keys_of, Act};
-use crate::app::model::{App, Card, KillCard, Run, StartCard};
+use crate::app::model::{App, Card, HomeTab, KillCard, Run, StartCard};
 use crate::app::msg::Key;
 use crate::app::needs::UNBLOCK;
 use crate::app::text::{cut, width, wrap};
@@ -195,8 +195,31 @@ impl Rows {
         self.rows.push(row);
     }
 
+    /// Why an action failed: what happened, what to do, and at most six lines of the details.
+    pub(super) fn failed(&mut self, text: &str) {
+        self.text(3, "It did not work:", ink(T.bad).bold());
+        let friendly = crate::friendly::explain(text);
+        self.text(3, friendly.headline.clone(), ink(T.bad));
+        if let Some(action) = &friendly.action {
+            self.text(3, action.clone(), ink(T.fg));
+        }
+        let details = friendly
+            .details
+            .as_deref()
+            .map(|d| format!("Details: {d}"))
+            .unwrap_or_default();
+        let lines = lines_of(&details, 72);
+        let shown = lines.len().min(6);
+        for line in &lines[..shown] {
+            self.text(3, line.clone(), ink(T.bad));
+        }
+        if lines.len() > shown {
+            self.text(3, "The rest of the text is cut.", ink(T.faint));
+        }
+    }
+
     /// A spinner and a text, while an action waits or runs.
-    fn busy(&mut self, app: &App, text: &str) {
+    pub(super) fn busy(&mut self, app: &App, text: &str) {
         self.rows.push(vec![
             (3, spinner(app).to_string(), ink(T.accent)),
             (5, text.to_string(), ink(T.fg)),
@@ -205,7 +228,7 @@ impl Rows {
 }
 
 /// A text of many lines, each line wrapped to `w` cells.
-fn lines_of(text: &str, w: usize) -> Vec<String> {
+pub(super) fn lines_of(text: &str, w: usize) -> Vec<String> {
     text.lines().flat_map(|line| wrap(line, w)).collect()
 }
 
@@ -300,7 +323,7 @@ pub fn draw(app: &App, card: &Card, c: &mut Canvas) {
             crate::app::model::Screen::Live { .. } => super::live_cards::help(c),
             crate::app::model::Screen::Models => super::models::help(c),
             crate::app::model::Screen::Stats => super::stats::help(c),
-            _ => help(c),
+            _ => help(app, c),
         },
         Card::Need(card) => super::need_card::draw(app, card, c),
         Card::Error { title, text } => error(c, title, text),
@@ -309,6 +332,7 @@ pub fn draw(app: &App, card: &Card, c: &mut Canvas) {
         Card::Open(card) => super::live_cards::open(app, card, c),
         Card::Opened(card) => super::live_cards::opened(card, c),
         Card::RetryAll(card) => super::retry_all_card::draw(app, card, c),
+        Card::Task(card) => super::task_card::draw(app, card, c),
     }
 }
 
@@ -352,25 +376,7 @@ pub(super) fn action_rows_with(
         }
         Run::Running { .. } => rows.busy(app, running),
         Run::Failed(text) => {
-            rows.text(3, "It did not work:", ink(T.bad).bold());
-            let friendly = crate::friendly::explain(text);
-            rows.text(3, friendly.headline.clone(), ink(T.bad));
-            if let Some(action) = &friendly.action {
-                rows.text(3, action.clone(), ink(T.fg));
-            }
-            let details = friendly
-                .details
-                .as_deref()
-                .map(|d| format!("Details: {d}"))
-                .unwrap_or_default();
-            let lines = lines_of(&details, 72);
-            let shown = lines.len().min(6);
-            for line in &lines[..shown] {
-                rows.text(3, line.clone(), ink(T.bad));
-            }
-            if lines.len() > shown {
-                rows.text(3, "The rest of the text is cut.", ink(T.faint));
-            }
+            rows.failed(text);
             rows.blank();
             rows.keys_with(
                 &keys(("enter", "try again"), more, ("esc", "close")),
@@ -547,12 +553,21 @@ fn join_and(items: &[String]) -> String {
     }
 }
 
-fn help(c: &mut Canvas) {
-    let list = [
+fn help(app: &App, c: &mut Canvas) {
+    let mut list = vec![
         ("↑↓  j k", "move through the tickets of the tab"),
         ("enter", "open a ticket, or start one"),
         ("tab", "the next tab"),
         ("1 2 3", "in progress, to take, ready to merge"),
+    ];
+    // The tab "Vision tasks" shows only while the Inspector is on or a task shows.
+    if app.tabs().contains(&HomeTab::Tasks) {
+        list.extend([
+            ("4", "Vision tasks: what the Inspector proposes to change"),
+            ("i", "in that tab: the Inspector reviews Vision now"),
+        ]);
+    }
+    list.extend([
         ("n", "answer what waits for you"),
         ("R", "retry each ticket that stopped for the same reason"),
         ("U", "a Claude session to unblock each ticket that waits"),
@@ -564,7 +579,7 @@ fn help(c: &mut Canvas) {
         ("?", "this list of keys"),
         ("esc", "go back, or close a card"),
         ("q", "quit"),
-    ];
+    ]);
     // `U` opens a session that changes things, so its row is no part: its button arms first.
     keys_card(c, &list, &[Key::Char(UNBLOCK)]);
 }

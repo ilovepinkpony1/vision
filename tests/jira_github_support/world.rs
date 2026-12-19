@@ -128,6 +128,8 @@ pub struct World {
     runs: Vec<Run>,
     jobs: BTreeMap<i64, Value>,
     logs: BTreeMap<i64, String>,
+    /// The content of each attachment of an issue, by its id.
+    files: BTreeMap<String, Vec<u8>>,
     next_pull: i64,
     next_id: i64,
     next_run: i64,
@@ -135,6 +137,9 @@ pub struct World {
     pub resolved: BTreeSet<i64>,
     /// The hidden comments: node id -> the reason, such as `outdated`.
     pub minimized: BTreeMap<String, String>,
+    /// The merge API answers 409 also to a merge that git makes, as GitHub does for some
+    /// merges, such as a merge of two branches that share more than one merge base.
+    pub refuse_merges: bool,
     /// Each call of the adapter, with no header value.
     pub log: Vec<Value>,
 }
@@ -206,11 +211,13 @@ impl World {
             runs: Vec::new(),
             jobs: BTreeMap::new(),
             logs: BTreeMap::new(),
+            files: BTreeMap::new(),
             next_pull: 7,
             next_id: 1000,
             next_run: 40,
             resolved: BTreeSet::new(),
             minimized: BTreeMap::new(),
+            refuse_merges: false,
             log: Vec::new(),
         }
     }
@@ -230,6 +237,26 @@ impl World {
             key.into(),
             json!({"key": key, "summary": title, "description": adf(description), "status": "To Do"}),
         );
+    }
+
+    /// Attaches a file to an issue, as a person does in Jira.
+    pub fn add_attachment(&mut self, key: &str, id: &str, name: &str, mime: &str, bytes: &[u8]) {
+        let attachment = json!({
+            "id": id,
+            "filename": name,
+            "mimeType": mime,
+            "size": bytes.len(),
+            "created": "2026-12-08T11:56:11.434-0800",
+        });
+        let issue = self
+            .issues
+            .get_mut(key)
+            .expect("the issue of the attachment");
+        match issue.get_mut("attachment").and_then(Value::as_array_mut) {
+            Some(list) => list.push(attachment),
+            None => issue["attachment"] = json!([attachment]),
+        }
+        self.files.insert(id.into(), bytes.to_vec());
     }
 
     fn new_id(&mut self, wanted: Option<&Value>) -> i64 {
@@ -306,7 +333,7 @@ impl World {
             return Reply::empty(204);
         }
         let (clean, out) = git(&["merge-tree", "--write-tree", &tip, &head], &self.remote);
-        if !clean {
+        if !clean || self.refuse_merges {
             return Reply::json(409, json!({"message": "Merge conflict"}));
         }
         let tree = out.lines().next().unwrap_or("").trim().to_string();
@@ -433,6 +460,7 @@ impl World {
             "labels": [],
             "assignee": null,
             "comment": {"comments": [], "total": 0},
+            "attachment": issue.get("attachment").cloned().unwrap_or(json!([])),
         });
         let all = all.as_object().unwrap();
         let wanted: Vec<String> = match fields {
@@ -718,6 +746,19 @@ impl World {
                 .map(|(k, _)| self.issue_view(k, Some(&fields)))
                 .collect();
             return Reply::json(200, json!({"issues": issues, "isLast": true}));
+        }
+        // Jira sends the file only with redirect=false. Else it redirects to its media host.
+        if let Some(id) = path.strip_prefix("/attachment/content/") {
+            return match self.files.get(id) {
+                None => Reply::json(
+                    404,
+                    json!({"errorMessages": ["The attachment does not exist."]}),
+                ),
+                Some(_) if record.query.get("redirect").map(String::as_str) != Some("false") => {
+                    Reply::empty(303).header("Location", "https://media.example/file")
+                }
+                Some(bytes) => Reply::bytes(200, "application/octet-stream", bytes),
+            };
         }
         let missing = || {
             Reply::json(

@@ -1,0 +1,32 @@
+ ‹  ›  ◆ VISION                                             engine ● on   5h ━━━━━━ 31%  7d ━━━━━━ 71%  14:30
+─────────╭─ Vision task V-7 ────────────────────────────────────────────────────────────────────────╮─────────
+         │                                                                                          │
+   In pro│  Merge staging into the deploy branch before the deploy step                             │each 4h
+ ╭───────│  waits for you · severity high · area adapter · 45m ago                                  │───────╮
+ │   V-4 │                                                                                          │   12m │
+ │   V-6 │  FINDING                                                                                 │   30m │
+ │ ▸ V-7 │  The job qa-local failed 5 times on 4 tickets in 2 days, each time because the local     │   45m │
+ │   V-8 │  app did not answer at its login page.                                                   │   45m │
+ │   V-2 │                                                                                          │ 1d 1h │
+ │   V-3 │  EXAMPLE                                                                                 │ 2d 0h │
+ ╰───────│  DEMO-12 at the step qa-local: `the app does not answer at                               │───────╯
+         │  http://localhost:3000/login`. The Mechanic said no-repair.                              │
+         │                                                                                          │
+         │  EFFECT ON VISION NOW                                                                    │
+         │  Each stop waits for you: 5 stops, and about 3 hours of waiting.                         │
+         │                                                                                          │
+         │  PROPOSED FIX                                                                            │
+         │  Add a step to the job qa-local that starts the app again when the login page does not   │
+         │  answer, and try the job one more time before the stop.                                  │
+         │                                                                                          │
+         │  EVIDENCE                                                                                │
+         │  · tickets/DEMO-12/qa.md                                                                 │
+         │  · log/vision.log: job qa-local failed                                                   │
+         │                                                                                          │
+         │  Why do you reject V-7? The Inspector reads your reason.                                 │
+         │  ›                                                                                       │
+  THIS WE│                                                                                          │
+         │  enter reject    esc back                                                                │
+         │                                                                                          │
+ ↑↓ move ╰──────────────────────────────────────────────────────────────────────────────────────────╯q quit
+

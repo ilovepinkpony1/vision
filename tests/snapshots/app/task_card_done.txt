@@ -1,0 +1,32 @@
+ ‹  ›  ◆ VISION                                             engine ● on   5h ━━━━━━ 31%  7d ━━━━━━ 71%  14:30
+─────────╭─ Vision task V-2 ────────────────────────────────────────────────────────────────────────╮─────────
+         │                                                                                          │
+   In pro│  Cut log.md of the wiki before the Librarian reads it                                    │each 4h
+ ╭───────│  done · severity medium · area adapter · 1d 1h ago                                       │───────╮
+ │   V-4 │                                                                                          │   12m │
+ │   V-6 │  REPORT OF THE FIX                                                                       │   30m │
+ │   V-7 │  The finding was right: log.md was 112 KB.                                               │   45m │
+ │   V-8 │  Changed src/wiki/log.rs: the log keeps its last 400 entries.                            │   45m │
+ │ ▸ V-2 │  Proof: cargo test wiki passed, 31 tests.                                                │ 1d 1h │
+ │   V-3 │  You must start the app again.                                                           │ 2d 0h │
+ ╰───────│                                                                                          │───────╯
+         │  FINDING                                                                                 │
+         │  The job qa-local failed 5 times on 4 tickets in 2 days, each time because the local     │
+         │  app did not answer at its login page.                                                   │
+         │                                                                                          │
+         │  EXAMPLE                                                                                 │
+         │  DEMO-12 at the step qa-local: `the app does not answer at                               │
+         │  http://localhost:3000/login`. The Mechanic said no-repair.                              │
+         │                                                                                          │
+         │  EFFECT ON VISION NOW                                                                    │
+         │  Each stop waits for you: 5 stops, and about 3 hours of waiting.                         │
+         │                                                                                          │
+         │  PROPOSED FIX                                                                            │
+         │  Add a step to the job qa-local that starts the app again when the login page does not   │
+         │                                                                            ▼ 5 more · ↑↓ │
+         │  If the problem came back, a approves the task again.                                    │
+  THIS WE│                                                                                          │
+         │  a approve again    esc close                                                            │
+         │                                                                                          │
+ ↑↓ move ╰──────────────────────────────────────────────────────────────────────────────────────────╯q quit
+

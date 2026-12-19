@@ -241,6 +241,7 @@ mod tests {
                 findings: None,
                 team: Vec::new(),
                 fixes: None,
+                requests: Vec::new(),
             }),
             next: Some("done".into()),
             on: BTreeMap::new(),

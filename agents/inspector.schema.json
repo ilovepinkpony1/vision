@@ -1,0 +1,27 @@
+{
+  "type": "object",
+  "required": ["summary", "tasks"],
+  "additionalProperties": false,
+  "properties": {
+    "summary": {"type": "string"},
+    "tasks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["fingerprint", "title", "finding", "example", "effect", "fix", "area", "severity", "evidence"],
+        "additionalProperties": false,
+        "properties": {
+          "fingerprint": {"type": "string"},
+          "title": {"type": "string"},
+          "finding": {"type": "string"},
+          "example": {"type": "string"},
+          "effect": {"type": "string"},
+          "fix": {"type": "string"},
+          "area": {"type": "string", "enum": ["code", "adapter", "config", "agents", "memory", "machine"]},
+          "severity": {"type": "string", "enum": ["high", "medium", "low"]},
+          "evidence": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    }
+  }
+}

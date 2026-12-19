@@ -3,7 +3,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::adapter::valid_document_name;
+use crate::adapter::{image_extension, valid_document_name};
 
 /// The longest `detail` that the executor keeps.
 pub const DETAIL_MAX: usize = 4000;
@@ -59,15 +59,21 @@ pub fn strip(text: &str, lines: bool, max: usize) -> String {
     out
 }
 
-/// One document of an answer.
+/// One document of an answer: a text, or an image.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Document {
     pub name: String,
+    /// The text. Empty for an image.
     pub content: String,
+    /// The bytes of an image, from `base64` of the answer. They go to the file as they are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<Vec<u8>>,
 }
 
-/// The documents of an answer: `[{"name": "...", "content": "..."}]`. Gives the valid ones and
-/// one note for each one that was dropped.
+/// The documents of an answer: `[{"name": "...", "content": "..."}]`, and for an image
+/// `[{"name": "shot.png", "base64": "..."}]`. An image is a PNG, a JPEG, a GIF, or a WebP, and
+/// its name ends with the extension of its kind. Gives the valid ones and one note for each one
+/// that was dropped.
 pub fn documents(value: Option<&Value>) -> (Vec<Document>, Vec<String>) {
     let mut docs = Vec::new();
     let mut dropped = Vec::new();
@@ -81,11 +87,11 @@ pub fn documents(value: Option<&Value>) -> (Vec<Document>, Vec<String>) {
     for item in items {
         let name = item.get("name").and_then(Value::as_str).unwrap_or("");
         let shown = strip(name, false, 60);
-        let Some(content) = item.get("content").and_then(Value::as_str) else {
+        let content = item.get("content").and_then(Value::as_str);
+        let base64 = item.get("base64").and_then(Value::as_str);
+        if content.is_none() && base64.is_none() {
             dropped.push(format!("the document `{shown}` has no text content"));
-            continue;
-        };
-        if !valid_document_name(name) {
+        } else if !valid_document_name(name) {
             dropped.push(format!(
                 "the document name `{shown}` is not a plain file name"
             ));
@@ -93,16 +99,44 @@ pub fn documents(value: Option<&Value>) -> (Vec<Document>, Vec<String>) {
             dropped.push(format!(
                 "the document `{name}` belongs to the person or the pipeline"
             ));
-        } else if content.len() > DOCUMENT_MAX {
-            dropped.push(format!("the document `{name}` is larger than 4 MB"));
+        } else if let Some(content) = content {
+            if content.len() > DOCUMENT_MAX {
+                dropped.push(format!("the document `{name}` is larger than 4 MB"));
+            } else {
+                docs.push(Document {
+                    name: name.to_string(),
+                    content: content.to_string(),
+                    image: None,
+                });
+            }
         } else {
-            docs.push(Document {
-                name: name.to_string(),
-                content: content.to_string(),
-            });
+            match image_of(name, base64.unwrap_or("")) {
+                Ok(bytes) => docs.push(Document {
+                    name: name.to_string(),
+                    content: String::new(),
+                    image: Some(bytes),
+                }),
+                Err(why) => dropped.push(format!("the image `{name}` {why}")),
+            }
         }
     }
     (docs, dropped)
+}
+
+/// The bytes of an image document, or why it is not a valid image.
+fn image_of(name: &str, base64: &str) -> Result<Vec<u8>, &'static str> {
+    if base64.len() / 4 * 3 > DOCUMENT_MAX + 3 {
+        return Err("is larger than 4 MB");
+    }
+    let bytes = crate::util::base64::decode(base64).ok_or("is not base64")?;
+    if bytes.len() > DOCUMENT_MAX {
+        return Err("is larger than 4 MB");
+    }
+    let extension = image_extension(&bytes).ok_or("is not a PNG, JPEG, GIF, or WebP image")?;
+    match name.rsplit_once('.') {
+        Some((_, end)) if end == extension => Ok(bytes),
+        _ => Err("has a name that does not end with the extension of its kind"),
+    }
 }
 
 /// The arguments of a call: a JSON object. `null` is an empty object.
@@ -142,11 +176,40 @@ mod tests {
             docs,
             vec![Document {
                 name: "ci-log.txt".into(),
-                content: "ok".into()
+                content: "ok".into(),
+                image: None,
             }]
         );
         assert_eq!(dropped.len(), 3, "{dropped:?}");
         assert!(dropped[1].contains("belongs to the person"), "{dropped:?}");
+    }
+
+    #[test]
+    fn an_image_comes_as_base64_and_its_name_says_its_kind() {
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        let base64 = crate::util::base64::encode(&png);
+        let value = json!([
+            {"name": "attachment-7.png", "base64": base64},
+            {"name": "attachment-8.jpg", "base64": base64},
+            {"name": "attachment-9.txt", "base64": base64},
+            {"name": "attachment-10.png", "base64": crate::util::base64::encode(b"<svg>")},
+            {"name": "attachment-11.png", "base64": "!!"},
+            {"name": "issue.json", "base64": base64}
+        ]);
+        let (docs, dropped) = documents(Some(&value));
+        assert_eq!(
+            docs,
+            vec![Document {
+                name: "attachment-7.png".into(),
+                content: String::new(),
+                image: Some(png),
+            }]
+        );
+        assert_eq!(dropped.len(), 5, "{dropped:?}");
+        assert!(dropped[0].contains("extension of its kind"), "{dropped:?}");
+        assert!(dropped[2].contains("not a PNG"), "{dropped:?}");
+        assert!(dropped[3].contains("not base64"), "{dropped:?}");
+        assert!(dropped[4].contains("belongs to the person"), "{dropped:?}");
     }
 
     #[test]

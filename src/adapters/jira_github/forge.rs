@@ -997,7 +997,9 @@ pub struct Approval {
 impl Approval {
     /// The approval of the `reviews` of the pull request `pr`. A reviewer counts when
     /// `approvers` names the login, or, with no `approvers`, when `own_logins` does not name it.
-    pub fn of(config: &Config, pr: &Value, reviews: &[Value]) -> Res<Approval> {
+    /// `rows` are the comments that wait before an approval answers one (see [`Self::answers`]):
+    /// a change request of a person stops the approval while a comment of the person waits.
+    pub fn of(config: &Config, pr: &Value, reviews: &[Value], rows: &[Value]) -> Res<Approval> {
         let approvers = config.logins("approvers")?;
         let own = config.logins("own_logins")?;
         let ignore = Ignore::new(&config.logins("ignore_logins")?)?;
@@ -1035,7 +1037,7 @@ impl Approval {
             .map(|(n, _)| shown[n].clone())
             .collect();
         asked.sort();
-        let requests = ChangeRequests::of(pr, reviews, &asked);
+        let requests = ChangeRequests::of(pr, reviews, &asked, rows);
         let enough = by.len() >= needed && !asked.iter().any(|n| requests.stops(n, at.as_deref()));
         Ok(Approval {
             by,
@@ -1066,6 +1068,12 @@ impl Approval {
 /// ticket waits for that review. After it, the comments of the app wait as rows until a round
 /// answers them: a fix pushes a new head, and a refusal replies. Then an approval that is newer
 /// than the change request lets the ticket go on.
+///
+/// A person who asks for changes gives `changes` until a round of comments answers the request
+/// and `review.rerequest` asks the person again. After that, the request no longer stops the
+/// approval of another reviewer: the ticket goes on and does not wait for the new review of the
+/// person (the person, 2026-12-11). A new comment of the person waits, and a new review ends the
+/// request of GitHub, so each one takes the ticket back to a round.
 pub struct ChangeRequests {
     /// The lowercase logins that GitHub lists as requested reviewers.
     pub requested: BTreeSet<String>,
@@ -1079,12 +1087,16 @@ pub struct ChangeRequests {
     /// The apps of [`Approval::asked`] that have a review of the head, by the lowercase login,
     /// with the time of the change request.
     reviewed_head: BTreeMap<String, Option<String>>,
+    /// The persons of [`Approval::asked`] whose request a round answered, by the lowercase
+    /// login: GitHub lists the person as requested again, and no row names the person in its
+    /// thread.
+    answered: BTreeSet<String>,
 }
 
 impl ChangeRequests {
-    /// The change requests of the pull request `pr`, from its `reviews` and the reviewers
-    /// `asked` of [`Approval`].
-    pub fn of(pr: &Value, reviews: &[Value], asked: &[String]) -> ChangeRequests {
+    /// The change requests of the pull request `pr`, from its `reviews`, the reviewers `asked`
+    /// of [`Approval`], and the comments that wait, `rows`.
+    pub fn of(pr: &Value, reviews: &[Value], asked: &[String], rows: &[Value]) -> ChangeRequests {
         let requested: BTreeSet<String> = match truthy(pr.get("requested_reviewers")) {
             Some(Value::Array(users)) => users
                 .iter()
@@ -1127,20 +1139,41 @@ impl ChangeRequests {
                 (key, time)
             })
             .collect();
+        let writes_in = |row: &Value, key: &str| {
+            row["thread"].as_array().is_some_and(|thread| {
+                thread.iter().any(|c| {
+                    c["author"]
+                        .as_str()
+                        .is_some_and(|a| a.to_lowercase() == key)
+                })
+            })
+        };
+        let answered = asked
+            .iter()
+            .map(|n| n.to_lowercase())
+            .filter(|key| {
+                !is_app(key) && requested.contains(key) && !rows.iter().any(|r| writes_in(r, key))
+            })
+            .collect();
         ChangeRequests {
             requested,
             rereview,
             changes,
             reviewed_head,
+            answered,
         }
     }
 
     /// True when the change request of the reviewer `name` stops an approval of the time
-    /// `approved_at`. Each change request does, except the one of an app that reviewed the head
-    /// before that approval: the app reviews again only after a push, and the approver saw its
-    /// request and the replies of the round. A request of the same second as the approval still
-    /// stops it, because GitHub gives whole seconds.
+    /// `approved_at`. Each change request does, except two. One is the request of a person that
+    /// a round answered (see [`ChangeRequests`]). The other is the request of an app that
+    /// reviewed the head before that approval: the app reviews again only after a push, and the
+    /// approver saw its request and the replies of the round. A request of the same second as
+    /// the approval still stops it, because GitHub gives whole seconds.
     pub fn stops(&self, name: &str, approved_at: Option<&str>) -> bool {
+        if self.answered.contains(&name.to_lowercase()) {
+            return false;
+        }
         match (self.reviewed_head.get(&name.to_lowercase()), approved_at) {
             (Some(Some(asked_at)), Some(approved_at)) => asked_at.as_str() >= approved_at,
             _ => true,
@@ -1162,7 +1195,9 @@ impl ChangeRequests {
 /// newest approval does not wait either: the approver saw it, so the ticket goes on. A comment
 /// after the approval still waits, such as a finding of a review of a later push. A change
 /// request counts from an approver and from each other reviewer who is not one of `own_logins`
-/// and whose comments `ignore_logins` does not skip in full.
+/// and whose comments `ignore_logins` does not skip in full. The change request of a person
+/// stops the approval until a round answered it and the person is asked again: then the ticket
+/// goes on with no new review of the person (see [`ChangeRequests`]).
 ///
 /// A GitHub App reviews each push by itself, and GitHub never lists an app as a requested
 /// reviewer. So the change request of an app never gives `changes` (see [`ChangeRequests`]).
@@ -1182,11 +1217,8 @@ pub fn pr_facts(
     let own = config.logins("own_logins")?;
     let ignore = Ignore::new(&config.logins("ignore_logins")?)?;
     let reviews = gh.reviews(number)?;
-    let approval = Approval::of(config, pr, &reviews)?;
-    let (approved_by, asked) = (approval.by.clone(), approval.asked.clone());
-    let requests = &approval.requests;
     // Each comment that waits, of each kind: the same rows as the job comments gives.
-    let waiting: Vec<Value> = waiting_rows(
+    let rows: Vec<Value> = waiting_rows(
         &reviews,
         &gh.review_comments(number)?,
         &gh.issue_comments(number)?,
@@ -1195,8 +1227,14 @@ pub fn pr_facts(
     )
     .into_iter()
     .filter(|row| !row["mark"].as_str().is_some_and(|m| seen.contains(m)))
-    .filter(|row| !approval.answers(row))
     .collect();
+    let approval = Approval::of(config, pr, &reviews, &rows)?;
+    let (approved_by, asked) = (approval.by.clone(), approval.asked.clone());
+    let requests = &approval.requests;
+    let waiting: Vec<Value> = rows
+        .into_iter()
+        .filter(|row| !approval.answers(row))
+        .collect();
     let merged = truthy(pr.get("merged")).is_some() || truthy(pr.get("merged_at")).is_some();
     let closed = text(pr, "state") == "closed" && !merged;
     let conflict =

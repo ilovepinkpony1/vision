@@ -129,6 +129,7 @@ fn place(app: &App) -> Place {
         card: match &app.card {
             Some(Card::Need(card)) => Some((card.scroll, card.row)),
             Some(Card::Continue(card)) => Some((card.selected, 0)),
+            Some(Card::Task(card)) => Some((card.scroll, 0)),
             _ => None,
         },
     }

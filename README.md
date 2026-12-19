@@ -138,6 +138,8 @@ Each thing that waits for you has its card:
 - A plan takes `a` to approve it.
 - A write that waits takes `y` to approve it.
 - A rule that stopped a ticket first says in plain words what stops it and what you can do. A small agent, the Explainer, writes that text, and the rule shows under it. `r` tries the step again. If the same reason stops more tickets, such as a job that needs the work VPN, the card lists them. Then `R` tries the step of each of them again.
+- A job can fail because a tool of your machine is missing or broken, such as a gem or the pnpm of the project. A small agent, the Mechanic, then picks repair jobs from the list that you allow in `mechanic.jobs`. Vision runs them and tries the step again, so you see such a stop only when the repair did not help.
+- Vision can also review itself. Set `every_hours = 4` under `[inspector]` in `config.toml`. A small agent, the Inspector, then reads the stops, the failures, and the log each 4 hours. It proposes Vision tasks: each one has a finding, a real example, its effect on Vision, and a fix. The tab "Vision tasks" of Home lists them, and `4` opens it. `a` on a task approves it, and a Claude Code session in a new Herdr tab then makes the change and reports. `x` rejects a task with your reason. `vision inspect` starts a review at any time.
 - The first write of a verb in the mode `shadow` takes `y` or `a`. `y` sends it, and Vision asks you each time for that verb. `a` sends it, and Vision never asks again for that verb.
 
 The app approves only the exact plan or write that the card showed. If it changed, the app approves nothing and shows you the new one.

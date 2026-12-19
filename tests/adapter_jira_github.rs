@@ -147,7 +147,13 @@ fn each_verb_starts_with_its_mode_and_the_reads_have_none() {
     ] {
         assert!(adapter.verbs[verb].leaves, "{verb} sends text out");
     }
-    for verb in ["jira.issue", "jira.search", "github.pr", "ci.log"] {
+    for verb in [
+        "jira.issue",
+        "jira.search",
+        "github.pr",
+        "ci.log",
+        "tracker.attachments",
+    ] {
         assert!(adapter.verbs[verb].read, "{verb}");
         let about = adapter.verbs[verb].about.as_deref().unwrap_or("");
         assert!(

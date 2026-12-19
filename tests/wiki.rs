@@ -565,6 +565,75 @@ fn a_run_merges_over_a_hand_edit_of_the_person() {
 }
 
 #[test]
+fn a_log_over_100_kb_refuses_no_run_and_the_run_drops_its_oldest_lines() {
+    let home = TestHome::new();
+    let dir = wiki(&home);
+    // The log of a busy wiki: more than 100 KB of run lines that Vision wrote.
+    let head = std::fs::read_to_string(dir.join("log.md")).unwrap();
+    let old: String = (0..120)
+        .map(|n| {
+            format!(
+                "- [2026-12-01T00:00:00Z] run-{n:03}: filed 1 of 1 input(s). {}\n",
+                "A fact of the run. ".repeat(45)
+            )
+        })
+        .collect();
+    std::fs::write(dir.join("log.md"), format!("{head}{old}")).unwrap();
+    git(&dir, &["add", "--all"]);
+    git(
+        &dir,
+        &[
+            "-c",
+            "user.name=vision",
+            "-c",
+            "user.email=vision@localhost",
+            "commit",
+            "-q",
+            "-m",
+            "A long log",
+        ],
+    );
+    let lint = home.run(&["wiki", "lint"]);
+    lint.expect_code(1);
+    assert!(lint.stdout.contains("log.md is over 100 KB"), "{lint:?}");
+
+    let build = add_turn(&home, "build", 40);
+    write_entries(&home);
+    librarian_scenario(
+        &home,
+        "true",
+        json!({"summary": "Nothing to change.", "filed": [build], "skipped": [], "moved": []}),
+    );
+    let turn = file_and_wait(&home);
+    tick(&home);
+    assert_eq!(
+        event_detail(&home, "librarian-failed"),
+        None,
+        "no agent edits log.md, so its size refuses no run"
+    );
+    let applied = event_detail(&home, "librarian-applied").expect("the run is applied");
+    assert_eq!(applied["turn"], json!(turn), "{applied}");
+    assert!(!waits(&home, &build));
+
+    // Vision dropped the oldest lines. The head and the newest lines stay.
+    let log = std::fs::read_to_string(dir.join("log.md")).unwrap();
+    assert!(log.len() <= 50 * 1024, "log.md has {} bytes", log.len());
+    assert!(log.starts_with(&head), "{log}");
+    assert!(!log.contains("run-000:"), "{log}");
+    assert!(log.contains("run-119:"), "{log}");
+    assert!(
+        log.ends_with(&format!(
+            "{turn}: filed 1 of 1 input(s). Nothing to change.\n"
+        )),
+        "{log}"
+    );
+    home.run(&["wiki", "lint"]).expect_code(0);
+    // The git history of the wiki keeps the dropped lines.
+    assert!(git(&dir, &["show", "HEAD~1:log.md"]).contains("run-000:"));
+    assert_eq!(git(&dir, &["status", "--porcelain"]), "");
+}
+
+#[test]
 fn with_auto_off_the_tick_starts_no_run_but_applies_the_run_of_the_person() {
     let home = TestHome::new();
     home.edit_config(|doc| doc["librarian"]["auto"] = toml_edit::value(false));

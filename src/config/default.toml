@@ -6,7 +6,7 @@ clones = []                   # absolute paths of the clones that Vision owns
 bin = "claude"
 config_dir = "~/.vision/claude"   # "" means: use the default login
 env_pass = []                     # more environment names that a session gets
-env = {}                          # more variables with a fixed value that a session gets. Never a secret.
+env = {}                          # more variables with a fixed value that a session gets. Never a secret. The entry {mise} of PATH stands for the tool folders that mise gives for the clone (section 7.3).
 attribution = true                # false: no co-author trailer in a commit, no tool line in a pull request
 plugins = []                      # folders of Claude Code plugins for each work turn: their skills, with the tool Skill. Never writable in a turn.
 
@@ -99,6 +99,12 @@ count = ["0", "1", "2"]       # the priorities that count as an escape when no f
 lines = 3                     # a finding of ours matches a comment on the same path within this many lines
 verb = "review.read"          # the read verb of the adapter that gives the review and its inline comments
 every = 900                   # seconds between two looks at a pull request while the review is missing
+
+[mechanic]                    # the agent that repairs the tools of the machine when a job fails on them (section 11.8)
+jobs = []                     # jobs of adapter.toml with `command` that it can pick, such as ["repair-gems"]. Vision runs them outside the sandbox. [] means: no Mechanic.
+
+[inspector]                   # the agent that reviews how Vision worked and proposes tasks that change Vision itself (section 11.9)
+every_hours = 0               # the hours between two runs that the tick starts, such as 4. 0 means: no run by itself; `vision inspect` still starts one.
 
 [app]                         # the full-screen app
 sections = []                 # statuses of the tracker whose sections come first in the tab "To take", in this order, such as ["In Progress", "In Review"]. Each other status follows in the order of the queue.

@@ -19,6 +19,9 @@ use crate::util::fs::{atomic_write, read_optional};
 /// principles of an agent. Its name cannot be the name of a document.
 pub const VIEW_DIR: &str = ".view";
 
+/// The `about` line of base.merge in the facts file of a step that lists it in `requests`.
+const BASE_MERGE_ABOUT: &str = "The runner merges the newest base branch into the branch of the ticket, in the clone, outside the sandbox. The merge waits in the clone with no commit. If the work of the step needs newer work of the base branch, ask for it. Never run git merge, git pull, or git rebase of the base branch yourself. Commit your work first, because the merge needs a clean clone. The answer names its document, such as base-merge.md, with each file that has a conflict. Resolve them, stage the files, and commit the merge with `git commit --no-edit`. args: none";
+
 /// The launch request of `start`.
 pub fn build(ctx: &Ctx, ledger: &Ledger, start: &TurnStart) -> Result<LaunchRequest> {
     let config = ctx.config()?;
@@ -102,6 +105,15 @@ pub fn build(ctx: &Ctx, ledger: &Ledger, start: &TurnStart) -> Result<LaunchRequ
             to: "turns/{turn}/issue.json".into(),
         });
         issue = json!(".vision/turns/{turn}/issue.json");
+    }
+    // The images of the issue, such as a screenshot of a bug, which the agent opens with Read.
+    let mut images = Vec::new();
+    for name in super::machine::attachment_images(&ctx.paths, key) {
+        images.push(json!(format!(".vision/{name}")));
+        view.push(ViewFile {
+            from: ctx.paths.ticket_doc(key, &name),
+            to: name,
+        });
     }
 
     let mut documents = Map::new();
@@ -199,7 +211,7 @@ pub fn build(ctx: &Ctx, ledger: &Ledger, start: &TurnStart) -> Result<LaunchRequ
     };
 
     let mut facts = json!({
-        "ticket": {"key": key.as_str(), "title": title, "issue": issue},
+        "ticket": {"key": key.as_str(), "title": title, "issue": issue, "attachments": images},
         "branch": context.branch,
         "base": base,
         "head": context.head,
@@ -218,8 +230,9 @@ pub fn build(ctx: &Ctx, ledger: &Ledger, start: &TurnStart) -> Result<LaunchRequ
     if !turn.with.is_empty() {
         facts["with"] = Value::Object(turn.with.clone());
     }
-    // The read verbs that the session can ask for with a result of the kind `requests`: the
-    // read verbs of the adapter, and the read verbs of git that the core serves.
+    // The verbs that the session can ask for with a result of the kind `requests`: the read
+    // verbs of the adapter, the read verbs of git that the core serves, and base.merge and each
+    // job (`job:<name>`) that the step lists in `requests`.
     let mut requests: Vec<Value> = adapter
         .verbs
         .values()
@@ -229,6 +242,19 @@ pub fn build(ctx: &Ctx, ledger: &Ledger, start: &TurnStart) -> Result<LaunchRequ
     for verb in super::git_verbs::NAMES {
         if !adapter.verbs.contains_key(verb) {
             requests.push(json!({"verb": verb, "about": super::git_verbs::about(verb)}));
+        }
+    }
+    if turn
+        .requests
+        .iter()
+        .any(|v| v == crate::adapter::BASE_MERGE)
+    {
+        requests.push(json!({"verb": crate::adapter::BASE_MERGE, "about": BASE_MERGE_ABOUT}));
+    }
+    for verb in &turn.requests {
+        if let Some(job) = crate::adapter::requested_job(verb) {
+            let about = adapter.jobs.get(job).and_then(|j| j.about.clone());
+            requests.push(json!({"verb": verb, "about": about}));
         }
     }
     facts["requests"] = Value::Array(requests);

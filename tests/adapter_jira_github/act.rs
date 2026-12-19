@@ -1018,7 +1018,7 @@ fn ci_run_a_branch_that_is_not_pushed_is_failed() {
 }
 
 #[test]
-fn ci_run_the_reconcile_only_reads() {
+fn ci_run_the_reconcile_with_no_time_of_the_start_only_reads() {
     let (t, w, _s) = ci_test();
     assert_eq!(
         t.act("ci.run")
@@ -1041,6 +1041,114 @@ fn ci_run_the_reconcile_only_reads() {
         .server
         .calls(Some("POST"), Some(&dispatch_path()))
         .is_empty());
+}
+
+/// The time `minutes` ago, as the core writes `started`.
+fn minutes_ago(minutes: i64) -> String {
+    vision::util::time::rfc3339(vision::util::time::now() - ::time::Duration::minutes(minutes))
+}
+
+/// The reconcile of `ci.run`, with `started` and the stored external id of the operation.
+fn ci_reconcile(t: &AdapterTest, started: &str, external_id: Option<&str>) -> Outcome {
+    t.act("ci.run")
+        .field("head", json!(HEAD))
+        .field("started", json!(started))
+        .field("external_id", json!(external_id))
+        .config(t.config(json!({"ci_find_seconds": 1})))
+        .reconcile()
+        .run()
+}
+
+#[test]
+fn ci_run_the_reconcile_starts_the_workflow_again_10_minutes_after_a_start_with_no_run() {
+    let (t, _w, _s) = ci_test();
+    let soon = ci_reconcile(&t, &minutes_ago(9), None);
+    assert_eq!(soon.state(), "uncertain", "{soon:?}");
+    assert_eq!(t.server.count("POST", &dispatch_path()), 0);
+
+    let late = ci_reconcile(&t, &minutes_ago(11), None);
+    assert_eq!(late.state(), "confirmed", "{late:?}");
+    assert_eq!(late.json["external_id"], "run-41");
+    assert!(has(&late, "start 2 of 3"), "{late:?}");
+    assert_eq!(
+        t.server.calls(Some("POST"), Some(&dispatch_path()))[0].body,
+        json!({"ref": BRANCH})
+    );
+}
+
+#[test]
+fn ci_run_the_reconcile_counts_its_starts_and_fails_10_minutes_after_the_third() {
+    let (t, _w, start) = ci_test();
+    *start.lock().unwrap() = false;
+    let second = ci_reconcile(&t, &minutes_ago(30), None);
+    assert_eq!(second.state(), "uncertain", "{second:?}");
+    let id = second.json["external_id"].as_str().unwrap().to_string();
+    assert!(id.starts_with("start-2-"), "{id}");
+    assert_eq!(t.server.count("POST", &dispatch_path()), 1);
+
+    // The id keeps the time of the last start, and the next start waits 10 minutes after it.
+    let soon = ci_reconcile(&t, &minutes_ago(30), Some(&id));
+    assert_eq!(soon.state(), "uncertain", "{soon:?}");
+    assert_eq!(soon.json["external_id"], Value::Null);
+    assert_eq!(t.server.count("POST", &dispatch_path()), 1);
+
+    let third = ci_reconcile(
+        &t,
+        &minutes_ago(30),
+        Some(&format!("start-2-{}", minutes_ago(11))),
+    );
+    assert_eq!(third.state(), "uncertain", "{third:?}");
+    assert!(third.json["external_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("start-3-"));
+    assert_eq!(t.server.count("POST", &dispatch_path()), 2);
+
+    let last = ci_reconcile(
+        &t,
+        &minutes_ago(30),
+        Some(&format!("start-3-{}", minutes_ago(11))),
+    );
+    assert_eq!(last.state(), "failed", "{last:?}");
+    assert!(has(&last, "after 3 starts"), "{last:?}");
+    assert_eq!(t.server.count("POST", &dispatch_path()), 2);
+}
+
+#[test]
+fn ci_run_a_start_of_the_reconcile_that_github_answers_with_a_server_error_counts_too() {
+    let (t, _w, _s) = ci_test();
+    t.server.json_route(
+        "POST",
+        &dispatch_path(),
+        json!({"message": "Server Error"}),
+        500,
+    );
+    let result = ci_reconcile(&t, &minutes_ago(11), None);
+    assert_eq!(result.state(), "uncertain", "{result:?}");
+    assert!(has(&result, "HTTP 500"), "{result:?}");
+    assert!(result.json["external_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("start-2-"));
+}
+
+#[test]
+fn ci_run_the_reconcile_starts_nothing_for_a_merged_pull_request() {
+    let (t, w, _s) = ci_test();
+    w.lock().pr = Some(done_pull(true));
+    let result = t
+        .act("ci.run")
+        .field("head", json!(HEAD))
+        .field("pr", json!(7))
+        .field("started", json!(minutes_ago(11)))
+        .reconcile()
+        .run();
+    assert_eq!(result.state(), "failed", "{result:?}");
+    assert!(
+        has(&result, "is merged, so ci.run does not write"),
+        "{result:?}"
+    );
+    assert_eq!(t.server.count("POST", &dispatch_path()), 0);
 }
 
 #[test]
@@ -1853,6 +1961,24 @@ const BOT_EMAIL: &str = "7+app[bot]@users.noreply.github.com";
 
 impl Conflict {
     fn new() -> Conflict {
+        Conflict::on_staging(&[
+            (
+                "app.py",
+                "def add(a, b):\n    return a + b\n\n\ndef mul(a, b):\n    return a * b\n",
+            ),
+            ("notes.md", NOTES),
+        ])
+    }
+
+    /// staging changes only notes.md, so git merges the head with no conflict. The fake GitHub
+    /// still answers 409, as GitHub does for some merges that git makes, such as a merge of two
+    /// branches that share more than one merge base.
+    fn clean() -> Conflict {
+        Conflict::on_staging(&[("notes.md", NOTES)])
+    }
+
+    /// staging as main with `files`.
+    fn on_staging(files: &[(&str, &str)]) -> Conflict {
         let t = AdapterTest::new();
         let repos = Repos::new(&t.path("repos"));
         let remote = repos.remote.display().to_string();
@@ -1860,14 +1986,8 @@ impl Conflict {
             &["checkout", "--quiet", "-b", "staging", "main"],
             &repos.clone,
         );
-        repos.write(&[
-            (
-                "app.py",
-                "def add(a, b):\n    return a + b\n\n\ndef mul(a, b):\n    return a * b\n",
-            ),
-            ("notes.md", NOTES),
-        ]);
-        let tip = repos.commit("add mul");
+        repos.write(files);
+        let tip = repos.commit("the work of staging");
         git(
             &["push", "--quiet", &remote, "staging:refs/heads/staging"],
             &repos.clone,
@@ -2125,6 +2245,167 @@ fn deploy_merge_refuses_no_merge_a_marker_a_change_with_no_conflict_and_a_branch
         Some(other.as_str())
     );
     assert!(!c.folder().exists(), "a merge of an old tip goes away");
+}
+
+#[test]
+fn deploy_a_merge_that_github_refuses_and_git_makes_waits_for_a_check_and_deploy_merge_pushes_it() {
+    let c = Conflict::clean();
+    let result = c.call("deploy");
+    // GitHub refused the merge, but git merged each file: the merge waits for the check of an
+    // agent, as a conflict does, and the ticket does not stop for the person.
+    assert_eq!(result.state(), "failed", "{result:?}");
+    assert_eq!(result.json["conflict"], json!(true), "{result:?}");
+    assert!(
+        has(&result, "git merges it with no conflict")
+            && has(&result, "waits in .vision/merge/staging"),
+        "{result:?}"
+    );
+    let doc = &result.json["documents"][0];
+    assert_eq!(doc["name"], "deploy-conflict.md");
+    let content = doc["content"].as_str().unwrap();
+    for part in [
+        c.tip.as_str(),
+        c.repos.head.as_str(),
+        "Merge folder: `.vision/merge/staging`",
+        "No file has a conflict",
+        "Change no file",
+    ] {
+        assert!(content.contains(part), "{part} in:\n{content}");
+    }
+    let folder = c.folder();
+    assert_eq!(git(&["rev-parse", "HEAD"], &folder), c.tip);
+    assert_eq!(git(&["rev-parse", "MERGE_HEAD"], &folder), c.repos.head);
+    // The agent only reads. A scratch file of its turn stays out of the merge.
+    std::fs::write(folder.join("scratch.txt"), "notes of the turn\n").unwrap();
+    let result = c.call("deploy.merge");
+    assert_eq!(result.state(), "confirmed", "{result:?}");
+    let merge = c
+        .repos
+        .remote_head("staging")
+        .expect("staging on the remote");
+    assert_eq!(
+        git(
+            &["rev-list", "--parents", "-n", "1", &merge],
+            &c.repos.remote
+        ),
+        format!("{merge} {} {}", c.tip, c.repos.head)
+    );
+    assert_eq!(
+        git(
+            &["log", "-1", "--format=%an <%ae>|%s", &merge],
+            &c.repos.remote
+        ),
+        format!(
+            "{BOT_NAME} <{BOT_EMAIL}>|Merge DEMO-12 ({}) into staging",
+            &c.repos.head[..12]
+        )
+    );
+    assert_eq!(
+        git(&["show", &format!("{merge}:app.py")], &c.repos.remote),
+        git(
+            &["show", &format!("{}:app.py", c.repos.head)],
+            &c.repos.clone
+        )
+    );
+    assert_eq!(
+        git(&["ls-tree", "--name-only", &merge], &c.repos.remote),
+        "app.py\nnotes.md"
+    );
+    assert!(!c.folder().exists());
+}
+
+#[test]
+fn deploy_merge_refuses_a_change_in_a_merge_with_no_conflict_and_a_merge_with_no_list() {
+    let c = Conflict::clean();
+    assert_eq!(c.call("deploy").json["conflict"], json!(true));
+    let merged = std::fs::read_to_string(c.folder().join("app.py")).unwrap();
+    // git merged app.py with no conflict, so a change of it is not the work of the merge.
+    std::fs::write(
+        c.folder().join("app.py"),
+        "def add(a, b):\n    return b + a\n",
+    )
+    .unwrap();
+    let result = c.call("deploy.merge");
+    assert_eq!(result.state(), "failed", "{result:?}");
+    assert!(
+        has(&result, "changes app.py, which had no conflict"),
+        "{result:?}"
+    );
+    assert_eq!(git(&["rev-parse", "HEAD"], &c.folder()), c.tip);
+    assert_eq!(
+        c.repos.remote_head("staging").as_deref(),
+        Some(c.tip.as_str())
+    );
+    // With no list of its files, nothing tells a merge with no conflict from a merge whose list
+    // is gone, so deploy.merge commits nothing.
+    std::fs::write(c.folder().join("app.py"), merged).unwrap();
+    let list = git(
+        &["rev-parse", "--git-path", "vision-conflicts"],
+        &c.folder(),
+    );
+    let list = if std::path::Path::new(&list).is_absolute() {
+        std::path::PathBuf::from(list)
+    } else {
+        c.folder().join(list)
+    };
+    std::fs::remove_file(list).unwrap();
+    let result = c.call("deploy.merge");
+    assert_eq!(result.state(), "failed", "{result:?}");
+    assert!(
+        has(&result, "the list of its files with a conflict is gone"),
+        "{result:?}"
+    );
+    assert_eq!(git(&["rev-parse", "HEAD"], &c.folder()), c.tip);
+}
+
+#[test]
+fn deploy_a_refused_merge_into_a_tip_that_holds_the_head_asks_for_the_step_again() {
+    let c = Conflict::clean();
+    // Another merge put the head on staging, and the compare of GitHub does not show it yet.
+    let tree = format!("{}^{{tree}}", c.repos.head);
+    let merged = git(
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &c.tip,
+            "-p",
+            &c.repos.head,
+            "-m",
+            "another merge",
+        ],
+        &c.repos.clone,
+    );
+    let remote = c.repos.remote.display().to_string();
+    git(
+        &[
+            "push",
+            "--quiet",
+            &remote,
+            &format!("{merged}:refs/heads/staging"),
+        ],
+        &c.repos.clone,
+    );
+    c.t.server.route(
+        "GET",
+        &format!("{REPO_PATH}/compare/staging...{}", c.repos.head),
+        |_| Reply::json(200, json!({"status": "diverged"})),
+    );
+    let result = c.call("deploy");
+    assert_eq!(result.state(), "failed", "{result:?}");
+    assert_eq!(result.json.get("conflict"), None, "{result:?}");
+    assert!(
+        has(
+            &result,
+            &format!(
+                "staging is at {} now, and it holds {} already. Run the step again",
+                &merged[..12],
+                &c.repos.head[..12]
+            )
+        ),
+        "{result:?}"
+    );
+    assert!(!c.folder().exists());
 }
 
 // env-fix and deploy.fix ------------------------------------------------------------------------
@@ -2708,6 +2989,152 @@ fn read_jira_issue() {
         .read()
         .run();
     assert_eq!(result.code, 1);
+}
+
+/// The first bytes of a PNG and of a JPEG: the part that the check of the kind reads.
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+const JPEG: &[u8] = b"\xff\xd8\xff\xe0\0\x10JFIF\0";
+
+fn attachment(id: &str, name: &str, mime: &str, size: usize) -> Value {
+    json!({"id": id, "filename": name, "mimeType": mime, "size": size,
+           "created": "2026-12-08T11:56:11.434-0800"})
+}
+
+/// The issue with a screenshot, a text file, an image that is too large, and a photo that is a
+/// JPEG although Jira says image/png. Only the two images have content. Jira sends the content
+/// of an attachment itself only with `redirect=false`. Else it sends a redirect to its media host.
+fn attachments_test() -> AdapterTest {
+    let t = AdapterTest::new();
+    t.server.json_route(
+        "GET",
+        &issue_path(),
+        Issue {
+            attachments: vec![
+                attachment("10001", "Screenshot 1.png", "image/png", PNG.len()),
+                attachment("10002", "notes.txt", "text/plain", 5),
+                attachment("10003", "huge.png", "image/png", 5 * 1024 * 1024),
+                attachment("10004", "photo.png", "image/png", JPEG.len()),
+            ],
+            ..Issue::default()
+        }
+        .json(),
+        200,
+    );
+    for (id, bytes) in [("10001", PNG), ("10004", JPEG)] {
+        t.server.route(
+            "GET",
+            &format!("/rest/api/3/attachment/content/{id}"),
+            move |r| {
+                if r.query.get("redirect").map(String::as_str) == Some("false") {
+                    Reply::bytes(200, "image/png", bytes)
+                } else {
+                    Reply::empty(303).header("Location", "https://media.example/file")
+                }
+            },
+        );
+    }
+    t
+}
+
+fn images_of(result: &Outcome) -> Vec<(String, Vec<u8>)> {
+    assert_eq!(result.code, 0, "{result:?}");
+    result.json["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            assert!(d.get("content").is_none(), "an image has no text: {d}");
+            let bytes = vision::util::base64::decode(d["base64"].as_str().unwrap()).unwrap();
+            (d["name"].as_str().unwrap().to_string(), bytes)
+        })
+        .collect()
+}
+
+#[test]
+fn the_issue_lists_its_attachments() {
+    let t = attachments_test();
+    let (_, content) = doc_of(&t.act("jira.issue").read().run());
+    let data: Value = serde_json::from_str(&content).unwrap();
+    let attachments = &data["issue"]["untrusted"]["attachments"];
+    assert_eq!(attachments.as_array().unwrap().len(), 4, "{attachments}");
+    assert_eq!(
+        attachments[0],
+        json!({"id": "10001", "name": "Screenshot 1.png", "type": "image/png",
+               "size": PNG.len(), "created": "2026-12-08T11:56:11.434-0800"})
+    );
+    assert_eq!(attachments[1]["name"], "notes.txt");
+}
+
+#[test]
+fn read_tracker_attachments() {
+    let t = attachments_test();
+    let result = t.act("tracker.attachments").read().run();
+    assert_eq!(
+        images_of(&result),
+        [
+            ("attachment-10001.png".to_string(), PNG.to_vec()),
+            ("attachment-10004.jpg".to_string(), JPEG.to_vec()),
+        ],
+        "the bytes give the kind, not the type of Jira"
+    );
+    let detail = result.json["detail"].as_str().unwrap();
+    assert!(detail.contains("huge.png"), "{detail}");
+    for id in ["10002", "10003"] {
+        let path = format!("/rest/api/3/attachment/content/{id}");
+        assert_eq!(
+            t.server.count("GET", &path),
+            0,
+            "{id} is not an image to fetch"
+        );
+    }
+
+    // args.ids names the images that the ticket folder lacks. An id that the issue does not
+    // have gets no call.
+    let t = attachments_test();
+    let result = t
+        .act("tracker.attachments")
+        .args(json!({"ids": ["10004", "99"]}))
+        .read()
+        .run();
+    assert_eq!(
+        images_of(&result),
+        [("attachment-10004.jpg".to_string(), JPEG.to_vec())]
+    );
+    assert_eq!(
+        t.server
+            .count("GET", "/rest/api/3/attachment/content/10001"),
+        0
+    );
+    let bad = t
+        .act("tracker.attachments")
+        .args(json!({"ids": "10001"}))
+        .read()
+        .run();
+    assert_eq!(bad.code, 1, "{bad:?}");
+    assert!(bad.stderr.contains("args.ids"), "{bad:?}");
+}
+
+#[test]
+fn an_attachment_that_is_no_image_gives_no_document() {
+    let t = AdapterTest::new();
+    t.server.json_route(
+        "GET",
+        &issue_path(),
+        Issue {
+            attachments: vec![attachment("10001", "fake.png", "image/png", 4)],
+            ..Issue::default()
+        }
+        .json(),
+        200,
+    );
+    t.server
+        .route("GET", "/rest/api/3/attachment/content/10001", |_| {
+            Reply::bytes(200, "image/png", b"<svg")
+        });
+    let result = t.act("tracker.attachments").read().run();
+    assert!(images_of(&result).is_empty());
+    let detail = result.json["detail"].as_str().unwrap();
+    assert!(detail.contains("fake.png"), "{detail}");
 }
 
 #[test]

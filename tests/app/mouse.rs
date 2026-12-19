@@ -1562,7 +1562,7 @@ fn a_click_on_a_mark_of_more_rows_selects_the_next_row_out_of_view() {
     let buf = draw(&mut app);
     let shown = app.models.selected;
     assert_eq!(shown, 0);
-    click(&mut app, 3.0, find(&buf, "▼ 11 more"));
+    click(&mut app, 3.0, find(&buf, "▼ 13 more"));
     let next = app.models.selected;
     assert!(next > 0, "an agent below the window is selected");
     let buf = draw(&mut app);

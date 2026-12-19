@@ -307,6 +307,17 @@ pub enum Action {
     ReadNotice { id: String },
     /// `vision open KEY --herdr`: shows the pane of the running turn in Herdr.app.
     OpenInHerdr { key: String },
+    /// `vision task approve ID --open`: approves a Vision task, and opens the session of its
+    /// fix when no other task is in work.
+    TaskApprove { id: String },
+    /// `vision task reject ID -- WHY`.
+    TaskReject { id: String, why: String },
+    /// `vision task open ID --herdr`: the session of the fix in a tab of Herdr.app.
+    TaskOpen { id: String },
+    /// `vision task reopen ID`: approves a done or a rejected task again.
+    TaskReopen { id: String },
+    /// `vision inspect`: a run of the Inspector now.
+    Inspect,
 }
 
 /// The answer of `vision answer`.
@@ -391,6 +402,22 @@ impl Action {
             ],
             Action::ModelReset { agent } => vec!["model".into(), "reset".into(), agent.clone()],
             Action::ReadNotice { id } => vec!["needs".into(), "--read".into(), id.clone()],
+            Action::TaskApprove { id } => {
+                vec!["task".into(), "approve".into(), id.clone(), "--open".into()]
+            }
+            // `--` keeps a reason that starts with `-` from looking like an option.
+            Action::TaskReject { id, why } => vec![
+                "task".into(),
+                "reject".into(),
+                id.clone(),
+                "--".into(),
+                why.clone(),
+            ],
+            Action::TaskOpen { id } => {
+                vec!["task".into(), "open".into(), id.clone(), "--herdr".into()]
+            }
+            Action::TaskReopen { id } => vec!["task".into(), "reopen".into(), id.clone()],
+            Action::Inspect => vec!["inspect".into()],
         }
     }
 
@@ -415,6 +442,11 @@ impl Action {
             Action::ModelReset { agent } => format!("The reset of the model of {agent}"),
             Action::ReadNotice { id } => format!("The read of the notice {id}"),
             Action::OpenInHerdr { key } => format!("The open of {key} in Herdr"),
+            Action::TaskApprove { id } => format!("The approval of the Vision task {id}"),
+            Action::TaskReject { id, .. } => format!("The reject of the Vision task {id}"),
+            Action::TaskOpen { id } => format!("The session of the fix of {id}"),
+            Action::TaskReopen { id } => format!("The second approval of the Vision task {id}"),
+            Action::Inspect => "The run of the Inspector".into(),
         }
     }
 }

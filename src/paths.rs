@@ -148,6 +148,11 @@ impl Paths {
         self.home.join("tickets")
     }
 
+    /// The Vision tasks: what the Inspector proposes to change in Vision itself (section 11.9).
+    pub fn tasks_dir(&self) -> PathBuf {
+        self.home.join("tasks")
+    }
+
     pub fn ticket_dir(&self, key: &TicketKey) -> PathBuf {
         self.tickets_dir().join(key.as_str())
     }
@@ -222,10 +227,17 @@ impl TurnPaths {
     }
 }
 
-/// The ticket keys of turns with no ticket: the Curator, the Librarian, the Explainer, and the
-/// replays of `vision model eval`. `vision take` refuses them. The test ignores case, because a
-/// folder name on macOS does.
-pub const RESERVED_KEYS: [&str; 4] = ["curator", "librarian", "explainer", "eval"];
+/// The ticket keys of turns with no ticket: the Curator, the Librarian, the Explainer, the
+/// Mechanic, the Inspector, and the replays of `vision model eval`. `vision take` refuses them.
+/// The test ignores case, because a folder name on macOS does.
+pub const RESERVED_KEYS: [&str; 6] = [
+    "curator",
+    "librarian",
+    "explainer",
+    "mechanic",
+    "inspector",
+    "eval",
+];
 
 /// A ticket key that is safe as a folder name, such as `DEMO-12`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -463,10 +475,14 @@ mod tests {
             "curator",
             "librarian",
             "explainer",
+            "mechanic",
+            "inspector",
             "eval",
             "CURATOR",
             "Librarian",
             "Explainer",
+            "Mechanic",
+            "Inspector",
             "Eval",
         ] {
             assert!(TicketKey::parse(key).unwrap().is_reserved(), "{key}");

@@ -82,10 +82,58 @@ fn the_curator_schema_has_the_five_operations() {
     );
 }
 
+#[test]
+fn the_mechanic_schema_gives_the_cause_the_jobs_and_the_finding() {
+    let s = schema("mechanic.schema.json");
+    assert_eq!(strings(&s["required"]), ["machine", "jobs", "why"]);
+    assert_eq!(s["additionalProperties"], false);
+    assert_eq!(s["properties"]["machine"]["type"], "boolean");
+    assert_eq!(s["properties"]["jobs"]["items"]["type"], "string");
+}
+
+#[test]
+fn the_inspector_schema_gives_a_summary_and_tasks_with_each_part() {
+    let s = schema("inspector.schema.json");
+    assert_eq!(strings(&s["required"]), ["summary", "tasks"]);
+    assert_eq!(s["additionalProperties"], false);
+    let task = &s["properties"]["tasks"]["items"];
+    assert_eq!(
+        strings(&task["required"]),
+        [
+            "fingerprint",
+            "title",
+            "finding",
+            "example",
+            "effect",
+            "fix",
+            "area",
+            "severity",
+            "evidence"
+        ]
+    );
+    assert_eq!(task["additionalProperties"], false);
+    assert_eq!(
+        strings(&task["properties"]["area"]["enum"]),
+        vision::inspector::tasks::AREAS
+    );
+    assert_eq!(
+        strings(&task["properties"]["severity"]["enum"]),
+        vision::inspector::tasks::SEVERITIES
+    );
+}
+
 /// The system prompt of a work agent is `common.md` followed by its role file.
-/// The Judge, the Curator, and the Explainer use only their own file.
+/// The Judge, the Curator, the Explainer, the Mechanic, and the Inspector use only their own
+/// file.
 const WORK_AGENTS: [&str; 5] = ["scout", "builder", "reviewer", "tester", "shepherd"];
-const ALONE: [&str; 4] = ["common", "judge", "curator", "explainer"];
+const ALONE: [&str; 6] = [
+    "common",
+    "judge",
+    "curator",
+    "explainer",
+    "mechanic",
+    "inspector",
+];
 
 #[test]
 fn each_agent_has_a_role_file_with_a_title() {

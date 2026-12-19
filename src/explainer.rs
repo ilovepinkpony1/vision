@@ -577,7 +577,7 @@ fn valid(entry: &Entry) -> Option<Explained> {
 }
 
 /// The text on one line, with at most `max` characters: a longer text ends with `…`.
-fn one_line(text: &str, max: usize) -> String {
+pub(crate) fn one_line(text: &str, max: usize) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.chars().count() <= max {
         return text;

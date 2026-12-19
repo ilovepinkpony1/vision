@@ -632,6 +632,9 @@ def job(request):
     world = World.of(request.get("config"))
     jobs = {"proof": proof, "second-review": second_review, "comments": comments, "ci-log": ci_log}
     name = request.get("job")
+    table = request.get("table") or {}
+    if table.get("command"):
+        return command_job(request, table)
     if name not in jobs:
         raise Failure("the demo adapter has no job %r" % (name,))
     # A test can make each job slow: the file `job-delay` of the world holds the seconds.
@@ -640,6 +643,41 @@ def job(request):
         with open(delay) as handle:
             time.sleep(float(handle.read().strip() or "0"))
     return jobs[name](world, request)
+
+
+# The lines of standard error that the detail of a failed command keeps.
+COMMAND_ERR_LINES = 20
+
+
+def command_job(request, table):
+    """A job with `command` in adapter.toml: the shell command of the person runs in the clone,
+    with the facts of the ticket in VISION_KEY, VISION_CLONE, VISION_BRANCH, VISION_HEAD, and
+    VISION_BASE, and the arguments of the call as the JSON object VISION_ARGS. The exit code
+    decides. The standard output goes into the document `doc` of the table, and the end of
+    standard error is the detail of a failure."""
+    name = request.get("job") or ""
+    clone = request.get("clone") or ""
+    cwd = clone if clone and os.path.isdir(clone) else os.getcwd()
+    env = dict(os.environ)
+    for variable, field in (("VISION_KEY", "key"), ("VISION_CLONE", "clone"), ("VISION_BRANCH", "branch"),
+                            ("VISION_HEAD", "head"), ("VISION_BASE", "base")):
+        env[variable] = request.get(field) or ""
+    args = request.get("args")
+    env["VISION_ARGS"] = json.dumps(args if isinstance(args, dict) else {}, separators=(",", ":"))
+    proc = subprocess.run(["sh", "-c", table["command"]], cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out = proc.stdout.decode("utf-8", "replace")
+    err = proc.stderr.decode("utf-8", "replace").strip().splitlines()[-COMMAND_ERR_LINES:]
+    doc = table.get("doc")
+    documents = [{"name": doc, "content": out}] if doc else []
+    if proc.returncode == 0:
+        detail = "the command of the job %s passed" % name
+    elif err:
+        detail = "the command of the job %s failed with the exit code %d. The last lines of its standard error:\n%s" % (
+            name, proc.returncode, "\n".join(err))
+    else:
+        detail = "the command of the job %s failed with the exit code %d, and it wrote nothing to its standard error" % (
+            name, proc.returncode)
+    return {"ok": proc.returncode == 0, "detail": detail, "documents": documents}
 
 
 def need_commits(request, what):

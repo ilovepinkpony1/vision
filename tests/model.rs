@@ -57,6 +57,8 @@ fn model_shows_each_agent_with_its_default_and_reason() {
             "curator",
             "librarian",
             "explainer",
+            "mechanic",
+            "inspector",
             "repro",
             "cause",
             "history",
@@ -84,13 +86,13 @@ fn model_shows_each_agent_with_its_default_and_reason() {
             .iter()
             .filter(|l| l.starts_with("  recommendation: "))
             .count(),
-        18,
+        20,
         "{}",
         run.stdout
     );
 
     let rows = rows(&home);
-    assert_eq!(rows.len(), 18);
+    assert_eq!(rows.len(), 20);
     let judge = row(&rows, "judge");
     assert_eq!(judge["model"], "claude-fable-5-2");
     assert_eq!(judge["effort"], "high");

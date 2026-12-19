@@ -67,7 +67,7 @@ pub fn command(ctx: &Ctx, key: &TicketKey, herdr_only: bool) -> Result<()> {
 /// `[herdr] enabled`, it opens in a new tab `<name> <tab>` of the space of the turns, and the
 /// shell stays in the tab after the session ends. Else it replaces this process in this
 /// terminal. `what` names the session for the person, such as "Your session about DEMO-12".
-pub(super) fn launch(
+pub(crate) fn launch(
     config: &Config,
     (name, tab): (&str, &str),
     what: &str,

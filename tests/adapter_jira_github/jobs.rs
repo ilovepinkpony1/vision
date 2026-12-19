@@ -16,7 +16,8 @@ use vision::adapters::jira_github::jobs::{
 };
 
 use crate::fixtures::{
-    comment_at, issue_comment, pull, reply, review_with, run_ended, GitHubWorld, HEAD, REPO_PATH,
+    comment_at, issue_comment, pull, reply, review_with, run_ended, GitHubWorld, Pull, HEAD,
+    REPO_PATH,
 };
 use crate::jira_github_support::{
     all_secrets, git, git_output, secret, secrets_without, AdapterTest, Outcome, Reply, Repos,
@@ -711,6 +712,43 @@ fn comments_an_approval_answers_each_comment_before_it_as_observe_does() {
     );
 }
 
+#[test]
+fn comments_an_answered_change_request_of_a_person_lets_the_approval_answer_as_observe_does() {
+    let (t, w) = comments_test();
+    // `other` asks for changes and is asked again. The lead approves at 10:00:40, after each
+    // comment.
+    {
+        let mut s = w.lock();
+        s.pr = Some(
+            Pull {
+                draft: false,
+                requested: vec!["other".into()],
+                ..Pull::default()
+            }
+            .json(),
+        );
+        let mut approval = review_with(50, "lead", "APPROVED", "");
+        approval["submitted_at"] = json!("2026-11-02T10:00:40Z");
+        s.reviews = vec![review_with(45, "other", "CHANGES_REQUESTED", ""), approval];
+    }
+    // The comment 30 of `other` has no answer, so the change request still stops the approval,
+    // and each comment waits.
+    let rows = comment_rows(&comments_job(&t, json!({})));
+    assert_eq!(
+        ids(&rows),
+        kind_ids(&[("inline", 20), ("inline", 30)]),
+        "{rows:?}"
+    );
+    // A round answered it: the approval answers the thread 20 of the lead too.
+    w.lock()
+        .comments
+        .push(reply(31, "vision-bot", "Fixed.", 30));
+    assert_eq!(
+        comment_rows(&comments_job(&t, json!({}))),
+        Vec::<Value>::new()
+    );
+}
+
 /// A review of `login` in `state` at `commit`, with a body.
 fn review_at(id: i64, login: &str, state: &str, body: &str, commit: &str) -> Value {
     let mut item = review_with(id, login, state, body);
@@ -1399,10 +1437,13 @@ impl AppStart {
         git(&["rev-parse", "HEAD"], &self.clone)
     }
 
+    /// The state files in the folder of the state and in the temporary folder of the job.
     fn state_files(&self) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(&self.t.scratch)
-            .unwrap()
-            .flatten()
+        let mut names: Vec<String> = [self.state_folder(), self.t.scratch.clone()]
+            .iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .flat_map(|folder| std::fs::read_dir(folder).unwrap().flatten())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| n.starts_with("vision-app-") && n.ends_with(".json"))
             .collect();
@@ -1410,8 +1451,18 @@ impl AppStart {
         names
     }
 
+    /// The folder of the state file: the git folder of the clone, or the temporary folder of
+    /// the job for a clone with no git folder.
+    fn state_folder(&self) -> PathBuf {
+        if self.clone.join(".git").exists() {
+            PathBuf::from(git(&["rev-parse", "--absolute-git-dir"], &self.clone))
+        } else {
+            self.t.scratch.clone()
+        }
+    }
+
     fn state_path(&self) -> PathBuf {
-        app_state_path(&self.t.scratch, &self.clone, "local")
+        app_state_path(&self.state_folder(), &self.clone, "local")
     }
 
     fn spawn(&self, args: &[&str]) -> u32 {
@@ -1713,6 +1764,75 @@ fn app_start_a_state_file_that_another_user_can_write_is_never_trusted() {
     assert_eq!(read_app_state(&real).unwrap().pid, i64::from(other));
 }
 
+#[test]
+fn app_start_the_app_of_the_job_stays_its_app_when_the_system_cleans_the_temporary_folder() {
+    let mut a = AppStart::new();
+    let first = a.commit("one");
+    let (answer, info) = a.start_app();
+    assert_eq!(answer["ok"], true, "{answer}");
+    // macOS deletes each file of the temporary folder that nobody used for 3 days, and an app can
+    // run longer than that with no call of the job. The app of the old head runs on and answers.
+    for entry in std::fs::read_dir(&a.t.scratch).unwrap().flatten() {
+        if entry.path().is_file() {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    let second = a.commit("two");
+    let (answer, fresh) = a.start(&a.app_command(), json!({}));
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(
+        (&fresh["started"], &fresh["restarted"], &fresh["head"]),
+        (&json!(true), &json!(true), &json!(second)),
+        "{answer}"
+    );
+    assert!(
+        !alive(info["pid"].as_i64().unwrap()),
+        "the app of the old head is gone"
+    );
+    assert!(detail(&answer).contains(&format!(
+        "It stopped the app of the head {} first",
+        &first[..12]
+    )));
+}
+
+#[test]
+fn app_start_the_state_file_of_an_older_vision_moves_out_of_the_temporary_folder() {
+    let mut a = AppStart::new();
+    let head = a.commit("one");
+    let (answer, info) = a.start_app();
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(
+        a.state_path().parent(),
+        Some(
+            std::fs::canonicalize(a.clone.join(".git"))
+                .unwrap()
+                .as_path()
+        ),
+        "the state file is in the git folder of the clone"
+    );
+    // An older Vision kept the state file in the temporary folder.
+    let old = app_state_path(&a.t.scratch, &a.clone, "local");
+    std::fs::rename(a.state_path(), &old).unwrap();
+    let (again, same) = a.start("exit 9", json!({}));
+    assert_eq!(again["ok"], true, "{again}");
+    assert!(
+        detail(&again).contains(&format!(
+            "the app that Vision started (process id {}) already answers",
+            info["pid"]
+        )),
+        "{again}"
+    );
+    assert_eq!(
+        (&same["started"], &same["head"]),
+        (&json!(false), &json!(head))
+    );
+    assert!(!old.exists(), "the state file left the temporary folder");
+    assert_eq!(
+        read_app_state(&a.state_path()).map(|s| s.pid),
+        info["pid"].as_i64()
+    );
+}
+
 // A job with a command ----------------------------------------------------------------------------
 
 #[test]
@@ -1758,6 +1878,36 @@ fn command_a_job_with_a_command_runs_it_with_the_facts_of_the_ticket() {
             && content.ends_with(&format!("{}\n", folder.display())),
         "{content}"
     );
+}
+
+#[test]
+fn command_a_job_gets_the_arguments_of_its_call_as_a_json_object() {
+    let t = AdapterTest::new();
+    let table = json!({"command": "printf '%s' \"$VISION_ARGS\"", "doc": "args.json"});
+    let result = t
+        .job("signin")
+        .field("table", table.clone())
+        .field(
+            "args",
+            json!({"login": "write", "url": "https://example.com/a b"}),
+        )
+        .run();
+    assert_eq!(result.json["ok"], true, "{result:?}");
+    let content = result.json["documents"][0]["content"].as_str().unwrap();
+    let args: serde_json::Value = serde_json::from_str(content).unwrap();
+    assert_eq!(
+        args,
+        json!({"login": "write", "url": "https://example.com/a b"})
+    );
+    // A call with no arguments, or with arguments that are not an object, gives `{}`.
+    for call_args in [None, Some(json!("write"))] {
+        let mut job = t.job("signin").field("table", table.clone());
+        if let Some(value) = call_args {
+            job = job.field("args", value);
+        }
+        let result = job.run();
+        assert_eq!(result.json["documents"][0]["content"], "{}", "{result:?}");
+    }
 }
 
 #[test]

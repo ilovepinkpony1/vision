@@ -1,7 +1,9 @@
 //! `act`: one verb, its reconcile form, or a read verb (design section 11.1).
 //!
 //! Each verb that changes something has a reconcile form: with `reconcile` set, it only reads
-//! the outside state and answers confirmed, failed, or uncertain. It never acts again.
+//! the outside state and answers confirmed, failed, or uncertain. It never acts again, but for
+//! one case: when no run showed up 10 minutes after a start of `ci.run`, the start is lost,
+//! and the reconcile starts the CI workflow again (design section 11.5).
 //!
 //! A failure before the verb changed anything is `failed`. A failure after it can have changed
 //! something, and each failure of a reconcile, is `uncertain`: the tick asks again.
@@ -63,12 +65,13 @@ const PR_WRITES: [&str; 7] = [
     "review.resolve",
 ];
 
-const READS: [(&str, Read); 5] = [
+const READS: [(&str, Read); 6] = [
     ("ci.log", ci_log_read),
     ("github.pr", github_pr),
     ("jira.issue", jira_issue),
     ("jira.search", jira_search),
     ("review.read", review_read),
+    ("tracker.attachments", tracker_attachments),
 ];
 
 pub fn act(call: &Map<String, Value>) -> Res<Value> {
@@ -1090,6 +1093,13 @@ fn pause(poll: f64, deadline: Instant) {
     std::thread::sleep(Duration::from_secs_f64(poll).min(left));
 }
 
+/// The seconds after a start of the CI workflow with no run at the head, after which the
+/// reconcile of `ci.run` takes that start as lost, such as after an answer HTTP 500 of GitHub.
+const CI_LOST_SECONDS: i64 = 600;
+
+/// The most starts of the CI workflow for one operation of `ci.run`.
+const CI_STARTS: u32 = 3;
+
 fn ci_run(
     config: &Config,
     call: &Map<String, Value>,
@@ -1097,24 +1107,97 @@ fn ci_run(
     state: &mut Acting,
 ) -> Res<Value> {
     let why = "ci.run";
-    let branch = text_of(call.get("branch"));
     let Some(head) = commit_of(truthy(call.get("head"))).map(str::to_string) else {
         return fail("ci.run needs the last commit in head");
     };
     let workflow = config.text_need("ci_workflow", why)?;
     let gh = GitHub::new(config, why, None)?;
     if let Some(run) = gh.last_run(Some(&head), &workflow)? {
-        return run_found(&run, &workflow, &head);
+        return run_found(&run, &workflow, &head, "");
     }
-    if reconcile {
+    if !reconcile {
+        return ci_start(config, call, &gh, &workflow, &head, "", state);
+    }
+    // The one reconcile that acts: a start with no run is lost, so the workflow starts again.
+    let (starts, last) = ci_starts(call);
+    let lost = last.is_some_and(|at| {
+        crate::util::time::seconds_between(at, crate::util::time::now()) >= CI_LOST_SECONDS
+    });
+    if !lost {
         return uncertain(&format!("no run of {workflow} at {} yet", short(&head)));
     }
+    if starts >= CI_STARTS {
+        return failed(&format!(
+            "no run of {workflow} at {} showed up after {starts} starts of the workflow, {} minutes apart. Look at the runs of {workflow} on GitHub, then run the step again",
+            short(&head),
+            CI_LOST_SECONDS / 60
+        ));
+    }
+    if let Some(refusal) = closed_pr(config, call, why)? {
+        return failed(&refusal);
+    }
+    let n = starts + 1;
+    let note = format!(
+        ": Vision started {workflow} again (start {n} of {CI_STARTS}), because no run showed up {} minutes after the last start",
+        CI_LOST_SECONDS / 60
+    );
+    // The external id counts the starts and keeps the time of this one. A start whose answer is
+    // not known counts too, so that a server that keeps failing ends at the last start.
+    let id = format!("start-{n}-{}", now());
+    match ci_start(config, call, &gh, &workflow, &head, &note, state) {
+        Ok(mut out) if out["state"] == "uncertain" => {
+            out["external_id"] = json!(id);
+            Ok(out)
+        }
+        Err(e) if state.acted => Ok(answer(
+            "uncertain",
+            &format!("{e}, at the start {n} of {CI_STARTS}. The outside state is not known"),
+            Some(id),
+            None,
+            None,
+        )),
+        other => other,
+    }
+}
+
+/// The starts of the CI workflow for the operation of `ci.run`, and the time of the last one.
+/// The external id of a start of the reconcile gives both, such as
+/// `start-2-2026-12-11T12:00:00Z`. Else the first call is the one start, at `started`.
+fn ci_starts(call: &Map<String, Value>) -> (u32, Option<time::OffsetDateTime>) {
+    let stored = call
+        .get("external_id")
+        .and_then(Value::as_str)
+        .map(super::core::line_end)
+        .and_then(|id| id.strip_prefix("start-"))
+        .and_then(|rest| rest.split_once('-'))
+        .and_then(|(n, at)| {
+            let at = crate::util::time::parse_rfc3339(at).ok()?;
+            Some((n.parse().ok()?, at))
+        });
+    match stored {
+        Some((n, at)) => (n, Some(at)),
+        None => (1, utc(call.get("started"))),
+    }
+}
+
+/// Starts the CI workflow on the branch of the call, which must be at `head` on GitHub, and
+/// looks for the new run for `ci_find_seconds`. `note` ends the detail.
+fn ci_start(
+    config: &Config,
+    call: &Map<String, Value>,
+    gh: &GitHub,
+    workflow: &str,
+    head: &str,
+    note: &str,
+    state: &mut Acting,
+) -> Res<Value> {
+    let branch = text_of(call.get("branch"));
     let remote = gh.branch_head(&branch)?;
-    if remote.as_deref() != Some(head.as_str()) {
+    if remote.as_deref() != Some(head) {
         return failed(&format!(
             "{branch} is at {} on GitHub, not at {}: push it first",
             short_opt(remote.as_deref()),
-            short(&head)
+            short(head)
         ));
     }
     state.acted = true;
@@ -1123,7 +1206,7 @@ fn ci_run(
         "POST",
         &gh.path(&format!(
             "actions/workflows/{}/dispatches",
-            segment(&workflow)
+            segment(workflow)
         )),
         &format!("start the workflow {workflow} on {branch}"),
         Call {
@@ -1140,8 +1223,8 @@ fn ci_run(
     let poll = config.number("ci_poll_seconds", 3.0)?;
     let deadline = Instant::now() + Duration::from_secs_f64(find);
     loop {
-        if let Some(run) = gh.last_run(Some(&head), &workflow)? {
-            return run_found(&run, &workflow, &head);
+        if let Some(run) = gh.last_run(Some(head), workflow)? {
+            return run_found(&run, workflow, head, note);
         }
         if Instant::now() >= deadline {
             break;
@@ -1149,17 +1232,18 @@ fn ci_run(
         pause(poll, deadline);
     }
     uncertain(&format!(
-        "the workflow {workflow} started on {branch}, but no run at {} showed up in {} s. The tick looks again",
-        short(&head),
+        "the workflow {workflow} started on {branch}, but no run at {} showed up in {} s{note}. The tick looks again",
+        short(head),
         whole(find)
     ))
 }
 
-fn run_found(run: &Value, workflow: &str, head: &str) -> Res<Value> {
+/// The answer for the run of the head. `note` ends the detail.
+fn run_found(run: &Value, workflow: &str, head: &str, note: &str) -> Res<Value> {
     let id = py_opt(run.get("id"));
     confirmed(
         &format!(
-            "the run {id} of {workflow} at {} is {}",
+            "the run {id} of {workflow} at {} is {}{note}",
             short(head),
             forge::run_state(Some(run))
         ),
@@ -2141,7 +2225,9 @@ fn deploy(
                 "conflict: {} does not merge into {branch}{tail}",
                 short(&head)
             );
-            // The merge starts in a worktree of the clone, so that an agent can resolve it.
+            // The merge starts in a worktree of the clone, so that an agent can resolve it. git
+            // can also merge each file that GitHub refused, such as when the two branches share
+            // more than one merge base: then the agent checks the merge.
             match prepare_merge(config, call, &key, &name, &branch, &head) {
                 Ok(merge) => Ok(conflict_answer(&key, &name, &branch, &head, &text, &merge)),
                 Err(e) => failed(&format!(
@@ -2256,18 +2342,19 @@ fn git_file(work: &Path, name: &str) -> Res<PathBuf> {
     })
 }
 
-/// The files with a conflict of the merge in `work`, from the list that `deploy` wrote. Empty
-/// when the list is gone.
-fn conflict_list(work: &Path) -> Res<Vec<String>> {
-    Ok(names(
-        &std::fs::read_to_string(conflict_list_path(work)?).unwrap_or_default(),
-    ))
+/// The files with a conflict of the merge in `work`, from the list that `deploy` wrote, or
+/// `None` when the list is gone. An empty list is a merge where git merged each file.
+fn conflict_list(work: &Path) -> Res<Option<Vec<String>>> {
+    Ok(std::fs::read_to_string(conflict_list_path(work)?)
+        .ok()
+        .map(|text| names(&text)))
 }
 
 /// Starts the merge of `head` into the env branch in a worktree of the clone, so that an agent
 /// can resolve its conflicts: fetches the tip of the branch as `refs/vision/deploy/<env>`, makes
 /// the worktree `.vision/merge/<env>` at that tip (an old one goes first), and runs `git merge`
-/// with no commit. The worktree has no branch, so no branch of the clone changes.
+/// with no commit. The worktree has no branch, so no branch of the clone changes. When git
+/// merges each file, the merge waits too, with an empty list, so that the agent checks it.
 fn prepare_merge(
     config: &Config,
     call: &Map<String, Value>,
@@ -2333,10 +2420,11 @@ fn prepare_merge(
     .config(&identity)
     .run()?;
     let files = names(&Git::new(&["diff", "--name-only", "--diff-filter=U"], Some(&work)).text()?);
-    if files.is_empty() {
-        let started = merge_waits(&work)?;
+    // A merge with no file with a conflict still waits for its commit, because GitHub refused
+    // it. Only a merge that did not start leaves nothing for the agent.
+    if files.is_empty() && !merge_waits(&work)? {
         remove_merge(&clone, &folder);
-        if !started && merged.code != Some(0) {
+        if merged.code != Some(0) {
             let said = format!("{}{}", merged.stdout_text(), merged.stderr_text());
             return fail(format!(
                 "git merge of {} did not start: {}",
@@ -2345,7 +2433,7 @@ fn prepare_merge(
             ));
         }
         return fail(format!(
-            "{branch} is at {} now, and {} merges into it with no conflict. Run the step again",
+            "{branch} is at {} now, and it holds {} already. Run the step again",
             short(&tip),
             short(head)
         ));
@@ -2382,8 +2470,8 @@ fn remove_merge(clone: &Path, folder: &str) {
     }
 }
 
-/// The failed answer of a deploy that stopped on a merge conflict: `conflict` true, and a
-/// document for the agent that resolves it.
+/// The failed answer of a deploy that GitHub refused to merge: `conflict` true, and a document
+/// for the agent that resolves the conflicts, or that checks the merge when git merged each file.
 fn conflict_answer(
     key: &str,
     env: &str,
@@ -2392,41 +2480,67 @@ fn conflict_answer(
     text: &str,
     merge: &Merge,
 ) -> Value {
-    let files = merge
-        .files
-        .iter()
-        .map(|f| format!("- `{f}`"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let content = format!(
-        "# The deploy of {key} to {env} stopped on a merge conflict\n\n\
-         The head of the ticket does not merge into the branch of the env. Vision started the merge in a git worktree inside the clone, and the merge waits there with its conflicts.\n\n\
-         - Env: {env}\n\
+    let facts = format!(
+        "- Env: {env}\n\
          - Branch of the env: `{branch}`\n\
          - Tip of that branch: `{tip}`\n\
          - Head of the ticket: `{head}`\n\
          - Merge folder: `{folder}`\n\
-         - Merge message: `{message}`\n\n\
-         ## Files with a conflict\n\n{files}\n\n\
-         Resolve each of these files in the merge folder, and change no other file. Do not stage or commit: after the turn, `deploy.merge` stages these files, commits the merge with the message above, and pushes it.\n\n\
-         ## What git merge said\n\n```text\n{said}\n```\n",
+         - Merge message: `{message}`",
         tip = merge.tip,
         folder = merge.folder,
         message = merge.message,
-        said = merge.said,
     );
-    let shown: Vec<&str> = merge.files.iter().take(5).map(String::as_str).collect();
-    let more = merge.files.len().saturating_sub(shown.len());
-    let mut list = shown.join(", ");
-    if more > 0 {
-        list.push_str(&format!(" and {more} more"));
-    }
+    let said = format!("## What git merge said\n\n```text\n{}\n```\n", merge.said);
+    let (content, detail) = if merge.files.is_empty() {
+        (
+            format!(
+                "# The deploy of {key} to {env} waits for a check of its merge\n\n\
+                 GitHub refused to merge the head of the ticket into the branch of the env. Vision started the same merge in a git worktree inside the clone, and git merged each file with no conflict. GitHub and git can disagree, for example when the two branches share more than one merge base. The merge waits there for its commit.\n\n\
+                 {facts}\n\n\
+                 ## Files with a conflict\n\n\
+                 No file has a conflict.\n\n\
+                 Make sure that the merge keeps the change of the ticket and the work of the env branch. `git -C {folder} diff --cached --stat {tip}` lists what the merge brings into the env branch. Change no file. Do not stage or commit: after the turn, `deploy.merge` commits the merge with the message above, and pushes it.\n\n\
+                 {said}",
+                folder = merge.folder,
+                tip = merge.tip,
+            ),
+            format!(
+                "{text}. git merges it with no conflict, so the merge waits in {} for a check before its push",
+                merge.folder
+            ),
+        )
+    } else {
+        let files = merge
+            .files
+            .iter()
+            .map(|f| format!("- `{f}`"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let shown: Vec<&str> = merge.files.iter().take(5).map(String::as_str).collect();
+        let more = merge.files.len().saturating_sub(shown.len());
+        let mut list = shown.join(", ");
+        if more > 0 {
+            list.push_str(&format!(" and {more} more"));
+        }
+        (
+            format!(
+                "# The deploy of {key} to {env} stopped on a merge conflict\n\n\
+                 The head of the ticket does not merge into the branch of the env. Vision started the merge in a git worktree inside the clone, and the merge waits there with its conflicts.\n\n\
+                 {facts}\n\n\
+                 ## Files with a conflict\n\n{files}\n\n\
+                 Resolve each of these files in the merge folder, and change no other file. Do not stage or commit: after the turn, `deploy.merge` stages these files, commits the merge with the message above, and pushes it.\n\n\
+                 {said}"
+            ),
+            format!(
+                "{text}. The merge waits in {} with a conflict in {list}",
+                merge.folder
+            ),
+        )
+    };
     let mut out = answer(
         "failed",
-        &format!(
-            "{text}. The merge waits in {} with a conflict in {list}",
-            merge.folder
-        ),
+        &detail,
         None,
         None,
         Some(json!([{"name": CONFLICT_DOC, "content": content}])),
@@ -2442,7 +2556,8 @@ fn conflict_answer(
 /// Commits and pushes the merge that an agent resolved in the merge folder of an env (see
 /// `deploy`) to the branch of the env. The sandbox of a turn cannot write the git folder of a
 /// worktree, so the agent only edits the files with a conflict, and this verb stages them and
-/// commits the merge. A merge that a person committed by hand goes as it is. It pushes only a
+/// commits the merge. A merge where git merged each file goes with no change of the agent. A
+/// merge that a person committed by hand goes as it is. It pushes only a
 /// merge of the head into the tip that the branch still has, so the push is a fast-forward,
 /// and never a merge that holds a conflict marker in a file that had a conflict. After the
 /// push, the merge folder goes away. It also goes away when the branch moved after the merge
@@ -2594,21 +2709,21 @@ fn deploy_merge(
 }
 
 /// Commits the merge that waits in `work` after an agent edited its files with a conflict:
-/// stages those files and commits with `message` and the identity of the call. It refuses a
-/// file that still holds a conflict marker, and a change to a file that had no conflict.
-/// Gives the reason of a refusal, or `None` after the commit.
+/// stages those files and commits with `message` and the identity of the call. With an empty
+/// list, git merged each file, and nothing is staged. It refuses a file that still holds a
+/// conflict marker, and a change to a file that had no conflict. Gives the reason of a
+/// refusal, or `None` after the commit.
 fn commit_merge(
     call: &Map<String, Value>,
     work: &Path,
     folder: &str,
     message: &str,
 ) -> Res<Option<String>> {
-    let files = conflict_list(work)?;
-    if files.is_empty() {
+    let Some(files) = conflict_list(work)? else {
         return Ok(Some(format!(
             "the merge in {folder} is not committed, and the list of its files with a conflict is gone. Run the deploy step again, so that it starts the merge"
         )));
-    }
+    };
     if let Some(marker) = working_marker(work, &files) {
         return Ok(Some(format!(
             "the merge in {folder} still holds a conflict marker at {marker}. Resolve it, then run the step again"
@@ -2624,9 +2739,12 @@ fn commit_merge(
             other.join(", ")
         )));
     }
-    let mut add = vec!["add", "-A", "--"];
-    add.extend(files.iter().map(String::as_str));
-    Git::new(&add, Some(work)).run()?;
+    // `git add -A` with no path would stage each file of the folder, such as a scratch file.
+    if !files.is_empty() {
+        let mut add = vec!["add", "-A", "--"];
+        add.extend(files.iter().map(String::as_str));
+        Git::new(&add, Some(work)).run()?;
+    }
     let open = names(&Git::new(&["diff", "--name-only", "--diff-filter=U"], Some(work)).text()?);
     if !open.is_empty() {
         return Ok(Some(format!(
@@ -2672,10 +2790,10 @@ fn is_marker(line: &str) -> bool {
 }
 
 /// The first conflict marker of the merge commit in a file that had a conflict, as
-/// `path:line`, or `None`. With no list of those files, each file that the merge changed
-/// counts.
+/// `path:line`, or `None`. With no list of those files, or an empty one, each file that the
+/// merge changed counts.
 fn conflict_marker(work: &Path, merge: &str) -> Res<Option<String>> {
-    let mut files = conflict_list(work)?;
+    let mut files = conflict_list(work)?.unwrap_or_default();
     if files.is_empty() {
         let first = format!("{merge}^1");
         files = names(&Git::new(&["diff", "--name-only", &first, merge], Some(work)).text()?);
@@ -3343,6 +3461,88 @@ fn jira_issue(config: &Config, call: &Map<String, Value>) -> Res<Value> {
         &json!({"key": key, "issue": {"untrusted": view}}),
         &format!("the issue {key}"),
     )
+}
+
+/// The largest image that `tracker.attachments` reads: the largest document of the executor.
+const IMAGE_MAX: u64 = 4 * 1024 * 1024;
+/// The most images in one answer of `tracker.attachments`. The answer then stays far below the
+/// 32 MB that the executor reads, and a later call reads the rest.
+const IMAGES_AT_ONCE: usize = 5;
+
+/// The images attached to the issue of the ticket, as the documents `attachment-<id>.<ext>`
+/// with their bytes in `base64`. `args.ids` names the attachments to read, by default each image
+/// of the issue. The first bytes give the extension, and a file that is no image of a known
+/// kind gives no document.
+fn tracker_attachments(config: &Config, call: &Map<String, Value>) -> Res<Value> {
+    let args = args_of(call);
+    let key = check_key(call.get("key"), "the ticket key")?;
+    let wanted: Option<BTreeSet<String>> = match args.get("ids") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => Some(items.iter().map(py_str).collect()),
+        Some(_) => return fail(
+            "args.ids of tracker.attachments must be a list of attachment ids, such as [\"10001\"]",
+        ),
+    };
+    let tracker = Jira::new(config, "tracker.attachments")?;
+    let fields = jira::fields_of(&tracker.issue(&key, &["attachment"])?);
+    let mut documents = Vec::new();
+    let mut skipped = Vec::new();
+    let mut later = 0;
+    for attachment in jira::attachments_of(&fields) {
+        let id = py_str(&attachment["id"]);
+        let image = attachment["type"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("image/"));
+        if !image || wanted.as_ref().is_some_and(|w| !w.contains(&id)) {
+            continue;
+        }
+        let name = clean(attachment["name"].as_str().unwrap_or(""), 80);
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+            skipped.push(format!("{name} (its id is not a number)"));
+            continue;
+        }
+        if attachment["size"].as_u64().unwrap_or(0) > IMAGE_MAX {
+            skipped.push(format!("{name} (larger than 4 MB)"));
+            continue;
+        }
+        if documents.len() == IMAGES_AT_ONCE {
+            later += 1;
+            continue;
+        }
+        let bytes = match tracker.attachment(&id) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                skipped.push(format!("{name} ({e})"));
+                continue;
+            }
+        };
+        match crate::adapter::image_extension(&bytes) {
+            Some(_) if bytes.len() as u64 > IMAGE_MAX => {
+                skipped.push(format!("{name} (larger than 4 MB)"));
+            }
+            Some(ext) => documents.push(json!({
+                "name": format!("attachment-{id}.{ext}"),
+                "base64": crate::util::base64::encode(&bytes),
+            })),
+            None => skipped.push(format!("{name} (not a PNG, JPEG, GIF, or WebP image)")),
+        }
+    }
+    let names: Vec<&str> = documents
+        .iter()
+        .filter_map(|d| d["name"].as_str())
+        .collect();
+    let mut detail = if names.is_empty() {
+        format!("no image of {key}")
+    } else {
+        format!("the images of {key}: {}", names.join(", "))
+    };
+    if !skipped.is_empty() {
+        detail.push_str(&format!(". Not read: {}", skipped.join(", ")));
+    }
+    if later > 0 {
+        detail.push_str(&format!(". {later} more come with a later call"));
+    }
+    Ok(json!({"detail": detail, "documents": documents}))
 }
 
 fn jira_search(config: &Config, call: &Map<String, Value>) -> Res<Value> {

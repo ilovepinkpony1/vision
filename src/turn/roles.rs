@@ -12,7 +12,7 @@ use crate::paths::Paths;
 use crate::util::fs::read_optional;
 
 /// The files of `agents/`, as the binary embeds them.
-const EMBEDDED: [(&str, &str); 23] = [
+const EMBEDDED: [(&str, &str); 27] = [
     ("common.md", include_str!("../../agents/common.md")),
     ("scout.md", include_str!("../../agents/scout.md")),
     ("builder.md", include_str!("../../agents/builder.md")),
@@ -24,6 +24,8 @@ const EMBEDDED: [(&str, &str); 23] = [
     ("curator.md", include_str!("../../agents/curator.md")),
     ("librarian.md", include_str!("../../agents/librarian.md")),
     ("explainer.md", include_str!("../../agents/explainer.md")),
+    ("mechanic.md", include_str!("../../agents/mechanic.md")),
+    ("inspector.md", include_str!("../../agents/inspector.md")),
     ("repro.md", include_str!("../../agents/repro.md")),
     ("cause.md", include_str!("../../agents/cause.md")),
     ("history.md", include_str!("../../agents/history.md")),
@@ -50,6 +52,14 @@ const EMBEDDED: [(&str, &str); 23] = [
     (
         "explainer.schema.json",
         include_str!("../../agents/explainer.schema.json"),
+    ),
+    (
+        "mechanic.schema.json",
+        include_str!("../../agents/mechanic.schema.json"),
+    ),
+    (
+        "inspector.schema.json",
+        include_str!("../../agents/inspector.schema.json"),
     ),
 ];
 

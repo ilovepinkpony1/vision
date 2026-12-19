@@ -170,6 +170,10 @@ fn keep_selection(app: &mut App, before: &[String]) {
             app.home.tab = tab;
         }
     }
+    // The tab "Vision tasks" shows only while the Inspector is on or a task shows.
+    if !app.tabs().contains(&app.home.tab) {
+        app.home.tab = HomeTab::Work;
+    }
     // While nothing is in progress, the queue shows first, until the person opens a tab.
     if !app.home.chosen
         && app.home.tab == HomeTab::Work

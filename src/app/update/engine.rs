@@ -171,6 +171,7 @@ fn card_run(app: &mut App, job: u64) -> Option<&mut Run> {
         Card::Kill(card) => &mut card.run,
         Card::Stop(card) => &mut card.run,
         Card::Retry(card) => &mut card.run,
+        Card::Task(card) => &mut card.run,
         _ => return None,
     };
     (run.job() == Some(job)).then_some(run)
@@ -308,6 +309,11 @@ fn action_done(
             format!("{key} is open in its Herdr window. Type into the pane to talk to the agent."),
             Tone::Ok,
         ),
+        Action::TaskApprove { .. }
+        | Action::TaskReject { .. }
+        | Action::TaskOpen { .. }
+        | Action::TaskReopen { .. }
+        | Action::Inspect => super::task::done(app, action, &result.stdout),
         // A chain runs these and shows their end on its card.
         Action::TakeAt { .. }
         | Action::RetryAt { .. }

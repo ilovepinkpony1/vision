@@ -60,6 +60,9 @@ pub const FAILURES_FOR_NOTICE: usize = 3;
 const STREAK_RUNS: u32 = 50;
 /// The biggest stream of a turn that a run gets, in bytes.
 pub const MAX_STREAM_BYTES: u64 = 2_000_000;
+/// The biggest `log.md` that a run leaves, in bytes, well under [`lint::MAX_PAGE_BYTES`]. The
+/// oldest lines go first, and the git history of the wiki keeps them.
+pub const MAX_LOG_BYTES: usize = lint::MAX_PAGE_BYTES / 2;
 /// The author of the commits of the Librarian in the wiki.
 const AUTHOR: Author<'static> = Author {
     name: "librarian",
@@ -696,7 +699,8 @@ fn apply(ctx: &Ctx, ledger: &Ledger, started: &Started, result: Option<&Value>) 
 }
 
 /// Commits the files of `work` on top of `base` as the Librarian, with `log_line` added to
-/// `log.md`, in a private worktree of the wiki that is removed after. Gives the new commit.
+/// `log.md` and the file cut to [`MAX_LOG_BYTES`], in a private worktree of the wiki that is
+/// removed after. Gives the new commit.
 fn commit_run(
     wiki: &Path,
     base: &str,
@@ -721,7 +725,7 @@ fn commit_run(
         }
         text.push_str(log_line);
         text.push('\n');
-        atomic_write(&log, text.as_bytes())?;
+        atomic_write(&log, trim_log(&text, MAX_LOG_BYTES).as_bytes())?;
         git::run(&tree, &["add", "--all"])?;
         git::run_as(
             &tree,
@@ -735,6 +739,25 @@ fn commit_run(
         let _ = git::run(wiki, &["worktree", "prune"]);
     }
     made
+}
+
+/// The text of `log.md` with at most `max` bytes: the oldest run lines go first. The head of the
+/// file before the first run line stays, and so does the newest line.
+fn trim_log(text: &str, max: usize) -> String {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let head = lines
+        .iter()
+        .take_while(|line| !line.starts_with("- "))
+        .count();
+    let mut size = text.len();
+    let mut first = head;
+    while size > max && first + 1 < lines.len() {
+        size -= lines[first].len();
+        first += 1;
+    }
+    let mut out = lines[..head].concat();
+    out.push_str(&lines[first..].concat());
+    out
 }
 
 /// Makes the files of `tree` the files of `work`: each file that `work` lacks goes away, and
@@ -1082,5 +1105,27 @@ mod tests {
             std::fs::read_to_string(tree.path().join("tools/a.md")).unwrap(),
             work.path().join("tools/a.md").display().to_string()
         );
+    }
+
+    #[test]
+    fn the_log_keeps_its_head_and_the_newest_lines_that_fit() {
+        let head = "# Log of the Librarian\n\nOne line for each run, newest last.\n";
+        let lines: Vec<String> = (0..10)
+            .map(|n| format!("- [2026-12-1{n}T10:00:00Z] run {n}: filed 1 of 1 input(s).\n"))
+            .collect();
+        let text = format!("{head}{}", lines.concat());
+        assert_eq!(trim_log(&text, text.len()), text);
+        let max = head.len() + 3 * lines[0].len();
+        assert_eq!(
+            trim_log(&text, max),
+            format!("{head}{}", lines[7..].concat())
+        );
+        assert_eq!(
+            trim_log(&text, max - 1),
+            format!("{head}{}", lines[8..].concat())
+        );
+        // The newest line stays even when it alone is over the limit.
+        assert_eq!(trim_log(&text, 10), format!("{head}{}", lines[9]));
+        assert_eq!(trim_log(head, 10), head);
     }
 }

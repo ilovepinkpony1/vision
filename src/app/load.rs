@@ -160,6 +160,7 @@ fn read_local(
             .map(|t| t.ticket.clone())
             .collect(),
         resets,
+        inspector: Box::new(crate::inspector::status(ctx, ledger, wall)?),
     })
 }
 

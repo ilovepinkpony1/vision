@@ -41,7 +41,7 @@ use crate::ledger::Ledger;
 use crate::snapshot::Need;
 use crate::tick::{JobRun, OperationRun, Pass};
 
-pub use clean::{Document, RESERVED_DOCUMENTS};
+pub use clean::{Document, DOCUMENT_MAX, RESERVED_DOCUMENTS};
 pub use context::{diff, short, TicketContext};
 pub use jobs::{
     job, job_command, job_passed, job_passed_with, job_source, read, write_documents, JobCall,

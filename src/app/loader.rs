@@ -176,6 +176,8 @@ struct Check {
     timer: bool,
     /// The number of the changes of the proposals of the memory, for the local data.
     proposals: Option<u64>,
+    /// The folder of each Vision task.
+    tasks: Vec<(OsString, Stamp)>,
 }
 
 /// When a kind of data was read last, and what the check found then.
@@ -485,6 +487,7 @@ impl State {
             turns,
             timer: crate::install::is_installed(&self.paths),
             proposals,
+            tasks: folder_stamp(&self.paths.tasks_dir()),
         })
     }
 

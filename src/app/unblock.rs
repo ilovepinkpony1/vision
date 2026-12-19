@@ -76,7 +76,7 @@ pub fn start_line(command: &str, home: Option<&Path>, message: &str) -> String {
 
 /// The source of Vision: the folder that this build came from, while it still holds the
 /// specification of Vision. A build that moved to another machine has none.
-fn source() -> Option<PathBuf> {
+pub(crate) fn source() -> Option<PathBuf> {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     dir.join("docs/design.md").is_file().then_some(dir)
 }
@@ -257,7 +257,7 @@ fn method_text(out: &mut String) {
     out.push('\n');
 }
 
-fn vision_text(out: &mut String, f: &Facts) {
+pub(crate) fn vision_text(out: &mut String, f: &Facts) {
     let _ = writeln!(out, "## Change Vision\n");
     let Some(source) = f.source else {
         let _ = writeln!(
@@ -354,7 +354,7 @@ fn ticket_text(out: &mut String, t: &Ticket) {
     }
 }
 
-fn places_text(out: &mut String, f: &Facts) {
+pub(crate) fn places_text(out: &mut String, f: &Facts) {
     let home = f.home.display();
     let _ = writeln!(out, "## Where things are\n");
     for line in [
@@ -370,7 +370,7 @@ fn places_text(out: &mut String, f: &Facts) {
     out.push('\n');
 }
 
-fn rules_text(out: &mut String, f: &Facts) {
+pub(crate) fn rules_text(out: &mut String, f: &Facts) {
     let home = f.home.display();
     let _ = writeln!(out, "## Rules for this session\n");
     for line in [

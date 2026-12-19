@@ -137,6 +137,9 @@ pub fn explain(raw: &str) -> Friendly {
     if let Some(friendly) = stop_line(text, raw) {
         return friendly;
     }
+    if let Some(friendly) = task_session(text, raw) {
+        return friendly;
+    }
     if let Some(friendly) = discuss_off(text, raw) {
         return friendly;
     }
@@ -541,6 +544,31 @@ fn stop_line(text: &str, raw: &str) -> Option<Friendly> {
         format!("The step {step} found the stop line `{line}` in {doc}, so you decide how the ticket goes on"),
         Some(format!(
             "Read {doc} in the folder of the ticket. Then change the line and press r, move the ticket with `vision retry {key} --step STEP`, or stop it with `vision stop {key}`"
+        )),
+        raw,
+    ))
+}
+
+/// Why the session of the fix of a Vision task did not open (section 11.9): Herdr is off, or a
+/// different task is in work.
+fn task_session(text: &str, raw: &str) -> Option<Friendly> {
+    if let Some(rest) = text.strip_prefix("the session of the Vision task ") {
+        let (id, _) = rest.split_once(" opens only in a tab of Herdr.app")?;
+        return Some(Friendly::new(
+            format!("The session of the fix of {id} opens only in a tab of Herdr.app, and Herdr is off in config.toml"),
+            Some(format!(
+                "Set enabled = true under [herdr] in config.toml, or run `vision task open {id}` in a terminal"
+            )),
+            raw,
+        ));
+    }
+    let rest = text.strip_prefix("the Vision task ")?;
+    let (other, rest) = rest.split_once(" is in work now, and only one fix runs at a time. ")?;
+    let (id, _) = rest.split_once(" opens after ")?;
+    Some(Friendly::new(
+        format!("{other} is in work now, and only one Vision task is fixed at a time"),
+        Some(format!(
+            "{id} opens when the session of {other} ends its task with `vision task done {other}`"
         )),
         raw,
     ))
@@ -990,6 +1018,28 @@ mod tests {
         assert_eq!(
             f.action.as_deref(),
             Some("Set enabled = true under [herdr] in config.toml, or run `vision discuss DEMO-12` in a terminal.")
+        );
+    }
+
+    #[test]
+    fn a_session_of_a_vision_task_says_why_it_did_not_open() {
+        let off = explain("error: the session of the Vision task V-7 opens only in a tab of Herdr.app, and [herdr] enabled is false in config.toml");
+        assert_eq!(
+            off.headline,
+            "The session of the fix of V-7 opens only in a tab of Herdr.app, and Herdr is off in config.toml."
+        );
+        assert_eq!(
+            off.action.as_deref(),
+            Some("Set enabled = true under [herdr] in config.toml, or run `vision task open V-7` in a terminal.")
+        );
+        let busy = explain("error: the Vision task V-4 is in work now, and only one fix runs at a time. V-7 opens after `vision task done V-4`");
+        assert_eq!(
+            busy.headline,
+            "V-4 is in work now, and only one Vision task is fixed at a time."
+        );
+        assert_eq!(
+            busy.action.as_deref(),
+            Some("V-7 opens when the session of V-4 ends its task with `vision task done V-4`.")
         );
     }
 

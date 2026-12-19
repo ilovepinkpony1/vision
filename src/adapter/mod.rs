@@ -27,12 +27,13 @@ use crate::paths::Paths;
 
 pub use find::{locate, Located, Origin};
 pub use model::{
-    cap_names, disk_answers, Adapter, AdapterAgent, AskStep, CheckStep, Entry, EntryKind, Expect,
-    Gate, GateRule, HumanStep, Job, JobEnv, JobStep, Kinds, LocalTime, Member, ResumeRule,
-    Severity, Step, StepKind, TurnStep, Verb, WaitStep, Width, CHANGED, COMMITS, CR_NET_MAX,
-    DEFAULT_AGENT_EFFORT, DEFAULT_BASE, DEFAULT_BRANCH, DEFAULT_EVERY, DEFAULT_ROUNDS,
-    DEFAULT_WIDTH_DOC, DEFAULT_WIDTH_FILES, FINDINGS, HEAD_STATE, HEAD_STATES, MAX_ROUNDS, MINOR,
-    NARROW, NONE, QA_BLOCK, SAME, WIDE,
+    cap_names, disk_answers, requested_job, Adapter, AdapterAgent, AskStep, CheckStep, Entry,
+    EntryKind, Expect, Gate, GateRule, HumanStep, Job, JobEnv, JobStep, Kinds, LocalTime, Member,
+    ResumeRule, Severity, Step, StepKind, TurnStep, Verb, WaitStep, Width, BASE_MERGE,
+    BASE_MERGE_JOB, CHANGED, COMMITS, CR_NET_MAX, DEFAULT_AGENT_EFFORT, DEFAULT_BASE,
+    DEFAULT_BRANCH, DEFAULT_EVERY, DEFAULT_ROUNDS, DEFAULT_WIDTH_DOC, DEFAULT_WIDTH_FILES,
+    FINDINGS, HEAD_STATE, HEAD_STATES, JOB_REQUEST, MAX_ROUNDS, MINOR, NARROW, NONE, QA_BLOCK,
+    SAME, WIDE,
 };
 
 /// The name of the step list in an adapter folder.
@@ -69,6 +70,25 @@ pub fn valid_document_name(name: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         && name != "turns"
+}
+
+/// The extensions of the kinds of image that a document can hold.
+pub const IMAGE_EXTENSIONS: [&str; 4] = ["png", "jpg", "gif", "webp"];
+
+/// The extension of an image from its first bytes: one of [`IMAGE_EXTENSIONS`]. `None` for
+/// other bytes. The name of an image document ends with this extension.
+pub fn image_extension(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("jpg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP".as_slice()) {
+        Some("webp")
+    } else {
+        None
+    }
 }
 
 /// One reference to a document of the ticket folder in a text argument: `{doc:NAME}`, or
@@ -166,6 +186,17 @@ mod tests {
             &"x".repeat(101),
         ] {
             assert!(!valid_document_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_first_bytes_give_the_kind_of_an_image() {
+        assert_eq!(image_extension(b"\x89PNG\r\n\x1a\n\0\0"), Some("png"));
+        assert_eq!(image_extension(b"\xff\xd8\xff\xe0"), Some("jpg"));
+        assert_eq!(image_extension(b"GIF89a.."), Some("gif"));
+        assert_eq!(image_extension(b"RIFF\0\0\0\0WEBPVP8 "), Some("webp"));
+        for other in [b"".as_slice(), b"<svg", b"RIFF\0\0\0\0WAVE", b"%PDF-1.7"] {
+            assert_eq!(image_extension(other), None, "{other:?}");
         }
     }
 

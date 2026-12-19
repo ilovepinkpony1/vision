@@ -400,7 +400,7 @@ pub fn read(
                 .into_iter()
                 .map(|d| Document {
                     content: secrets.mask(&d.content),
-                    name: d.name,
+                    ..d
                 })
                 .collect();
             (
@@ -435,7 +435,9 @@ pub fn read(
     result
 }
 
-/// Writes documents to the ticket folder, each secret masked. Gives their names.
+/// Writes documents to the ticket folder, each secret masked. Gives their names. An image goes
+/// to its file as it is, because a mask would break it, so an image that holds the value of a
+/// secret is not written.
 pub fn write_documents(
     paths: &Paths,
     key: &TicketKey,
@@ -448,10 +450,17 @@ pub fn write_documents(
     ensure_dir(&paths.ticket_dir(key))?;
     let mut names = Vec::new();
     for doc in documents {
-        atomic_write(
-            &paths.ticket_doc(key, &doc.name),
-            secrets.mask(&doc.content).as_bytes(),
-        )?;
+        let bytes = match &doc.image {
+            Some(image) => {
+                let text = String::from_utf8_lossy(image);
+                if secrets.mask(&text) != text {
+                    continue;
+                }
+                image.clone()
+            }
+            None => secrets.mask(&doc.content).into_bytes(),
+        };
+        atomic_write(&paths.ticket_doc(key, &doc.name), &bytes)?;
         names.push(doc.name.clone());
     }
     Ok(names)
@@ -508,4 +517,41 @@ fn checks(
         });
     }
     (rows, notes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_image_goes_to_its_file_as_it_is_unless_it_holds_a_secret() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::new(home.path().join("vision"));
+        let key = TicketKey::parse("DEMO-12").unwrap();
+        let secret = "s3cr3t-value-0123456789";
+        let secrets = Secrets::from_values(vec![("JIRA_TOKEN".into(), secret.into())]);
+        let png = b"\x89PNG\r\n\x1a\n\0".to_vec();
+        let mut leaky = png.clone();
+        leaky.extend_from_slice(secret.as_bytes());
+        let image = |name: &str, bytes: &[u8]| Document {
+            name: name.into(),
+            content: String::new(),
+            image: Some(bytes.to_vec()),
+        };
+        let docs = [
+            image("attachment-1.png", &png),
+            image("attachment-2.png", &leaky),
+            Document {
+                name: "log.txt".into(),
+                content: format!("token {secret}"),
+                image: None,
+            },
+        ];
+        let names = write_documents(&paths, &key, &docs, &secrets).unwrap();
+        assert_eq!(names, ["attachment-1.png", "log.txt"]);
+        let read = |name: &str| std::fs::read(paths.ticket_doc(&key, name));
+        assert_eq!(read("attachment-1.png").unwrap(), png);
+        assert!(read("attachment-2.png").is_err());
+        assert_eq!(read("log.txt").unwrap(), b"token [secret JIRA_TOKEN]");
+    }
 }

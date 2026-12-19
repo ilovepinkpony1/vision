@@ -120,6 +120,25 @@ pub enum Command {
     #[command(display_order = 27)]
     Curate,
 
+    /// Run the Inspector now: it reviews how Vision worked and proposes tasks that change Vision
+    #[command(display_order = 27)]
+    Inspect,
+
+    /// List the Vision tasks: what the Inspector proposes to change in Vision itself
+    #[command(display_order = 27)]
+    Tasks {
+        /// Also list each done and each rejected task
+        #[arg(long)]
+        all: bool,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show, approve, reject, open, or end one Vision task
+    #[command(display_order = 27, subcommand)]
+    Task(TaskCommand),
+
     /// Show or set the model of each agent
     #[command(display_order = 28)]
     Model(ModelArgs),
@@ -766,6 +785,65 @@ pub enum JournalCommand {
 
     /// Write the entries again from the turn folders that still exist
     Rebuild,
+}
+
+/// `vision task ...` (section 11.9).
+#[derive(Debug, Subcommand)]
+pub enum TaskCommand {
+    /// Show one task: the finding, the example, the effect, and the proposed fix
+    Show {
+        /// The task id, such as V-7
+        id: String,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Approve a proposed task, so that a session can make its change
+    Approve {
+        /// The task id, such as V-7
+        id: String,
+        /// Also open the session of its fix in a tab of Herdr.app, when no other task is in work
+        #[arg(long)]
+        open: bool,
+    },
+
+    /// Reject a task with the reason. The Inspector reads it and does not propose the problem again
+    Reject {
+        /// The task id, such as V-7
+        id: String,
+        /// Why you reject it
+        why: String,
+    },
+
+    /// Open the Claude Code session that makes the change of an approved task, with a brief. It
+    /// opens in a tab of Herdr.app with [herdr] enabled
+    Open {
+        /// The task id, such as V-7
+        id: String,
+        /// Only open it in a tab of Herdr.app, and fail when [herdr] is not enabled
+        #[arg(long)]
+        herdr: bool,
+    },
+
+    /// End a task as done, with the report of its fix. The session of the fix runs this
+    Done {
+        /// The task id, such as V-7
+        id: String,
+        /// The report as a text: what the fix changed
+        text: Option<String>,
+        /// The report as a file
+        #[arg(long, value_name = "FILE")]
+        report: Option<PathBuf>,
+    },
+
+    /// Approve a task again: its session ended with no fix, or its fix did not hold
+    Reopen {
+        /// The task id, such as V-7
+        id: String,
+        /// Why you open it again. The next session reads it
+        why: Option<String>,
+    },
 }
 
 /// `vision wiki ...` (section 17).

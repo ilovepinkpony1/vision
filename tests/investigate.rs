@@ -1010,3 +1010,150 @@ fn a_sandbox_that_shows_the_home_of_vision_sends_the_turn_to_claude() {
     assert!(!dir.join("codex-args.json").exists());
     assert!(!dir.join("sandbox-test").exists());
 }
+
+#[test]
+fn a_member_asks_for_a_job_of_its_own_and_only_its_session_resumes_with_the_document() {
+    let world = world_of("Bug");
+    // Only repro lists the job, such as a browser that the sandbox of the turn cannot start.
+    let path = world.vision.join("adapters/demo/adapter.toml");
+    let repro = "{ agent = \"repro\", turn = \"worker\", expects = [\"doc:findings-repro.md\", \"clean\"], when = [\"bug\"] }";
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains(repro),
+        "the investigation path has the member repro"
+    );
+    let text = text
+        .replacen(
+            repro,
+            &repro.replacen(" }", ", requests = [\"job:browser\"] }", 1),
+            1,
+        )
+        .replacen(
+            "[jobs.proof]",
+            "[jobs.browser]\ntimeout = 60\ncommand = 'printf \"%s\" \"$VISION_ARGS\"'\ndoc = \"browser.json\"\nabout = \"A browser outside the sandbox. args: page\"\n\n[jobs.proof]",
+            1,
+        );
+    std::fs::write(&path, text).unwrap();
+    world.scenario(
+        "repro",
+        "investigate",
+        json!([
+            ends_with(
+                json!({"kind": "requests", "summary": "The bug shows only in a browser.", "requests": [
+                    {"verb": "job:browser", "args": {"page": "/calc"}}
+                ]})
+            ),
+            ends_with(result(
+                "Reproduced.",
+                &[("findings-repro.md", "Reproduced: yes\n")]
+            ))
+        ]),
+    );
+    codex_scenario(
+        &world,
+        "cause",
+        "investigate",
+        json!([[{"do": "result", "result": result("Found.", &[("findings-cause.md", "calc.py:4")])}]]),
+    );
+    // history asks for the same job, but only repro lists it.
+    world.scenario(
+        "history",
+        "investigate",
+        json!([
+            ends_with(
+                json!({"kind": "requests", "summary": "A browser would help.", "requests": [
+                    {"verb": "job:browser", "args": {"page": "/calc"}}
+                ]})
+            ),
+            ends_with(result(
+                "Read the history.",
+                &[("findings-history.md", "- calc.py:4 why: none\n")]
+            ))
+        ]),
+    );
+    world.run(&["take", KEY]).expect_code(0);
+    tick_to(&world, "analyze");
+    assert!(world.flags().is_empty(), "{:?}", world.flags());
+    let rows: Vec<_> = world
+        .ledger()
+        .turns_of_ticket(KEY)
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.step.as_deref() == Some("investigate"))
+        .collect();
+    let of = |agent: &str| -> Vec<_> {
+        rows.iter()
+            .filter(|t| t.agent.as_deref() == Some(agent))
+            .collect()
+    };
+    let (repro, cause, history) = (of("repro"), of("cause"), of("history"));
+    assert_eq!((repro.len(), cause.len(), history.len()), (2, 1, 2));
+    assert_eq!(
+        repro[1].resumes, repro[0].session,
+        "repro resumes its own session"
+    );
+    let facts = |id: &str| -> Value {
+        let id = vision::paths::TurnId::parse(id).unwrap();
+        serde_json::from_str(
+            &std::fs::read_to_string(world.ctx().paths.turn(&pipeline_support::key(), &id).facts)
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let offered = |id: &str| -> Vec<Value> {
+        facts(id)["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["verb"] == "job:browser")
+            .cloned()
+            .collect()
+    };
+    // The facts of repro offer the job with its about. The facts of history do not.
+    let repro_offer = offered(&repro[0].id);
+    assert_eq!(repro_offer.len(), 1, "{repro_offer:?}");
+    assert_eq!(
+        repro_offer[0]["about"],
+        "A browser outside the sandbox. args: page"
+    );
+    assert!(offered(&history[0].id).is_empty());
+    let message = |id: &str| {
+        facts(id)["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let resumed = message(&repro[1].id);
+    assert!(
+        resumed.contains(
+            "- job:browser: .vision/browser.json (the command of the job browser passed)"
+        ),
+        "{resumed}"
+    );
+    let refused = message(&history[1].id);
+    assert!(
+        refused.contains(
+            "- job:browser: refused. The step investigate does not list it in requests, so its turn cannot ask for it"
+        ),
+        "{refused}"
+    );
+    // The job ran one time, for the turn of repro, with the arguments of its request.
+    assert_eq!(
+        world.doc("browser.json").as_deref(),
+        Some("{\"page\":\"/calc\"}")
+    );
+    let marks: Vec<String> = world
+        .ledger()
+        .events_of_ticket(KEY)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "job-run")
+        .filter_map(|e| e.external_id)
+        .filter(|m| m.contains(":request:"))
+        .collect();
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert!(
+        marks[0].contains(&format!(":request:{}:browser", repro[0].id)),
+        "{marks:?}"
+    );
+}

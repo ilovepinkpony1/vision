@@ -502,7 +502,13 @@ pub fn prepare(ctx: &Ctx, ledger: &Ledger, request: &LaunchRequest) -> Result<La
                 own.push(("GIT_CONFIG_GLOBAL", gitconfig.display().to_string()));
             }
         }
-        let env_set = fixed_env(config, clone.as_deref(), &own);
+        let mut env_set = fixed_env(config, clone.as_deref(), &own);
+        if let Some(warning) = crate::util::mise::expand_env(&mut env_set, clone.as_deref()) {
+            ctx.log(&format!(
+                "turn of {} for {}: {warning}",
+                request.agent, request.ticket
+            ));
+        }
         let tools = settings::tools(request.kind, skills);
         let mode = settings::permission_mode(request.kind);
         let mut args: Vec<String> = vec![

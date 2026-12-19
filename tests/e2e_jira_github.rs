@@ -794,6 +794,7 @@ fn a_ticket_goes_from_jira_to_a_merged_pull_request_on_github() {
             "jira.issue",
             "jira.search",
             "review.read",
+            "tracker.attachments",
             "git.log",
             "git.blame"
         ]
@@ -2801,8 +2802,10 @@ struct StagingConflict {
     command: String,
 }
 
-fn staging_conflict(p: &Project) -> StagingConflict {
-    // The env staging, with the branch staging, in the [adapter] table of this test only.
+/// The env staging, with the branch staging, in the [adapter] table of this test only, and the
+/// ticket with its pull request. Gives the folder of another ticket, its clone `work` on a new
+/// branch staging from origin/main, and the head of the ticket.
+fn staging_env(p: &Project) -> (TempDir, PathBuf, String) {
     let path = p.vision.join("config.toml");
     let mut doc: DocumentMut = std::fs::read_to_string(&path).unwrap().parse().unwrap();
     let mut env = toml_edit::InlineTable::new();
@@ -2816,7 +2819,6 @@ fn staging_conflict(p: &Project) -> StagingConflict {
     needs_the_person_at_refine(p);
     pull_request_by_hand(p);
     let head = p.head();
-    // Another ticket put multiply on staging, at the place where this ticket adds subtract.
     let team = TempDir::new().unwrap();
     let work = team.path().join("team");
     git(
@@ -2832,6 +2834,12 @@ fn staging_conflict(p: &Project) -> StagingConflict {
         &work,
         &["checkout", "--quiet", "-b", "staging", "origin/main"],
     );
+    (team, work, head)
+}
+
+fn staging_conflict(p: &Project) -> StagingConflict {
+    let (team, work, head) = staging_env(p);
+    // Another ticket put multiply on staging, at the place where this ticket adds subtract.
     let multiply = "\n# Gives a times b.\nmultiply() { echo $(($1 * $2)); }\n";
     std::fs::write(work.join("calc.sh"), format!("{TOY_CALC}{multiply}")).unwrap();
     git(&work, &["commit", "--quiet", "-am", "Add multiply"]);
@@ -2941,6 +2949,85 @@ fn a_deploy_that_does_not_merge_goes_to_merger_and_deploy_merge_pushes_the_merge
     assert_eq!(git(&p.clone, &["symbolic-ref", "--short", "HEAD"]), BRANCH);
     assert_eq!(p.head(), head);
     assert_eq!(git(&p.clone, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_deploy_that_github_refuses_and_git_merges_goes_to_merger_and_deploy_merge_pushes_it() {
+    let p = Project::with_adapter(conflict_adapter());
+    let (_team, work, head) = staging_env(&p);
+    // Another ticket put a note on staging, away from the change of this ticket, so git merges
+    // the head with no conflict. GitHub still refuses the merge.
+    std::fs::write(work.join("NOTES.md"), "A note of another ticket.\n").unwrap();
+    git(&work, &["add", "NOTES.md"]);
+    git(&work, &["commit", "--quiet", "-m", "Add a note"]);
+    git(&work, &["push", "--quiet", "origin", "staging"]);
+    let tip = git(&work, &["rev-parse", "HEAD"]);
+    p.server.world.lock().unwrap().refuse_merges = true;
+    // Merger finds the merge that waits, checks it, and changes no file.
+    p.scenario(
+        "merger",
+        "merge-staging",
+        json!([runs_then(
+            "git -C .vision/merge/staging rev-parse --verify MERGE_HEAD",
+            result(
+                "Checked.",
+                &[(
+                    "merge.md",
+                    "# Merge of DEMO-12 into staging\n\nNo file had a conflict. The merge brings the change of the ticket, and staging keeps its note.\n"
+                )]
+            )
+        )]),
+    );
+
+    p.run(&["retry", KEY, "--step", "deploy-staging"])
+        .expect_code(0);
+    p.tick_until("the merge on staging", |p| {
+        p.step().as_deref() == Some("ready-to-merge")
+    });
+
+    // The deploy failed on the refusal, and the ticket went to merge-staging with no flag.
+    let moved = p
+        .ledger()
+        .events_of_ticket(KEY)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "step")
+        .find_map(|e| {
+            let detail: Value = serde_json::from_str(e.detail.as_deref()?).ok()?;
+            (detail["to"] == "merge-staging").then_some(detail)
+        })
+        .unwrap_or_else(|| panic!("no move to merge-staging. {}", p.report()));
+    assert!(
+        moved["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("git merges it with no conflict"),
+        "{moved}"
+    );
+    let conflict = p
+        .doc("deploy-conflict.md")
+        .expect("the document of the merge");
+    assert!(
+        conflict.contains("No file has a conflict") && conflict.contains(&tip),
+        "{conflict}"
+    );
+    assert!(p.flags().is_empty(), "{:?}", p.flags());
+
+    // deploy.merge committed the merge as git made it, and pushed it as a fast-forward.
+    let merge = git(&p.remote, &["rev-parse", "refs/heads/staging"]);
+    assert_eq!(
+        git(&p.remote, &["rev-list", "--parents", "-n", "1", &merge]),
+        format!("{merge} {tip} {head}")
+    );
+    assert_eq!(
+        git(&p.remote, &["show", "refs/heads/staging:calc.sh"]),
+        git(&p.remote, &["show", &format!("{head}:calc.sh")])
+    );
+    assert_eq!(
+        git(&p.remote, &["show", "refs/heads/staging:NOTES.md"]),
+        "A note of another ticket."
+    );
+    assert!(!p.clone.join(".vision/merge/staging").exists());
 }
 
 #[test]
@@ -3081,4 +3168,67 @@ fn a_round_of_comments_keeps_the_marks_only_after_its_end_facts_hold() {
     });
     let seen: Value = serde_json::from_str(&p.doc("comments-seen.json").unwrap()).unwrap();
     assert_eq!(seen, json!(["conversation:705:705"]));
+}
+
+#[test]
+fn each_turn_gets_the_images_of_the_issue() {
+    let p = Project::new();
+    let png: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+    {
+        let mut world = p.server.world.lock().unwrap();
+        world.add_attachment(KEY, "10001", "Screenshot 1.png", "image/png", png);
+        world.add_attachment(KEY, "10002", "notes.txt", "text/plain", b"notes");
+    }
+    // The scout fails its turn when the image is not in the session view.
+    p.scenario(
+        "scout",
+        "refine",
+        json!([runs_then(
+            "test \"$(head -c 4 .vision/attachment-10001.png | tail -c 3)\" = PNG",
+            result("Refined.", &[("refine.md", "# Refine\n")])
+        )]),
+    );
+    p.run(&["take", KEY]).expect_code(0);
+    p.tick_until_flag("needs-you");
+    assert_eq!(p.step().as_deref(), Some("refine"), "{}", p.report());
+
+    let facts = p.facts_of_step("refine");
+    assert_eq!(
+        facts["ticket"]["attachments"],
+        json!([".vision/attachment-10001.png"]),
+        "only the image, not the text file"
+    );
+    let saved = std::fs::read(
+        p.vision
+            .join("tickets")
+            .join(KEY)
+            .join("attachment-10001.png"),
+    );
+    assert_eq!(saved.unwrap(), png);
+    let downloads = |p: &Project| {
+        p.server
+            .requests()
+            .iter()
+            .filter(|r| {
+                r["path"]
+                    .as_str()
+                    .is_some_and(|path| path.starts_with("/rest/api/3/attachment/content/"))
+            })
+            .count()
+    };
+    assert_eq!(downloads(&p), 1, "one download of the one image");
+
+    // A new entry of the step gets the same image, with no second download.
+    let refine_turns = |p: &Project| {
+        let turns = p.ledger().turns_of_ticket(KEY).unwrap();
+        turns
+            .iter()
+            .filter(|t| t.step.as_deref() == Some("refine"))
+            .count()
+    };
+    let before = refine_turns(&p);
+    p.run(&["retry", KEY]).expect_code(0);
+    p.tick_until_flag("needs-you");
+    assert!(refine_turns(&p) > before, "{}", p.report());
+    assert_eq!(downloads(&p), 1, "the ticket folder keeps the image");
 }

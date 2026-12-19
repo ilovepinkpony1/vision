@@ -1,11 +1,12 @@
-//! Small helpers that each part of `vision` uses: time, files, ids, processes, the log, git, and
-//! base64.
+//! Small helpers that each part of `vision` uses: time, files, ids, processes, the log, git,
+//! base64, and the folders of mise.
 
 pub mod base64;
 pub mod fs;
 pub mod git;
 pub mod ids;
 pub mod log;
+pub mod mise;
 pub mod process;
 pub mod regex;
 pub mod time;

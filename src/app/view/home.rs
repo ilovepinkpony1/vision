@@ -6,6 +6,10 @@
 //! shows its count. `Tab` opens the next tab, `1`, `2`, and `3` open a tab, and a click on a
 //! tab opens it.
 //!
+//! While the Inspector is on or a Vision task shows, a fourth tab "Vision tasks" holds the
+//! tasks that the Inspector proposes, one line each, and `4` opens it. Its count is the tasks
+//! that wait for a decision of the person. The bar "needs you" does not count them.
+//!
 //! The queue has one section for each status of the tracker ([`crate::app::sections`]): the
 //! top line of the box and each line between two sections show the status and its count. A
 //! ticket of the queue that can start shows bright, and so does a ticket that is in progress
@@ -32,6 +36,7 @@
 use super::canvas::{ink, Canvas};
 use super::header::{dots, header, keys, spinner};
 use super::need_card::unblock_button;
+use super::task_card::state_mark;
 use super::theme::{Rgb, T};
 use crate::app::hits::Act;
 use crate::app::model::{App, Held, HomeTab, Item};
@@ -39,6 +44,7 @@ use crate::app::msg::Key;
 use crate::app::now::{need_line, Tone};
 use crate::app::sections::sections;
 use crate::app::text::{count, cut, error_line, width, wrap};
+use crate::inspector::tasks::{State, Task};
 use crate::pipeline::commands::PickRow;
 use crate::pipeline::money;
 use crate::pipeline::state::NEEDS_YOU;
@@ -61,6 +67,7 @@ pub fn draw(app: &App, c: &mut Canvas) {
     let selected = app.selected_index();
     match app.home.tab {
         HomeTab::Take => take_box(app, c, y, avail, &queue, kx, selected),
+        HomeTab::Tasks => tasks_box(app, c, y, avail, selected),
         tab => held_box(app, c, (y, avail), &app.held_of(tab), kx, selected),
     }
 
@@ -71,11 +78,14 @@ pub fn draw(app: &App, c: &mut Canvas) {
     let retry_all = selected
         .and_then(|i| match &app.items()[i] {
             Item::Held(held) => Some(app.same_reason(&held.view.key).len()),
-            Item::Queue(_) => None,
+            Item::Queue(_) | Item::Task(_) => None,
         })
         .filter(|others| *others > 0)
         .map(|others| format!("retry all {}", others + 1));
     let mut list = vec![("↑↓", "move"), ("enter", "open or start")];
+    if app.home.tab == HomeTab::Tasks {
+        list = vec![("↑↓", "move"), ("enter", "open"), ("i", "inspect now")];
+    }
     if let Some(label) = &retry_all {
         list.push(("R", label.as_str()));
     }
@@ -101,9 +111,14 @@ pub fn draw(app: &App, c: &mut Canvas) {
 fn tabs(app: &App, c: &mut Canvas, y: i32, queue: &[&PickRow]) {
     let open = app.home.tab;
     let mut x = 2;
-    for (i, tab) in HomeTab::ALL.into_iter().enumerate() {
+    for (i, tab) in app.tabs().into_iter().enumerate() {
         let n = match tab {
             HomeTab::Take => app.queue.data.is_some().then_some(queue.len()),
+            // The tasks that wait for a decision of the person.
+            HomeTab::Tasks => app.local.data.is_some().then(|| {
+                let waits = |t: &&Task| t.state == State::Proposed;
+                app.tasks().iter().filter(waits).count()
+            }),
             _ => app.local.data.is_some().then(|| app.held_of(tab).len()),
         };
         let text = match n {
@@ -134,6 +149,19 @@ fn tabs(app: &App, c: &mut Canvas, y: i32, queue: &[&PickRow]) {
             format!("from the tracker · {} open", queue.len())
         }
         HomeTab::Take => "from the tracker".to_string(),
+        HomeTab::Tasks => match app.inspector() {
+            Some(i) if i.runs => format!("{} the Inspector reads Vision now", spinner(app)),
+            Some(i) if i.every_hours == 0 => "no review by itself · i starts one".to_string(),
+            Some(i) => match &i.last {
+                Some(at) => format!(
+                    "last review {} ago · each {}h",
+                    since(app, Some(at)),
+                    i.every_hours
+                ),
+                None => format!("a review each {}h", i.every_hours),
+            },
+            None => String::new(),
+        },
         _ if held.is_empty() => String::new(),
         HomeTab::Merge => format!(
             "{} · each pull request waits for a merge",
@@ -232,6 +260,82 @@ fn take_box(
         c.wheel(1, y, c.w - 2, shown + 2, 1);
         queue_box(c, queue, &lines, (y, shown as usize), kx, selected);
     }
+}
+
+/// The box of the tab "Vision tasks" from its top line at `y`, in `avail` rows: one line for
+/// each task, or a message while no task shows.
+fn tasks_box(app: &App, c: &mut Canvas, y: i32, avail: i32, selected: Option<usize>) {
+    let tasks = app.tasks();
+    if tasks.is_empty() {
+        c.frame(1, y, c.w - 2, 3, T.line);
+        let text = match (&app.local.data, app.inspector()) {
+            (None, _) => format!("{} reads the ledger", spinner(app)),
+            (_, Some(i)) if i.runs => {
+                "The Inspector reads Vision now. Its tasks show here in some minutes.".to_string()
+            }
+            _ => "No Vision task waits. Press i, and the Inspector reviews Vision now.".to_string(),
+        };
+        c.put(5, y + 1, &cut(&text, (c.w - 10) as usize), ink(T.dim));
+        return;
+    }
+    let shown = (avail - 2).clamp(1, tasks.len() as i32);
+    let sel = selected.filter(|i| *i < tasks.len());
+    let offset = window(sel, tasks.len(), shown as usize);
+    c.frame(1, y, c.w - 2, shown + 2, T.line);
+    c.wheel(1, y, c.w - 2, shown + 2, 1);
+    more_marks(
+        c,
+        y,
+        shown + 2,
+        (offset, shown as usize, tasks.len()),
+        |i| tasks.get(i).map(|t| Act::Ticket(t.id.clone())),
+    );
+    for (i, task) in tasks.iter().enumerate().skip(offset).take(shown as usize) {
+        let yy = y + 1 + (i - offset) as i32;
+        task_row(app, c, task, yy, sel == Some(i));
+    }
+}
+
+/// The column of the title of a task.
+const TASK_TITLE: i32 = 12;
+
+/// A row of a Vision task: its id, its title, its severity, its state, and the time since its
+/// state changed. A task that ended shows faint.
+fn task_row(app: &App, c: &mut Canvas, task: &Task, y: i32, selected: bool) {
+    c.click(2, y, c.w - 4, 1, Act::Ticket(task.id.clone()));
+    if selected {
+        c.tint(2, y, c.w - 4, T.sel);
+        c.put(3, y, "▸", ink(T.accent).bold());
+    }
+    let open = task.state.open();
+    let id_color = match (open, selected) {
+        (false, _) => T.faint,
+        (true, true) => T.accent,
+        (true, false) => T.fg,
+    };
+    c.put(
+        5,
+        y,
+        &cut(&task.id, (TASK_TITLE - 6) as usize),
+        ink(id_color).bold(),
+    );
+    let (word, color) = state_mark(task.state);
+    let age = format!("{:>7}", since(app, Some(task.changed())));
+    let mut r = c.right(c.w - 4, y, &age, ink(T.dim));
+    r = c.right(r - 1, y, &format!("{word:<13}"), ink(color));
+    let severity = if open && task.severity == "high" {
+        T.warn
+    } else {
+        T.dim
+    };
+    r = c.right(r - 2, y, &format!("{:<6}", task.severity), ink(severity));
+    let title = if open { T.fg } else { T.faint };
+    c.put(
+        TASK_TITLE,
+        y,
+        &cut(&task.title, (r - 2 - TASK_TITLE).max(1) as usize),
+        ink(title),
+    );
 }
 
 /// The bar "needs you": the first need and the count of the others. A click on it acts as the

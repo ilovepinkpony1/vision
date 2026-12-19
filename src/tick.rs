@@ -28,7 +28,9 @@ use crate::snapshot::{collect_needs, LimitsView, Outcome, Snapshot, TickReport, 
 use crate::turn::TurnKind;
 use crate::util::fs::atomic_write;
 use crate::util::time;
-use crate::{curator, escapes, executor, explainer, journal, pipeline, questions, turn};
+use crate::{
+    curator, escapes, executor, explainer, inspector, journal, mechanic, pipeline, questions, turn,
+};
 
 /// What the steps 3 to 7 of one tick share.
 #[derive(Debug)]
@@ -219,10 +221,12 @@ fn run_steps(pass: &mut Pass, done: &mut Vec<String>) -> Result<()> {
     }
     done.push("act".into());
     curator::tick(pass).context("step 7, the Curator")?;
-    // The Explainer, the escape check, the journal, and the wiki never fail the tick: each
-    // problem goes to the log. The wiki goes last, so that it sees the entries that this tick
-    // wrote.
+    // The Explainer, the Mechanic, the Inspector, the escape check, the journal, and the wiki
+    // never fail the tick: each problem goes to the log. The wiki goes last, so that it sees the
+    // entries that this tick wrote.
     explainer::tick(pass);
+    mechanic::tick(pass);
+    inspector::tick(pass);
     escapes::tick(pass);
     journal::tick(pass);
     crate::wiki::tick(pass);

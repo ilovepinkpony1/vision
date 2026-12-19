@@ -239,6 +239,18 @@ fn secret_command(name: &str, cmd: &str) -> Result<String> {
 pub struct SessionEnv {
     pub pass: Vec<String>,
     pub set: BTreeMap<String, String>,
+    /// The clone of the ticket: mise reads its versions there for `{mise}` in `PATH`.
+    pub dir: Option<PathBuf>,
+}
+
+impl SessionEnv {
+    /// The same values, with `{mise}` in `PATH` replaced by the folders that mise gives for the
+    /// clone (section 7.3).
+    fn expanded(&self) -> SessionEnv {
+        let mut out = self.clone();
+        let _ = crate::util::mise::expand_env(&mut out.set, self.dir.as_deref());
+        out
+    }
 }
 
 /// The environment of a script, from the variables `vars` of this process. The plain one has
@@ -406,6 +418,7 @@ impl<'a> Runner<'a> {
             session: SessionEnv {
                 pass: config.claude.env_pass.clone(),
                 set: config.env_for(clone),
+                dir: clone.map(Path::to_path_buf),
             },
             git: serde_json::json!({"name": name, "email": email}),
         }
@@ -507,18 +520,15 @@ impl<'a> Runner<'a> {
         }
         command.current_dir(&self.scripts).env_clear();
         // A session gets the user of the database when the tick has none, as a turn does.
-        let vars: Vec<(OsString, OsString)> = if env == JobEnv::Session {
-            crate::turn::session_env_of_process(&self.session.pass)
+        let (vars, session): (Vec<(OsString, OsString)>, SessionEnv) = if env == JobEnv::Session {
+            (
+                crate::turn::session_env_of_process(&self.session.pass),
+                self.session.expanded(),
+            )
         } else {
-            std::env::vars_os().collect()
+            (std::env::vars_os().collect(), self.session.clone())
         };
-        command.envs(script_env(
-            vars,
-            self.secrets,
-            with_secrets,
-            env,
-            &self.session,
-        ));
+        command.envs(script_env(vars, self.secrets, with_secrets, env, &session));
         let output = run_child(command, bytes, timeout).map_err(|e| ScriptError::Start {
             path: path_text.clone(),
             why: self.secrets.mask(&e.to_string()),
@@ -1005,6 +1015,7 @@ mod tests {
                 ("WT_BRANCH".to_string(), "vision/DEMO-12".to_string()),
                 ("HOME".to_string(), "/home/b".to_string()),
             ]),
+            dir: None,
         };
         assert_eq!(
             names(script_env(tick, &secrets, true, JobEnv::Session, &session)),

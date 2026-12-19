@@ -48,6 +48,16 @@ impl Reply {
         }
     }
 
+    /// A file, such as an image, with its content type.
+    pub fn bytes(status: u16, content_type: &str, bytes: &[u8]) -> Reply {
+        Reply {
+            status,
+            body: Body::Bytes(bytes.to_vec()),
+            headers: vec![("Content-Type".into(), content_type.into())],
+            delay: None,
+        }
+    }
+
     pub fn empty(status: u16) -> Reply {
         Reply {
             status,

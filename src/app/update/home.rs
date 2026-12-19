@@ -1,7 +1,8 @@
 //! The keys of Home.
 //!
 //! `Tab` opens the next tab, and `1`, `2`, and `3` open the tabs "In progress", "To take", and
-//! "Ready to merge". Each visit of "To take" loads the queue of the tracker again. The arrows and `k`/`j` move through the rows of the open tab; Enter opens
+//! "Ready to merge". While the tab "Vision tasks" shows, `4` opens it: Enter opens the card of a
+//! task there, and `i` starts a run of the Inspector now. Each visit of "To take" loads the queue of the tracker again. The arrows and `k`/`j` move through the rows of the open tab; Enter opens
 //! the live view of a ticket in progress,
 //! opens the start card of a ticket that can start, opens the start card of a ticket that is in
 //! progress outside Vision (the continue card with [`Outside`]), says why another ticket cannot
@@ -17,17 +18,28 @@
 use super::super::model::{
     App, Card, HomeTab, Item, KillCard, Outside, Run, Screen, StartCard, Tone,
 };
-use super::super::msg::{Effect, Key};
+use super::super::msg::{Action, Effect, Key};
 use super::super::needs::UNBLOCK;
-use super::{ask_quit, cards, data, engine, models, needs, notice, resume, stats};
+use super::{ask_quit, cards, data, engine, models, needs, notice, resume, stats, task};
+
+/// The key of the tab "Vision tasks" that starts a run of the Inspector now.
+pub const INSPECT: char = 'i';
 
 pub fn on_key(app: &mut App, key: Key, fx: &mut Vec<Effect>) {
     match key {
         Key::Up | Key::Char('k') => step(app, -1),
         Key::Down | Key::Char('j') => step(app, 1),
         Key::Enter => open(app, fx),
-        Key::Tab => open_tab(app, app.home.tab.next(), fx),
-        Key::Char(c @ '1'..='3') => open_tab(app, HomeTab::ALL[(c as u8 - b'1') as usize], fx),
+        Key::Tab => open_tab(app, app.next_tab(), fx),
+        // A key with no tab does nothing, such as `4` while the Inspector is off.
+        Key::Char(c @ '1'..='4') => {
+            if let Some(tab) = app.tabs().get((c as u8 - b'1') as usize).copied() {
+                open_tab(app, tab, fx);
+            }
+        }
+        Key::Char(INSPECT) if app.home.tab == HomeTab::Tasks => {
+            engine::queue_action(app, Action::Inspect);
+        }
         Key::Char('R') => retry_all(app),
         Key::Char(UNBLOCK) => needs::start_unblock(app, fx),
         _ => common(app, key, fx),
@@ -39,7 +51,7 @@ pub fn on_key(app: &mut App, key: Key, fx: &mut Vec<Effect>) {
 fn retry_all(app: &mut App) {
     let key = app.selected_index().and_then(|i| match &app.items()[i] {
         Item::Held(held) => Some(held.view.key.clone()),
-        Item::Queue(_) => None,
+        Item::Queue(_) | Item::Task(_) => None,
     });
     if let Some(key) = key {
         cards::open_retry_all(app, &key);
@@ -115,6 +127,7 @@ fn open(app: &mut App, fx: &mut Vec<Effect>) {
         return;
     };
     enum Choice {
+        Task(Box<crate::inspector::tasks::Task>),
         Continue(String),
         Detail(String),
         Start(Box<StartCard>),
@@ -122,6 +135,7 @@ fn open(app: &mut App, fx: &mut Vec<Effect>) {
         Cannot(String),
     }
     let choice = match &app.items()[index] {
+        Item::Task(found) => Choice::Task(Box::new((*found).clone())),
         Item::Held(held) if resume::continues(&held.view.flags) => {
             Choice::Continue(held.view.key.clone())
         }
@@ -152,6 +166,7 @@ fn open(app: &mut App, fx: &mut Vec<Effect>) {
         }
     };
     match choice {
+        Choice::Task(found) => task::open(app, *found),
         Choice::Continue(key) => resume::open_held(app, &key, fx),
         Choice::Detail(key) => super::live::open(app, &key, fx),
         Choice::Start(card) => {

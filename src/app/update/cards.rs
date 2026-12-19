@@ -10,13 +10,15 @@
 //!
 //! `R` on Home and in the live view opens the card of the tickets that a rule stopped for the
 //! same reason. Its Enter retries each of them, as one chain.
+//!
+//! The card of a Vision task has its own module.
 
 use super::super::chain::Owner;
 use super::super::model::{App, Card, OpenedCard, RetryAllCard, Run, StartInfo, Tone};
 use super::super::msg::{Action, ChildResult, Effect, Key};
 use super::super::recipes;
 use super::super::text::error_line;
-use super::{ask_quit, chain, engine, leave, needs, notice, resume, tell};
+use super::{ask_quit, chain, engine, leave, needs, notice, resume, task, tell};
 
 /// The session of `vision open` ended: the card asks whether the ticket goes on.
 pub fn on_session_ended(app: &mut App, key: &str, result: &ChildResult) {
@@ -57,6 +59,7 @@ pub fn on_key(app: &mut App, key: Key, fx: &mut Vec<Effect>) {
             _ => {}
         },
         Card::Need(_) => needs::on_key(app, key, fx),
+        Card::Task(_) => task::on_key(app, key, fx),
         Card::Error { .. } => {
             if matches!(key, Key::Esc | Key::Enter) {
                 app.card = None;
@@ -205,7 +208,7 @@ pub fn open_retry_all(app: &mut App, key: &str) {
 }
 
 /// Queues the action of the open card and marks the card as waiting for it.
-fn run(app: &mut App, action: Action) {
+pub(super) fn run(app: &mut App, action: Action) {
     let (job, _) = engine::queue_action(app, action);
     let state = Run::Waiting { job };
     match app.card.as_mut() {
@@ -213,6 +216,7 @@ fn run(app: &mut App, action: Action) {
         Some(Card::Kill(card)) => card.run = state,
         Some(Card::Stop(card)) => card.run = state,
         Some(Card::Retry(card)) => card.run = state,
+        Some(Card::Task(card)) => card.run = state,
         _ => {}
     }
 }

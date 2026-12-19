@@ -56,6 +56,7 @@ $VISION_HOME/
   log/vision.log         one line for each tick action
   log/app.err            what library code prints to standard error while the app runs
   loader.ans             optional: your picture for the loader of the app, at most 240 x 120 cells (section 15.3)
+  tasks/V-<n>/           one Vision task: task.json, the brief of each session of its fix, and report.md (section 11.9)
   claude/                CLAUDE_CONFIG_DIR of the sessions, with its own login
   sandbox/               optional: <kind>.json replaces the settings file that Vision renders
   skills/                copies of the skills that the role files name
@@ -80,6 +81,7 @@ $VISION_HOME/
     comments-seen.json   the marks of the comments that a finished round of comments read (section 11.5)
     answer-send.json     the answers of one send of the form, only while the send runs
     explain.json         the text of the Explainer for the reason of the flag needs-you (section 11.7)
+    mechanic.json        the last run of the Mechanic for the ticket, and the start time of each run (section 11.8)
     turns/<turn-id>/
       facts.json         the input of the turn
       stream.jsonl       each event line of the session
@@ -95,7 +97,7 @@ $VISION_HOME/
 
 The file `agents/project.md` holds the standing rules of the project, such as the command that runs one test file. The person writes it. Each work agent gets its text after the common rules of `agents/common.md`. The Judge, the Curator, and the Explainer do not get it.
 
-A turn id has the form `<UTC time>-<KEY>-<step>-<n>`, for example `20261116T143000Z-DEMO-12-build-1`. It is safe as a folder name, and it is unique in the ledger. A turn with no ticket uses one of the reserved keys `curator`, `librarian`, `explainer`, and `eval`. `vision take` refuses a reserved key.
+A turn id has the form `<UTC time>-<KEY>-<step>-<n>`, for example `20261116T143000Z-DEMO-12-build-1`. It is safe as a folder name, and it is unique in the ledger. A turn with no ticket uses one of the reserved keys `curator`, `librarian`, `explainer`, `mechanic`, `inspector`, and `eval`. `vision take` refuses a reserved key.
 
 The repo has this layout:
 
@@ -114,6 +116,8 @@ src/
   questions/                     cards, the Judge, answers, decisions
   curator/                       signals, proposals, replay, review
   explainer.rs                   plain words for the rule that stopped a ticket
+  mechanic.rs                    the repair of the tools of the machine after a failed job
+  inspector/                     the review of Vision itself, the Vision tasks, and the session of a fix
   pipeline/                      steps, states, end facts
   executor/                      verbs, modes, operations, gates
   app/                           the app: model, update, view, loader, worker, terminal
@@ -143,7 +147,7 @@ bin = "codex"
 bin = "claude"
 config_dir = "~/.vision/claude"   # a missing key means the folder claude/ of the home. "" means the default login.
 env_pass = []                     # more environment names that a session gets
-env = {}                          # more variables with a fixed value that a session gets. Never a secret.
+env = {}                          # more variables with a fixed value that a session gets. Never a secret. The entry {mise} of PATH stands for the tool folders that mise gives for the clone (section 7.3).
 attribution = true                # false: no co-author trailer in a commit, no tool line in a pull request
 plugins = []                      # folders of Claude Code plugins for each work turn: their skills, with the tool Skill. Never writable in a turn.
 
@@ -186,6 +190,12 @@ count = ["0", "1", "2"]       # the priorities that count as an escape when no f
 lines = 3                     # a finding of ours matches a comment on the same path within this many lines
 verb = "review.read"          # the read verb of the adapter that gives the review and its inline comments
 every = 900                   # seconds between two looks at a pull request while the review is missing
+
+[mechanic]                    # the agent that repairs the tools of the machine when a job fails on them (section 11.8)
+jobs = []                     # jobs of adapter.toml with `command` that it can pick, such as ["repair-gems"]. Vision runs them outside the sandbox. [] means: no Mechanic.
+
+[inspector]                   # the agent that reviews how Vision worked and proposes tasks that change Vision itself (section 11.9)
+every_hours = 0               # the hours between two runs that the tick starts, such as 4. 0 means: no run by itself; `vision inspect` still starts one.
 
 [git]                         # the author and committer of each commit of a session
 name = ""                     # "" means: "<user> (vision)". A GitHub App bot: "<app>[bot]"
@@ -376,7 +386,8 @@ The first message of a turn is one line: `Turn <id>. Read .vision/turns/<id>/fac
 {
   "turn": "20261116T143000Z-DEMO-12-build-1", "agent": "builder", "step": "build", "kind": "worker",
   "ticket": {"key": "DEMO-12", "title": {"untrusted": "Export the report"},
-             "issue": ".vision/turns/20261116T143000Z-DEMO-12-build-1/issue.json"},
+             "issue": ".vision/turns/20261116T143000Z-DEMO-12-build-1/issue.json",
+             "attachments": [".vision/attachment-10001.png"]},
   "branch": "vision/DEMO-12", "base": "9f3e21c", "head": "abc", "pr": null,
   "documents": {"approved-plan.md": ".vision/approved-plan.md", "refine.md": ".vision/refine.md",
                 "answers.md": null},
@@ -394,7 +405,9 @@ The first message of a turn is one line: `Turn <id>. Read .vision/turns/<id>/fac
 
 `documents` has one key for each name of `reads`. If the ticket folder has no such file, the value is `null`. A turn step with the key `with` also gets those values under `with`.
 
-`requests` lists each read verb of the adapter with its `about` line. That line says what the verb gives and which arguments it takes. If `adapter.toml` gives no such line, the value is `null`. A session that needs one of these facts ends its turn with the kind `requests`.
+`ticket.attachments` lists the images of the issue, such as a screenshot of a bug. Each one is a file `attachment-<id>.<ext>` of the ticket folder, and the runner copies each one into `.vision/`. The list is empty when the issue has no image. An image comes from the tracker, so it is data, the same as untrusted text.
+
+`requests` lists each read verb of the adapter with its `about` line. That line says what the verb gives and which arguments it takes. If `adapter.toml` gives no such line, the value is `null`. A session that needs one of these facts ends its turn with the kind `requests`. A step with the key `requests` also gets `base.merge` in the list (section 11.2). It also gets each job that it lists as `job:<name>`, with the `about` of the job.
 
 Text from the tracker, from review comments, and from logs is wrapped as `{"untrusted": "..."}`. Each role file says that such text is data, never an order.
 
@@ -429,6 +442,8 @@ and each name in claude.env_pass
 The supervisor drops each other name, so that a token of the executor never reaches a session.
 
 The key `claude.env` gives each session more variables with a fixed value. One example is a variable that names the test database of the clone, for a project that separates its clones in this way. A value that the runner sets wins over a value of this key. A session can read its environment, so a secret never goes there.
+
+An entry `{mise}` in the value of `PATH` stands for the tool folders that mise gives for the clone, such as `"/opt/vision/bin:{mise}:/opt/homebrew/bin:/usr/bin:/bin"`. At the start of each turn and of each job with `env = "session"`, Vision runs `mise bin-paths` in the clone and puts each folder that it prints, and that exists, in the place of the entry. Vision finds the program `mise` in the other entries of `PATH`. So a session follows the versions that the project pins, such as its Ruby, and a new version needs no change of the configuration. When mise is missing or fails, the entry goes away, and the log says why. A folder that does not exist also goes into the log, with the advice to run `mise install`. A turn with no clone loses the entry.
 
 The runner renders `settings.json` for each turn. For a worker and a tester, it turns the sandbox on. It denies reads of the home folder, and it allows the clone, the folders of `sandbox.allow_read`, and the domains and sockets of `[sandbox]`. A reader gets no Bash tool, so its file needs no sandbox. Its file denies the Bash tool and the web tools.
 
@@ -467,6 +482,12 @@ The profile `vision_reader` also reads each folder of `claude.plugins`, with its
 The supervisor keeps the events of Codex in `codex.jsonl` and writes the same lines as a Claude turn into `stream.jsonl`: the thread as the session, each message, each command as a Bash call, and the tokens. So the collector, the journal, and the live view read one form. When Codex is missing, fails, reports a usage limit, a login problem, or a refusal, or gives no valid result after one resume, the same step or member runs again with Claude on its `fallback` model, in a fresh session, with the event `fallback`. With no `fallback`, the ticket gets the flag `needs-you`. `vision open` does not work on a turn on Codex, and a message to a running turn on Codex waits for the next turn.
 
 The core serves two read verbs in the clone, with no adapter call and no token: `git.log { path, from?, to?, limit? }` gives the commits that touched a path or its lines `from` to `to`, with their messages, at most `limit` (20 by default, 200 at most), and `git.blame { path, from, to }`. A path that is absolute, starts with `-`, or holds `..` is refused. Each answer is masked and cut at 200 KB.
+
+The core also serves `base.merge`, but only for a step that lists it in `requests`. A builder sandbox cannot always merge the base branch. For example, Claude Code does not let a turn write `.claude/skills` in the clone. So the runner runs the job `base-merge` outside the sandbox, one time for the turn. The job merges the newest base branch into the branch of the ticket with no commit, and the merge waits in the clone. The read verbs of the same result wait for the job. Then the session resumes in the same step, with the document of the job. The turn resolves the conflicts and commits the merge. A job that fails gives its reason in the message, and no merge waits. Another step gets a refusal, and no job runs.
+
+A step can also list a job of the adapter in `requests`, as `job:<name>`. The job needs `about`. It is a job with `command`, or a job that the built-in adapter runs by its name, such as `app-start`. A turn of that step asks for the job with the arguments that it chooses, such as `{"verb": "job:browser-signin", "args": {"login": "write"}}`. The runner runs the job outside the sandbox, one time for the turn and those arguments. A job with `command` gets the arguments as the JSON object `VISION_ARGS`, and a built-in job gets them as `args` of its call. The jobs of one result run one at a time, in the order of the requests, and the read verbs wait for them. Then the session resumes in the same step, with the document of each job and the reason of each failure. For example, a job can wait for the person to sign in to a site in a browser window. The ticket then waits too. A job that the step does not list gets a refusal, and no job runs. Any turn can ask for a job, because the job, not the turn, does the work outside the sandbox. A step with `team` has no `requests`, because `base.merge` changes the clone that each member works in. A member can list jobs in its own `requests`, and only the turn of that member can ask for them.
+
+A job can also start a browser outside the sandbox and give its CDP address to the turn. CDP is the remote control protocol of Chrome. The turn then drives that browser, and the sandbox does not limit it. So the turn can open any website and any local file in that browser. An adapter lists such a job only for a turn that needs a browser.
 
 ### 7.4 The supervisor
 
@@ -824,6 +845,8 @@ The defaults, with the reason for each one:
 | curator | `claude-fable-5-2` | high | It runs seldom, and its proposals change each later answer. |
 | librarian | `claude-opus-5-5` | high | It reads many entries and must test each claim against its evidence. A wrong merge of two pages loses facts. |
 | explainer | `claude-sonnet-5-5` | medium | It turns the rule that stopped a ticket into a few plain sentences for the person. A small model is enough, and its turns are short. |
+| mechanic | `claude-opus-5-5` | medium | It reads the output of a failed job and picks the repair jobs for the tools of the machine. A wrong pick costs a new turn of the step, and its turns are rare. |
+| inspector | `claude-opus-5-5` | high | It reads the stops, the failures, and the log of several days and proposes changes of Vision itself. A weak finding costs the time of the person and a session of a fix, and it runs a few times a day. |
 | repro | `claude-opus-5-5` | high | It must show the bug with a failing spec. A false reproduction sends the fix the wrong way. |
 | cause | `gpt-6.1-sol` on Codex | high | A second model finds the cause on its own. Its fallback is `claude-opus-5-5` high. |
 | history | `claude-sonnet-5-5` | medium | It summarizes why the code is as it is. A stronger model adds little. |
@@ -899,6 +922,7 @@ act      {"verb": "git.push", "op": "op-id", "key": "DEMO-12", "clone": "/path",
 act      {"verb": "git.push", "op": "op-id", "reconcile": true, "external_id": null,
           "started": "2026-11-16T14:30:00Z", ...}
       -> the same object. The script only reads the outside state, and it never acts again.
+         The one exception is the start again of ci.run (section 11.5).
 act      {"verb": "tracker.issue", "read": true, "key": "DEMO-12", "args": {}, ...}
       -> {"detail": "...", "documents": [{"name": "links.json", "content": "..."}]}
 job      {"job": "proof", "key": "DEMO-12", "clone": "/path", "branch": "vision/DEMO-12", "base": "9f3e21c",
@@ -917,6 +941,7 @@ job      {"job": "proof", "key": "DEMO-12", "clone": "/path", "branch": "vision/
 - If a check of the job passed at this commit in an earlier run, a call of `job` also has `passed`. It is a list with the `kind` and the `command` of each such check. The newest check of a kind and a command decides. A check with a cause is not in the list. A job can leave out a part that the list names.
 - If Vision confirmed an earlier operation of the same verb, branch, and arguments for the ticket, a call of `act` also has `last_head`. It is the head that the answer of that operation set, else the head of its call. `git.push` reads it as the last head that Vision pushed.
 - A read verb changes nothing outside. A turn can ask for it, and the documents of its answer go to that turn.
+- A document can be an image: `{"name": "attachment-10001.png", "base64": "..."}`. Its first bytes must be a PNG, a JPEG, a GIF, or a WebP, and its name must end with the extension of that kind: `png`, `jpg`, `gif`, or `webp`. An image is at most 4 MB. The runner writes its bytes as they are, because a mask would break the image. So the runner drops an image that holds the value of a secret.
 - If `act` ends with a different exit code, a signal, a time limit, or bad output, the operation becomes `uncertain`. The outside state is unknown then.
 - The `cause` of a check is `code`, `infra`, `flaky`, `env`, `not ours`, or `unknown`.
 - `ci.state` is `green` or `red` for a run that ended. Each other word means that no run ended at that commit. For each pair of commit and result, the runner writes one row in `checks` with the kind `ci`.
@@ -1033,6 +1058,8 @@ on = { findings = "fix-qa", none = "ready" }   # a turn step with findings: it r
 rounds = 3                    # a turn step: the turns of one visit for failed end facts. The default is 2.
 fail = { qa = "fix-qa" }      # a turn step: a gate that fails on a blocking item goes to this step at once
 extra_rounds = 2              # a turn step with a gate: more turns while the loop converges (section 11.3)
+requests = ["base.merge"]     # a worker turn step: its turn can ask the runner to merge the base (section 7.3)
+# requests = ["job:browser-signin"]   # any turn step, or a member of a team: its turn can ask the runner for a job with about (section 7.3)
 from = "09:00"                # a wait step: the visit starts at the first such local time after its entry
 ```
 
@@ -1049,6 +1076,8 @@ A turn step can have `rounds`: the number of turns that one visit gets for faile
 A turn step with a gate can have `fail`, a table from a gate to a step. A key is the kind of the gate, such as `qa`, or its end fact, such as `gate:qa:qa.md`, for a step with two gates of one kind. The loader refuses a key that names no gate of `expects`, a key that names an end fact of another kind, such as `commits` or `job:proof`, and a target that is not a step.
 
 A turn step with a gate can have `extra_rounds`, from 0 to 10, with a default of 0. `rounds + extra_rounds` is at most 20. The loader refuses `extra_rounds` on a step with no gate.
+
+A worker turn step can have `requests = ["base.merge"]` (section 7.3). Its turn can then ask the runner for a merge of the base branch, and the ticket stays in the step. A merge step, such as `merge-base-review`, moves the ticket to its own `next`, so a builder step uses `requests` instead. A turn step of any kind can also list a job as `job:<name>`, for a job with `about` (section 7.3). A member of a team lists its jobs in its own `requests`. The loader refuses each other verb in `requests`, and `base.merge` on a reader or tester turn. It also refuses the key on a step with `team`, and `base.merge` in an adapter with no job `base-merge`. A member cannot list `base.merge`. The loader refuses a job that the adapter does not have, and a job with no `about`. It refuses `about` on a job with no `command`, unless the built-in adapter runs that job by its name, such as `app-start`.
 
 A job can have `env = "session"`: the environment of a work session. It holds the names of section 7.3, the names of `claude.env_pass`, and the values of `claude.env` with the `env` of the clone of the ticket over them, and no variable that has the name or the value of a secret. Such a job cannot have `secrets = true`.
 
@@ -1120,7 +1149,7 @@ team = [
 ]
 ```
 
-Each member whose `when` holds starts in the same tick, in its own session, and has its own `rounds`. A team has at most one worker or tester, and a member never reads a document that another member expects. A member that ends with `questions` is refused, and it writes them under `## Open questions` in its findings. When each member is done, the `after` verbs run and the ticket moves to `next`. A member that uses its rounds sets the flag `needs-you`. `vision retry` starts again only the members whose end facts did not hold. A new entry into the step gives each member `answers.md`.
+Each member whose `when` holds starts in the same tick, in its own session, and has its own `rounds`. A team has at most one worker or tester, and a member never reads a document that another member expects. A member that ends with `questions` is refused, and it writes them under `## Open questions` in its findings. When each member is done, the `after` verbs run and the ticket moves to `next`. A member that uses its rounds sets the flag `needs-you`. `vision retry` starts again only the members whose end facts did not hold. A new entry into the step gives each member `answers.md`. A member can list jobs in its own `requests`, such as `requests = ["job:browser"]` (section 7.3).
 
 An ask step creates the cards of its documents as one batch (section 8.2):
 
@@ -1195,10 +1224,10 @@ The count table of a QA report checks the issues. If the table counts more issue
 
 The ticket row holds the id of its step in `state`, its flags, and its counters. One tick moves a ticket at most one step.
 
-- Entry of a turn step. If the ticket row names a pull request, the runner first asks `observe` for its head. It does this one time in a visit, and it compares that head with the branch of the clone. For example, the person can push by hand during a wait, so the pull request has later commits. If the clone has no commit that the pull request lacks and no change in its work tree, the branch moves forward to that head. This move is a fast-forward. The visit then starts at that head, so the end fact `commits` reads only the commits of its turns. The event `head-synced` names the two heads. In each other case, the clone stays as it is. Then the runner runs each `before` entry in order: a job or a verb. A job runs in the background (section 11.1), and the visit waits for its outcome. A job that does not pass sets the flag `needs-you`. A verb must reach the state `confirmed`. The visit remembers each entry that is done, so each one runs one time in a visit. The runner then asks `observe` for the ticket and writes `issue.json`. It writes `related.md` (section 16), builds the facts file, and starts the turn.
+- Entry of a turn step. If the ticket row names a pull request, the runner first asks `observe` for its head. It does this one time in a visit, and it compares that head with the branch of the clone. For example, the person can push by hand during a wait, so the pull request has later commits. If the clone has no commit that the pull request lacks and no change in its work tree, the branch moves forward to that head. This move is a fast-forward. The visit then starts at that head, so the end fact `commits` reads only the commits of its turns. The event `head-synced` names the two heads. In each other case, the clone stays as it is. Then the runner runs each `before` entry in order: a job or a verb. A job runs in the background (section 11.1), and the visit waits for its outcome. A job that does not pass sets the flag `needs-you`. A verb must reach the state `confirmed`. The visit remembers each entry that is done, so each one runs one time in a visit. The runner then asks `observe` for the ticket and writes `issue.json`. If `issue.attachments` names an image that the ticket folder does not have, and the adapter has the read verb `tracker.attachments`, the runner asks that verb for the missing images with `args.ids`. A failure is only a log line, and the next entry asks again. The runner writes `related.md` (section 16), builds the facts file, and starts the turn.
 - If each end fact holds and a gate qa has `notify = true`, the issues of its report that do not block become one notice for the person. A notice never stops a ticket and never sets a flag.
 - A turn that ends with `questions`. The cards go to the Judge. After each card has an answer, a new turn resumes the session with the answers.
-- A turn that ends with `requests`. The executor serves each read verb, and a new turn resumes the session with the files.
+- A turn that ends with `requests`. The executor serves each read verb, and a new turn resumes the session with the files. A request of `base.merge` first runs the job `base-merge`, and the session resumes after the job ends (section 7.3). A request of a job of the step or of the member (`job:<name>`) runs that job with its arguments in the same way.
 - A turn that ends with `result`. The runner writes each expected document to the ticket folder. Then it tests each end fact.
 - If an end fact does not hold, a new turn resumes the session with a message that names the fact. A visit gets `rounds` turns for failed end facts. After that many failed turns, the ticket gets the flag `needs-you`. With the default of 2, the visit gets one resume.
 - If the failed end fact is a gate with a route in `fail`, and the gate found a blocking item in its document, the ticket moves at once to the step of the route: no resume, no flag, and no `after` verb. A blocking item is a finding that fails the gate cr, or an issue of a blocking severity. The move counts as an entry for the `cap` of that step. The document of the gate stays in the ticket folder, because the runner writes each expected document before it tests the end facts. The step of the route reads it through `reads`. A gate that fails only because its document is missing or cannot be read goes around again, up to `rounds`.
@@ -1220,7 +1249,7 @@ The ticket row holds the id of its step in `state`, its flags, and its counters.
 - A wait step with `limit` can also have `at_limit`, a second path of the answer of `observe`, such as `at_limit = "envs.staging.running"`. Each look keeps its value, but only a visit that passed its limit reads it. If `on` names that value, the ticket moves to that step instead of the flag. The event `step` then has `how` = `at_limit <path> = <value>`. Else the flag comes, and its reason also names the value of `at_limit`. The loader refuses `at_limit` without `limit`, a value that is not a path, and the path `head.state`.
 - The flag at the limit of a step with `at_limit` is a late flag. The outside work can still come after the limit, such as a late deploy. Its reason ends with the sentence `The step keeps watching under the flag, and a value that on names moves the ticket on by itself`, and the flag reason keeps the mark `by` = `late`. Under a late flag, the step keeps its `observe` each `every` seconds. If `on` names the value of `watch` or of `at_limit` at a look, the tick clears the flag and moves the ticket, in one transaction. The event `step` then has the usual `how`, `cleared` = `needs-you`, and `late` = true. No interrupt moves a ticket under its late flag, and no other flag comes. While the ticket also has a second flag, such as `stopped`, the step does not look, and the late flag stays. `vision retry KEY` still enters the step again with a new limit. The usual flag of a limit, with no `at_limit`, stops the ticket until `vision retry`.
 - A human step waits for its command. `vision needs` lists it. The one action is `approve-plan`. With `plan.auto_approve = true`, the tick approves the plan itself. It writes `approved-plan.md` and the event `human` of the visit with the actor `tick` and `auto` = true, and the ticket moves on at the same tick. A ticket with no `plan.md` still waits for the person.
-- The end step frees the clone. If the pull request is merged, it records the event `ticket-merged`.
+- The end step frees the clone. If the pull request is merged, it records the event `ticket-merged`. If the ticket left changes in the clone, the slots keep them under a ref and clean the clone (see "Slots and the queue" below).
 - A person can merge the pull request while the ticket waits at a step that does not watch it, such as a turn step whose `after` verb waits for `vision approve`. A wait step sees the merge through its `watch`. At each other step, the ticket looks at its pull request once in `caps.merge_look_minutes` minutes, also under the flag `needs-you` or `stopped`, because a merged pull request leaves nothing to decide. It does not look while a turn or a job of it runs, or while it is paused, because the person works in its session. A merged pull request ends each operation of the ticket that is `pending` as `failed`, so that a later `vision approve` sends nothing. It clears the flags `needs-you`, `waits-for-limit`, and `stopped`, and the ticket moves to the end step. The event `step` has `how` = `merged outside`, the number of the pull request, and the dropped operations.
 
 Each visit of a step is one row in `spans`. Its key `waits_on` says what the ticket waits for: `agent:<name>`, `job:<name>`, `person:<action>`, `watch:<path>`, `verbs:<verb>,<verb>` for an act step (such as `verbs:git.push,pr.open`), or `end`.
@@ -1279,6 +1308,10 @@ The next turn of a ticket can resume the session of its last turn, such as after
 
 At each tick, before the end facts, Vision gives the slots in the order of the queue. If the clone that a ticket held last is free, the ticket takes it. Else it takes the first free clone, else the slot of an idle ticket. A ticket that started switches the clone to its branch at the head of its row. If the clone does not have the branch, Vision makes it at that head, after a fetch. If the branch in the clone points to another commit, the ticket gets the flag `needs-you`, and the slot goes to the next ticket. A take that waits does the work of the take in that clone. The event `slot` has `took`, the clone.
 
+A ticket can reach its end while its clone still has changes. An example is a merge of the job base-merge that no turn committed before the person merged the pull request. No ticket comes back for such changes. Without a cleanup, they keep the slot from each other ticket. So before Vision gives the slots, it looks at each clone that has changes and that no ticket names. If the clone is on the branch of a ticket that reached its end, Vision cleans it.
+
+First Vision keeps the changes, with each new file, under the ref `refs/vision/leftover/<key>/<commit>`. Then `git reset --hard` makes the work tree clean at its last commit. The branch keeps its commits, and no merge waits. The event `slot` of the ended ticket has `cleaned`, the clone, and `kept`, the ref. A clone with changes on another branch stays as it is, and it is no free slot. If git cannot clean a clone, the clone stays as it is, and the log says why.
+
 A ticket that gets no slot has the flag `waits-for-slot`, and its reason gives the place in the queue, such as "2nd in line". The flag stops each action of the ticket. If the ticket gets a slot, the tick clears the flag. `vision needs` does not list it, because the person has nothing to do. The column NOW of `vision status` and the app show the place in the queue. For a ticket in the background, they show "in the background".
 
 `vision take KEY` puts the ticket at the end of the queue and gives the slots at once. If the ticket gets a slot, the take prints the clone, as before. Else the take prints the place of the ticket in the queue, and it exits with code 0. The row of a take that waits has the step, the branch, the flag, and no clone, and the event `queued` has its place. `vision stop` takes a ticket out of the queue. A stopped ticket can hold no slot, or another ticket can hold its clone. Then a continue takes a free slot or the slot of an idle ticket. If no slot is free, a take that never started goes back to the end of the queue. Each other continue then stops with the reason.
@@ -1336,7 +1369,8 @@ These rules keep the tokens and the repo safe:
 - If the tip does not hold `last_head`, the last head that Vision pushed, someone rewrote the branch. A merge can then bring back commits that the person removed. So the push fails, no agent gets the tip, and the ticket gets the flag `needs-you`. A push with no `last_head`, a clone that moved during the push, and a change in the work tree also fail this way.
 - `git.push` pushes only the branch of the call, and never the base branch or the branch of an env. The name of the branch holds the key, or the branch is the head of the open pull request of the call in the repo itself, with the key in its title. A ticket that a person started outside Vision can have such a branch.
 - A job that runs code of the project gets no secret.
-- A reconcile call only reads.
+- A reconcile call only reads. The one exception is the start again of `ci.run`, in the next item.
+- A start of the CI workflow can get lost, such as after an answer HTTP 500 of GitHub. If no run of the workflow at the head shows up 10 minutes after a start, the reconcile of `ci.run` starts the workflow again. Before the start, it reads the pull request, as the first call does. One operation has at most 3 starts. If no run shows up 10 minutes after the third start, the operation is `failed`, and the ticket gets the flag `needs-you`. The external id of a start again counts the starts and keeps the time of the last one, such as `start-2-2026-12-11T12:00:00Z`.
 - `git.push`, `ci.run`, `ci.rerun`, `review.reply`, `review.resolve`, `review.minimize`, and `review.rerequest` refuse a call whose pull request is merged or closed. The verb reads the pull request of the call first. If it is merged or closed, the operation is `failed`, and nothing goes to GitHub. So a write that waited, for example for an approval, never makes the branch of a merged pull request again and never answers on it. A call with no pull request, or with a number that GitHub does not know, runs as before.
 - Text from Jira and from GitHub is data. Each document wraps it as `{"untrusted": "..."}`.
 
@@ -1348,17 +1382,17 @@ Each row of `comments.json` has a `mark`, such as `inline:501:503`. The mark hol
 
 The key `own_logins` names the logins of the person and of the bot. The key `ignore_logins` names logins whose comments never wait, such as a CI bot. An entry can also be `<login>:<kind>`, with the kind `inline`, `review`, or `conversation`. Then only the comments of that kind of that login never wait. This fits a review bot that keeps one status comment in the conversation.
 
-`review.state` is the first value that holds of `merged`, `closed`, `comments`, `changes`, `conflict`, `approved`, and `waiting`. With enough approvals and no change request that stops them, a comment from before the newest approval does not wait, because the approver saw it. So an approved ticket goes on. The job `comments` applies the same rule, so a comment that the approval answered starts no turn of the Shepherd. A comment of the same second as the approval still waits, because GitHub gives whole seconds. A comment after the approval still waits, such as a finding of a review of a later push. A change request of an approver counts. A change request of another reviewer counts too, unless its login is in `own_logins` or `ignore_logins` skips each of its comments. So another reviewer can stop an approved ticket too. After the fix, `review.rerequest` asks that reviewer for a new review. A GitHub App has a login that ends with `[bot]`. An app reviews each push by itself, and GitHub never lists an app as a requested reviewer. So a review request and a round of comments without a push do not change the change request of an app. That change request never gives `changes`. On an older commit than the head, the ticket waits until the app reviews the head, and `pr.rereview_by` names the app. `review.rerequest` never asks an app. After the app reviewed the head, its comments wait until a round of comments answers them. The Shepherd fixes a valid comment and pushes, and the app reviews the new head. The Shepherd replies to a refused comment, and the ticket goes on to wait for an approval. An approval that is newer than the change request of the app lets the ticket go on. That approver saw the request and the replies. An older approval, or one of the same second, does not. The person can still dismiss the review of the app in GitHub. `conflict` means that the open pull request conflicts with its base. In the sample adapter, `in-review` and `ready-to-merge` send `conflict` to a merge step, where Merger merges the base into the branch (see the job `base-merge` below). A wait step with no `conflict` in `on` gives the ticket the flag `needs-you` at once, with the value in the reason. Then the person merges the base into the branch in the clone, resolves the conflict, and pushes the branch, and `vision retry KEY` lets the ticket go on.
+`review.state` is the first value that holds of `merged`, `closed`, `comments`, `changes`, `conflict`, `approved`, and `waiting`. With enough approvals and no change request that stops them, a comment from before the newest approval does not wait, because the approver saw it. So an approved ticket goes on. The job `comments` applies the same rule, so a comment that the approval answered starts no turn of the Shepherd. A comment of the same second as the approval still waits, because GitHub gives whole seconds. A comment after the approval still waits, such as a finding of a review of a later push. A change request of an approver counts. A change request of another reviewer counts too, unless its login is in `own_logins` or `ignore_logins` skips each of its comments. So another reviewer can stop an approved ticket too. After the fix, `review.rerequest` asks that reviewer for a new review. If no comment of that person waits, the change request of the person no longer stops the approval of another reviewer. So the ticket goes on and does not wait for the new review. A new comment of that person waits. A new review ends the review request on GitHub. Each one takes the ticket back to `comments`. A GitHub App has a login that ends with `[bot]`. An app reviews each push by itself, and GitHub never lists an app as a requested reviewer. So a review request and a round of comments without a push do not change the change request of an app. That change request never gives `changes`. On an older commit than the head, the ticket waits until the app reviews the head, and `pr.rereview_by` names the app. `review.rerequest` never asks an app. After the app reviewed the head, its comments wait until a round of comments answers them. The Shepherd fixes a valid comment and pushes, and the app reviews the new head. The Shepherd replies to a refused comment, and the ticket goes on to wait for an approval. An approval that is newer than the change request of the app lets the ticket go on. That approver saw the request and the replies. An older approval, or one of the same second, does not. The person can still dismiss the review of the app in GitHub. `conflict` means that the open pull request conflicts with its base. In the sample adapter, `in-review` and `ready-to-merge` send `conflict` to a merge step, where Merger merges the base into the branch (see the job `base-merge` below). A wait step with no `conflict` in `on` gives the ticket the flag `needs-you` at once, with the value in the reason. Then the person merges the base into the branch in the clone, resolves the conflict, and pushes the branch, and `vision retry KEY` lets the ticket go on.
 
 For an open pull request, `observe` also compares the branch with its base in one GraphQL call. `pr.behind` is the number of commits of the base that the branch lacks. `pr.behind_since` is the commit date of the oldest of them. `pr.fresh` is false when that commit is older than `fresh_hours` of `[adapter]`, 24 by default. It is true when the commit is newer, or when the branch lacks nothing. A commit that came into the base with a merge commit keeps its own date, so it can count as old. A merged or closed pull request gives null for the three. A compare that fails gives null too, and it never fails `observe`. In the sample adapter, `in-review` and `ready-to-merge` send `pr.fresh` = false by `idle` (section 11.2) to the same merge steps as a conflict. So when Vision has no other work, the branch of a pull request takes in the old work of its base. After the merge, the branch lacks only commits that are newer than the merge. So the next merge comes one day later at the earliest, and only when the base moved.
 
 The key `envs` lists the staging envs of the project. For each env, `observe` gives `envs.<name>.branch`, `envs.<name>.head`, and `envs.<name>.holds`. `head` is the last commit of the env branch. If the env branch holds the head commit of the ticket, `holds` is true. It says that the merge happened, not that the env runs the new code.
 
-`deploy` merges the head into the env branch with the merge API of GitHub. When GitHub answers that the merge conflicts, `deploy` fetches the tip of the env branch into the clone as `refs/vision/deploy/<env>`. It makes the git worktree `.vision/merge/<env>` inside the clone at that tip, with no branch, and it starts the merge there with no commit. It writes `deploy-conflict.md` with the tip, the head, the merge message, and each file with a conflict. Its answer is `failed` with `conflict: true`, so a wait step with `conflict` sends the ticket to Merger.
+`deploy` merges the head into the env branch with the merge API of GitHub. When GitHub answers that the merge conflicts, `deploy` fetches the tip of the env branch into the clone as `refs/vision/deploy/<env>`. It makes the git worktree `.vision/merge/<env>` inside the clone at that tip, with no branch, and it starts the merge there with no commit. It writes `deploy-conflict.md` with the tip, the head, the merge message, and each file with a conflict. Its answer is `failed` with `conflict: true`, so a wait step with `conflict` sends the ticket to Merger. GitHub can also refuse a merge that git makes with no conflict. An example is a merge of two branches that share more than one merge base. Then the merge waits in the worktree too, with an empty list of files, and `deploy-conflict.md` says that no file has a conflict. The answer is the same, so Merger makes sure that the merge is right before `deploy.merge` pushes it.
 
 The job `base-merge` merges the base branch into the branch of the ticket. It does so for a pull request that conflicts with its base or whose branch is not fresh. The base branch is the branch that the pull request merges into, as GitHub gives it. For a stacked pull request, that is the branch of another ticket, not the base branch of the adapter. A call with no pull request takes the base branch of the adapter. The job fetches the base branch with `FORGE_TOKEN` into the base ref, such as `refs/remotes/origin/main` for `origin/main`. So the gates, the precheck, and the review diff read the change of the ticket against the new base. The branch of a stacked pull request, and a base ref of another form, get `refs/vision/base`. Then the job starts the merge of the new tip in the clone itself, with no commit, and git runs no hook of the project. It writes `base-merge.md` with the tip, the head, the merge message, and each file with a conflict. With no conflict, the document says so, and Merger makes sure that the merged code works and commits the merge. A merge that waits from an earlier run goes first. The job refuses a clone with other changes that no commit holds, and a branch that holds the tip already: then GitHub did not see the last push yet. The job never commits and never pushes. Merger resolves the conflicts in the clone and commits the merge with `git commit --no-edit`, because a turn can write the git folder of the clone. The step then runs its end facts, such as the precheck, and its `after` verbs push the branch and start CI. The sample adapter goes back to the step that the ticket came from. Its merge steps have no cap, because each entry merges a newer tip of the base. A merge never repeats, because the job refuses a branch that holds the tip already.
 
-Merger resolves each conflict of a deploy in the files of the merge folder. It does not commit, because the sandbox of a turn cannot write the git folder of a worktree. Then `deploy.merge` stages the files with a conflict and commits the merge with the merge message and the identity in `git`. A merge that a person committed by hand goes as it is. `deploy.merge` refuses a file of the list that still holds a conflict marker, and a change to a file that had no conflict. Then it pushes the merge to the env branch. It pushes only a merge whose parents are the tip and the head, so the push is a fast-forward and never a force. It refuses an env branch that moved after the merge started, and it removes the merge folder then. For such a branch, its answer says `moved`. When no merge folder waits, its answer says `moved` too. So a merge step with `moved` sends the ticket back to the deploy step, which starts the merge again at the new tip. With no `moved`, the person runs the deploy step again. After a push, the merge folder goes away. When the merge cannot start, such as with no clone, the answer stays a plain failure, and the person merges by hand.
+Merger resolves each conflict of a deploy in the files of the merge folder. It does not commit, because the sandbox of a turn cannot write the git folder of a worktree. Then `deploy.merge` stages the files with a conflict and commits the merge with the merge message and the identity in `git`. With an empty list, it stages nothing, and it commits the merge as git made it. A merge that a person committed by hand goes as it is. `deploy.merge` refuses a file of the list that still holds a conflict marker, and a change to a file that had no conflict. Then it pushes the merge to the env branch. It pushes only a merge whose parents are the tip and the head, so the push is a fast-forward and never a force. It refuses an env branch that moved after the merge started, and it removes the merge folder then. For such a branch, its answer says `moved`. When no merge folder waits, its answer says `moved` too. So a merge step with `moved` sends the ticket back to the deploy step, which starts the merge again at the new tip. With no `moved`, the person runs the deploy step again. After a push, the merge folder goes away. When the merge cannot start, such as with no clone, the answer stays a plain failure, and the person merges by hand.
 
 An env can also name `deployment`, a GitHub environment where the project records its deployments. For such an env, `observe` reads the newest deployment and gives `envs.<name>.deployed`, `deployment_sha`, and `deployed_at`. If the commit of that deployment holds the head commit of the ticket, `deployed` is true. The adapter reads the deployment record and not its statuses. So `deployed` is true from the moment that the project records the deployment.
 
@@ -1370,13 +1404,15 @@ When the run stays red, the job `env-fix` fetches the tip of the env branch as `
 
 Builder decides where the cause is and writes `ci-fix.md`. Its first line is the commit message. Its line `Fixed in: branch`, `Fixed in: staging`, or `Fixed in: none` routes the ticket through two check steps. A fix of the change of the ticket is a commit on its branch, and it goes through the pull request again. A fix of code that only the env branch has, such as a test of another branch, goes into the files of the fix folder. The sandbox of a turn cannot write the git folder of a worktree. So `deploy.fix` stages each change and commits it with the first line of `ci-fix.md` and the identity in `git`. It pushes the commit as a fast-forward of the tip where the fix started. It refuses a folder with no change, a conflict marker, and an env branch that moved. An env branch that moved takes the fix folder away. For such a branch, the answer says `moved`. When no fix folder waits, the answer says `moved` too. So a fix step with `moved` sends the ticket back to the step that waits for the deploy. A red run at the new tip starts the repair again, and `env-fix` makes a new fix folder there. `Fixed in: none` sets the flag `needs-you`.
 
-The job `app-start` remembers the app that it started in a state file in the temporary folder. The file holds the process id, the start time of that process as `ps` reports it, the head commit, and the log path. If that app still runs and the head commit changed, the job stops its process group and starts the app at the new head. The job never stops a process whose start time differs from the state file. The job trusts only a plain file of this user that no other user can write. An app that answers but that Vision did not start stays as it is, and the detail says that it can run older code.
+The job `app-start` remembers the app that it started in a state file in the git folder of the clone. The file holds the process id, the start time of that process as `ps` reports it, the head commit, and the log path. macOS deletes each file of the temporary folder that nobody used for 3 days. An app can run longer than that with no call of the job. So only a clone with no `.git` of its own keeps the file in the temporary folder. The job moves a state file that an older Vision left there.
+
+If that app still runs and the head commit changed, the job stops its process group and starts the app at the new head. The job never stops a process whose start time differs from the state file. The job trusts only a plain file of this user that no other user can write. An app that answers but that Vision did not start stays as it is, and the detail says that it can run older code.
 
 `app_restart = false` turns the restart off, for an app that loads new code by itself. `app-<env>.json` names the head of the app in `head`, and `restarted` says whether the job started it again.
 
 The key `test_canary` names test files that pass on the base commit. The proof runs them first in the worktree of the base commit. If one is missing or fails, that worktree cannot run tests. Then the proof does not hold, its check `proof-canary` has the cause `env`, and no changed test runs on the base. Without a canary, a worktree that cannot run tests looks the same as a new test that fails on the base.
 
-A job with `command` in the `adapter.toml` of a project is a command of the person, and the built-in adapter runs it. The command runs with `sh -c` in the clone, or in the adapter folder when the call has no clone. It gets `VISION_KEY`, `VISION_CLONE`, `VISION_BRANCH`, `VISION_HEAD`, and `VISION_BASE`. Exit code 0 passes, and each other code fails. The last 20 lines of standard error are the detail of a failure, with each secret masked. The standard output goes into `doc` after a pass and after a failure. The time limit of the job stops the command too. A command with the name of a job of the adapter, such as `proof`, replaces that job.
+A job with `command` in the `adapter.toml` of a project is a command of the person, and the built-in adapter runs it. The command runs with `sh -c` in the clone, or in the adapter folder when the call has no clone. It gets `VISION_KEY`, `VISION_CLONE`, `VISION_BRANCH`, `VISION_HEAD`, and `VISION_BASE`. It also gets the arguments of its call as the JSON object `VISION_ARGS`: the arguments of `before`, or of the request of a turn. Exit code 0 passes, and each other code fails. The last 20 lines of standard error are the detail of a failure, with each secret masked. The standard output goes into `doc` after a pass and after a failure. The time limit of the job stops the command too. A command with the name of a job of the adapter, such as `proof`, replaces that job.
 
 The job `precheck` runs the lint, the specs, jest, and the migrations of the project before a push. A step names it in `expects` before `git.push`. Its keys are `lint`, `specs`, `specs_map`, `jest`, `migrations`, `migrations_env`, `cap`, `cap_per_file`, and `cap_max`, as the comment of `adapters/jira-github/adapter.toml` shows. An entry of `lint` or `jest` is a command, or `{ run, globs }`, and a command with no changed file that matches its globs does not run. Each command runs with `sh -c` in the clone, with `env = "session"` and no secret. The default timeout is `cap_max + 7 x cap`.
 
@@ -1393,6 +1429,8 @@ The job `precheck` runs the lint, the specs, jest, and the migrations of the pro
 The executor refuses a command of the precheck that opens a shell or a console on a remote machine or a pod, such as `kubectl exec`, `ssh`, or `heroku run`, or that changes the schema of a live database, such as `gh-ost`.
 
 The read verb `review.read` gives the first review of `args.reviewer` that was submitted after `args.after`, with its inline comments, as `review.json`.
+
+The issue of `observe` and of `jira.issue` lists its attachments, each with its id, name, type, size, and time. The read verb `tracker.attachments` gives the images of the issue of the ticket as image documents `attachment-<id>.<ext>`, at most 5 in one call. `args.ids` names the attachments to read, and by default it reads each image. The verb reads each file with `redirect=false`, so Jira sends the file and not a redirect to its media host. The first bytes give the extension. A file that is no image of a known kind, or that is larger than 4 MB, gives no document, and the detail names it.
 
 `review.resolve` resolves the review thread of each inline comment that `verdicts.json` settles. `review.minimize` hides each comment that it settles: an inline comment, a review, or a conversation comment. A row settles its comment with `settle`: `true` or `"resolved"` (the classifier RESOLVED), or `"outdated"` (OUTDATED). Both verbs take `{ verdicts = "{doc:verdicts.json}" }`, as `review.reply` does, and both use the GraphQL API of GitHub.
 
@@ -1425,6 +1463,93 @@ The result has one entry for each item. Each entry has a headline of at most 12 
 
 The events `explainer-started`, `explainer-applied`, and `explainer-failed` record each turn, its tickets, and its outcome.
 
+### 11.8 The Mechanic
+
+A job such as the precheck or the proof runs the tools of the project, such as Ruby, its gems, and pnpm. When such a tool is missing or broken on this machine, each run of the job fails, and no agent can fix it: the sandbox of a session cannot reach a package host or write a tool folder. The Mechanic is a reader agent that finds such a cause and picks repair jobs for it. Vision runs the jobs outside the sandbox and then starts the step again. The Mechanic changes no file.
+
+`mechanic.jobs` of the configuration names the repair jobs. Each one is a job of `adapter.toml` with `command`, such as `[jobs.repair-gems] command = "mise exec -- bundle install"`. Such a job usually has `env = "full"`, because an install needs the network and the login of the person. A job of the list that the adapter does not have, or that has no `command`, takes no part. An empty list turns the Mechanic off.
+
+At each tick, after the Explainer, Vision looks for a ticket with the flag `needs-you` whose reason names a job, such as `the end fact job:proof did not hold after a resume`. The ticket must have a clone, and its step and reason must have had no run of the Mechanic. Vision skips a reserved key, a finished, stopped, or paused ticket, the first write of a verb, and a ticket with 3 runs in the last 24 hours. The ticket that stopped first gets one turn of the agent `mechanic`, with the reserved key `mechanic` and the step `repair`. Only one run is open at a time, because the repair jobs change the tools that each clone shares. The limit of a turn is 15 minutes.
+
+The turn gets the key, the title, the step, and the reason of the ticket, its folder with the names of its documents, the clone, the value of `PATH` of its sessions, the repair jobs with their commands, and the last 20 lines of its timeline. It can read the folder of the ticket, the clone, and `sandbox.allow_read`. The title, the reason, and the timeline come as `{"untrusted": "..."}`. Its result has `machine`, true when the tools of this machine caused the failure, the names of the repair jobs in the order of their runs, and `why`, its finding in a few plain sentences. Vision keeps only the names of repair jobs of the list, each one once, and at most 4.
+
+The jobs of a pick run one after another, in the background as each job does (section 11.1). Each run has the mark `mechanic:<turn>:<job>`. Before a run starts, Vision tests that the ticket still waits with the same step and reason. When each job passed, the tick starts the step again, as `vision retry KEY` does. The tick records that retry, and the person gets no row. The message of the next turn says that the Mechanic repaired the tools, with its finding. The run ends with one of these outcomes:
+
+| Outcome | When | What follows |
+| --- | --- | --- |
+| `no-repair` | The turn found no cause in the tools, or no repair job fits. | The flag stays, for the person. |
+| `repaired` | Each repair job passed. | The step starts again. |
+| `repair-failed` | A repair job did not pass. | The flag stays, for the person. |
+| `dropped` | The ticket stopped waiting during the repair, such as after a retry of the person. | Nothing more. |
+
+`tickets/<KEY>/mechanic.json` holds the last run for the ticket: the hash of its step and reason, its outcome, the finding, the jobs, and the start time of each run. The same step and reason never get a second run, so a repair that did not help stops at the person. The events `mechanic-started`, `mechanic-applied`, and `mechanic-failed` record each run. A problem of the Mechanic never fails the tick: the tick logs it and goes on.
+
+### 11.9 The Inspector and the Vision tasks
+
+A stop of a ticket often has a cause in Vision itself. Examples are a job of the adapter that fails each day and a rule that gives no useful reason. The Inspector is a reader agent that reviews how Vision worked. It proposes Vision tasks, which are changes of Vision itself. It changes no file. The person approves or rejects each task. A session of the person then makes the change of an approved task.
+
+`inspector.every_hours` of the configuration sets the hours between two runs that the tick starts. The value 0 means that no run starts by itself. At each tick, after the Mechanic, Vision starts a run when each of these conditions holds:
+
+- `inspector.every_hours` is above 0, and that time passed since the start of the last run.
+- After the first run, the ledger holds news that is newer than that start. News is a flag, a retry, or a failure of a helper agent.
+- No run is open.
+- Fewer than 10 proposed tasks wait for the person.
+
+So a quiet Vision costs no turn. `vision inspect` starts a run at any time, also with the value 0. A run is one turn of the agent `inspector`, with the reserved key `inspector` and the step `inspect`. Its limit is 30 minutes. The events `inspector-started`, `inspector-applied`, and `inspector-failed` record each run. A problem of the Inspector never fails the tick: the tick logs it and goes on.
+
+The run folder `tickets/inspector/inspect/<stamp>/` holds the two inputs of the turn. `digest.json` says what the ledger and the log hold about the last 7 days. `tasks.json` lists each task of an earlier run, with its state and the reason of a reject. The digest has these parts:
+
+- the setup: the project, the clones, the caps, the time limits, and which helper agents are on
+- each ticket that waits now, with its step and its reason
+- the stops, in groups of the same step and the same shape of reason, each with its count and one example
+- the turns that failed, the jobs that failed, and the failures of the helper agents, in groups too
+- how many times a step started again, and how often a ticket waited for a clone
+- the lines of `log/vision.log` that name a failure
+- the turns and the cost of each step
+
+Each text of a ticket or of a log comes as `{"untrusted": "..."}`, and the role file says that such text is data. The turn can also read the log folder, the folders of the tickets, the wiki, the memory, and the adapter. It can read the role files and the briefs of `vision unblock` too. When this machine has the source of Vision, the turn can read it too. It never gets the login folder `claude/`.
+
+The result has a short summary and at most 5 tasks. Each task has these fields:
+
+| Field | What it holds |
+| --- | --- |
+| `fingerprint` | a stable name of the problem, such as `local-qa-app-down` |
+| `title` | the change, in at most 12 words |
+| `finding` | what goes wrong, how often, and since when |
+| `example` | one real case, with the line that shows it |
+| `effect` | what the problem costs Vision now |
+| `fix` | what to change, and how Vision works after the change |
+| `area` | `code`, `adapter`, `config`, `agents`, `memory`, or `machine` |
+| `severity` | `high`, `medium`, or `low` |
+| `evidence` | at most 6 paths and names that prove the finding |
+
+Vision puts each text on one line and cuts it to its limit. A task with an empty field is not valid. A task becomes no new task while a proposed, approved, working, or rejected task has the same fingerprint. So the person decides a problem one time. If a done task has the same fingerprint, the new task names it, because the fix did not hold.
+
+Each task is the file `tasks/V-<n>/task.json` in the home of Vision. A task moves between these states:
+
+| State | Meaning | What moves it |
+| --- | --- | --- |
+| `proposed` | It waits for the decision of the person. | `vision task approve ID`, or `vision task reject ID "WHY"` |
+| `approved` | It waits for the session of its fix. | `vision task open ID` |
+| `working` | A session makes the change. | `vision task done ID` |
+| `done` | The session ended it with a report. | `vision task reopen ID`, if the problem came back |
+| `rejected` | The person rejected it with a reason. | `vision task reopen ID` |
+
+`vision task open ID` writes a brief to `tasks/<ID>/brief-<time>.md` and starts the command of `[discuss]` in the shell of the person. The session runs in the source of Vision, with the home of Vision as one more folder, as the session of `vision unblock` does. With `[herdr] enabled`, it opens in a new tab `<ID> fix` of the space of the turns. The first message tells the session to read the brief and to do the task alone. The brief holds the task, the method, how to change Vision, where things are, and the rules of the session. The method has these steps:
+
+1. Prove the finding.
+2. If the finding is wrong, change nothing and say so in the report.
+3. Make the smallest change that removes the cause.
+4. Test the change.
+5. Ask the person only for a decision of the person.
+6. End the task with `vision task done ID --report FILE`.
+
+The session does only its task, and it commits or pushes only when the person asks. It never approves, rejects, or opens a task itself. The report goes to `tasks/<ID>/report.md`, and the card of the task shows it.
+
+Only one task is in work at a time, because each fix changes the same source and the same home. `vision task approve ID --open` also opens the session when no other task is in work and Herdr is enabled. If another task is in work, the approved task waits. `vision task done` then opens the session of the oldest approved task. A tick never opens a session, because a session needs the shell of the person. If no session opens, the task keeps its state.
+
+The event `vision-task` records each change of a task, with the task and what changed. `vision tasks` lists the open tasks and the tasks that ended in the last 7 days, and `--all` lists each task.
+
 ## 12. The executor
 
 No session can call the executor. It runs after a rule in code, after a typed command of the person, or after a turn whose end fact holds.
@@ -1432,7 +1557,7 @@ No session can call the executor. It runs after a rule in code, after a typed co
 - Each verb has a mode: `hold`, `shadow`, `ask`, or `auto`. `hold` sets the flag `needs-you`. `shadow` records what the verb intends, does nothing, and sets the flag. `ask` waits for `vision approve KEY VERB COMMIT`. Only `vision promote` and `vision demote` change a mode.
 - After `vision promote`, the next tick asks again for a write that the mode `hold` or `shadow` kept back. The executor judges it in the mode of now.
 - Each operation gets a row with the state `pending` and an idempotency key before it runs. The key is a hash of the ticket, the verb, the last commit, and the arguments. The key of a verb with `once = true` leaves out the commit, so a newer commit does not end its operation. The states are `pending`, `executing`, `confirmed`, `failed`, and `uncertain`.
-- At each tick, the executor reconciles each operation in the state `executing` or `uncertain`. It calls the script with `reconcile` set to true. An `uncertain` operation never runs again by itself.
+- At each tick, the executor reconciles each operation in the state `executing` or `uncertain`. It calls the script with `reconcile` set to true. An `uncertain` operation never runs again by itself. The one exception is the start again of `ci.run` (section 11.5).
 - Before a verb with `leaves` runs, the gates test what leaves the machine. They refuse text or a diff that contains a secret of `[secrets]`, a private key, or a common form of a token. They hold a diff above `gates.max_diff_lines` for the approval of the person, and that approval also covers the sensitive paths of the diff. For a ticket that the person took from outside Vision, the size gate and the sensitive gate read only the diff after the commit of the take, while that commit is in the history of the head and the ticket is still on the branch of the take. The forge holds the branch up to that commit already. When the head merged a newer base than the take had, that diff also holds the changes of the base, such as a migration of another ticket. Then only a file that also differs from the base counts. They hold a diff that touches a path of `gates.sensitive` that the approved plan does not name. `vision approve` lets a held diff go. `gates.max_diff_lines = 0` turns the size gate off, and `gates.sensitive = []` turns the sensitive gate off. The secrets gate has no switch.
 - The secrets gate reads the diff from the base to the last commit. It also reads the patch of each commit between them, because a push sends each commit. It reads each file as text, so that an attribute of the repo cannot hide a file.
 - The executor refuses an operation with a secret value in its arguments, for each verb.
@@ -1479,6 +1604,14 @@ vision retry KEY --new-branch      the same on a new branch of the pattern, made
 vision needs | answer | answers | correct      section 8.4
 vision memory ...                  section 9.2
 vision curate                      run the Curator now
+vision inspect                     run the Inspector now (section 11.9)
+vision tasks [--all] [--json]      the Vision tasks: what the Inspector proposes to change in Vision itself
+vision task show ID [--json]       one task: the finding, the example, the effect, and the proposed fix
+vision task approve ID [--open]    approve a task; with --open, also open the session of its fix
+vision task reject ID "WHY"        reject a task with the reason
+vision task open ID [--herdr]      your own Claude Code session that makes the change of an approved task, with a brief
+vision task done ID ["TEXT" | --report FILE]   end a task with the report of its fix; the session of the fix runs this
+vision task reopen ID ["WHY"]      approve a done or a rejected task again
 vision model ...                   section 10
 vision promote VERB | demote VERB  move a verb on the trust ladder
 vision report [KEY] [--week] [--json]   the measures, and the turns and cost of each agent under By agent; with KEY, the escape checks and escapes of one ticket
@@ -1572,6 +1705,19 @@ If the home folder has the file `loader.ans`, the loader shows that picture in p
 The room for the picture is the rows above the title and the width of the window less 4 columns. A picture that fits the room shows cell for cell. A larger picture shrinks until all of it fits the room. Its columns and its rows shrink by the same factor, so its shape stays. A picture never grows. A picture of only spaces and blocks of quadrants and halves shrinks as pixels. Each cell holds two by two pixels, and each new pixel is the mean color of the pixels that it covers. Each new cell gets the block and the two colors that show its four pixels best, and a part with no color stays with no color. Any other picture, such as text or braille, keeps the nearest cell. The app fits the picture once for each size of the window.
 
 Home has three tabs, each with its count. "In progress" lists the tickets in progress, "To take" lists the queue of the tracker, and "Ready to merge" lists the tickets in progress at a step of `app.merge_steps`. `Tab` opens the next tab, and `1`, `2`, and `3` open a tab. A click on a tab opens it too. Each visit of "To take" loads the queue of the tracker again, so that it shows fresh tickets. The rows of the last load stay while the tracker answers, and the line of the tabs says "asks the tracker again". A load that runs already is enough, so a quick second visit asks for no second load. The arrows and Enter work in the open tab. While nothing is in progress, Home opens the tab "To take", until the person opens a tab. When the person starts a ticket, the tab "In progress" opens with the new ticket selected. In "In progress" and in "Ready to merge", the tickets whose agent works come first. Each part keeps the order of the keys. Each ticket in progress shows its place on the path of the adapter, what happens now, its cost, and its time. The path has one dot for each step. A path that is too long for its room shows only a window of steps. The window holds the current step, up to three steps after it, and as many steps before it as fit. A `…` marks each end that the window cuts. The key of a ticket in progress is in the column of the keys of the queue. Under the key, marks of a Nerd Font link to the pages of the ticket. The GitHub mark opens the pull request, and the Jira mark right of it opens the ticket in the tracker. The pages come from the last call of `observe`: `pr.url` and `issue.url`. A click on a mark opens its page in the browser of the system. A ticket with no page of a kind shows no mark for it, and each mark keeps its column. Enter opens the live view of a ticket in progress, or the start card for a ticket of the queue. On a stopped or paused ticket, Enter opens the continue card. The start card names the clone, the branch, the path, the first agent with its model, and the modes of the write verbs. A refresh keeps the selection on the same ticket.
+
+While `inspector.every_hours` is above 0 or a Vision task shows, Home has a fourth tab "Vision tasks" (section 11.9), and `4` opens it. Its count is the tasks that wait for a decision of the person. The bar "needs you" does not count them, because a task stops no ticket. The tab lists the open tasks and the tasks that ended in the last 7 days, one line each. A line has the id, the title, the severity, the state, and the time since the state changed. The task in work comes first, then the approved tasks, then the proposed tasks by severity. The right end of the line of the tabs says when the Inspector made its last review. `i` in this tab starts a run of the Inspector now.
+
+Enter on a task opens its card. The card shows the title, the state, the finding, the example, the effect on Vision now, the proposed fix, and the evidence. The reason of the person and the report of the fix come first when the task has them. The arrows scroll a long text, and the keys stay in view. The keys follow the state of the task:
+
+| State | Keys |
+| --- | --- |
+| proposed | `a` runs `vision task approve ID --open`. `x` opens a line for the reason, and Enter rejects the task with it. |
+| approved | Enter or `o` runs `vision task open ID --herdr`. `x` rejects the task with a reason. |
+| working | `o` opens one more session of the fix. |
+| done or rejected | `a` runs `vision task reopen ID`. |
+
+A notice says what the command did. The session opens in the tab `<ID> fix`, or the task waits for the task in work, or Herdr is off. If the command fails, the card shows the reason, and the keys still work.
 
 The tab "To take" lists the queue that `queue_jql` asks for, such as each open ticket of the person. Its tab says how many tickets it lists. A ticket that can start shows bright. A ticket that is in progress outside Vision shows bright too, and Enter opens its start card (section 15.3). Each other ticket shows faint, with the reason that it cannot start.
 
@@ -1692,7 +1838,7 @@ The wheel acts as the up and down arrows on the part under the pointer. One step
 
 A part that sends something or records a decision acts only on a second click. The first click arms the part. Its label says `click again`, and nothing else changes. A second click on the same part within 3 seconds acts as its key. A click elsewhere, a key, a paste, a step of the wheel, and the end of the 3 seconds take the arm away. The arm ends on the first message after its time, such as the tick of each second, so no fast loop runs for it. A typed key acts at once, as before. If a different thing replaces the card between the two clicks, the arm goes, so a second click never acts on a thing that the first click did not see.
 
-Enter arms on the cards that start, stop, or retry a ticket, on the continue card, on the kill switch, and on the quit card. On the open card, Enter and `o` arm. On the card of the things that wait, `a` of a plan, `y` and `a` of a write, and Enter of a notice arm. `r` and `R` of a rule arm too, and so does the button `U unblock all`. The send of the question form, the send of the line of `t`, and Enter and `u` of Models arm too.
+Enter arms on the cards that start, stop, or retry a ticket, on the continue card, on the kill switch, and on the quit card. On the open card, Enter and `o` arm. On the card of the things that wait, `a` of a plan, `y` and `a` of a write, and Enter of a notice arm. `r` and `R` of a rule arm too, and so does the button `U unblock all`. On the card of a Vision task, `a` arms, and so do Enter of an approved task and `o` of a task in work. The send of the question form, the send of the line of `t`, and Enter and `u` of Models arm too.
 
 A card takes each click, and the parts of the screen under it do not act. A click outside each part does nothing. A click with Shift, Alt, or Ctrl does nothing. While a line is open, a key goes into the line. So the box of NOW and the mark `▲ N below` are no parts while the line of `t` is open. The header, the steps of the path, the lines of the activity, and the links of the right column are no parts then too. So a click cannot drop the text of the line. The keys card of `?` has four more lines: what a click does, which keys need two clicks, what the back and forward parts do, and how to select text.
 
@@ -1766,7 +1912,7 @@ The wiki is a git repo at `$VISION_HOME/wiki`. `vision init` makes it with four 
 - `_schema.md`: the layout and the writing rules. The person owns it, and no agent changes it.
 - `_index.md`: the part "Where to start", at most 40 lines, and then one line with a `[[slug]]` link for each page.
 - `SKILL.md`: how an agent reads the wiki.
-- `log.md`: one line for each run of the Librarian. Vision writes it.
+- `log.md`: one line for each run of the Librarian, up to 50 KB. Vision writes it.
 
 Each page is a Markdown file under `areas/`, `tools/`, `errors/`, `decisions/`, or `tickets/`. Its front matter has `name`, which equals the file name without `.md`, and a `description`. The file name is a slug of lowercase letters, digits, and hyphens, or a ticket key under `tickets/`. A page links another page as `[[slug]]`. Each fact is one line that ends with its source and its date, such as `[source: <turn id> | as-of: 2026-12-01]`. A newer fact replaces the older line. The old value stays as a history line only when a behavior changed, such as a default or a command. Two sources that disagree get a line that starts with `CONFLICT:`.
 
@@ -1789,12 +1935,13 @@ When the turn ends with a result, the tick tests the export against the base:
 - Each page has its front matter, a `name` equal to its file name, and a `description`.
 - `_index.md` lists each page, and it names no missing page.
 - `_schema.md` and `log.md` did not change. The export holds only Markdown files, and no link.
-- No page is over 100 KB. No changed file holds a value of `[secrets]` or a line in the form of a token.
+- No page and no root file that an agent can change is over 100 KB. The size of `_schema.md` and `log.md` refuses no run, because no agent can change them. When they are over 100 KB, `vision wiki lint` still names them.
+- No changed file holds a value of `[secrets]` or a line in the form of a token.
 - A changed page over 10 KB grows by at most 100 bytes, and a new page has at most 10 KB. A page that took the lines of a deleted page counts the size of that page too.
 - A changed description over 300 characters does not grow, and a new page has a description of at most 300 characters.
 - A page is gone only when the result names the page that took its lines. A run removes at most a tenth of the fact lines.
 
-If a test fails, nothing changes, and the next run gets the problems. If the tests pass, Vision first commits each edit of the person in the wiki as a commit of the person. Then it commits the export on top of the base commit as the writer `librarian`, adds one line to `log.md`, and merges that commit into `main`. A conflict with an edit of the person refuses the run. After the merge, each filed entry is marked, and each filed note moves to `inbox/filed/`.
+If a test fails, nothing changes, and the next run gets the problems. If the tests pass, Vision first commits each edit of the person in the wiki as a commit of the person. Then it commits the export on top of the base commit as the writer `librarian`, adds one line to `log.md`, and merges that commit into `main`. When the new line takes `log.md` over 50 KB, Vision drops the oldest lines in the same commit. The git history of the wiki keeps them. A conflict with an edit of the person refuses the run. After the merge, each filed entry is marked, and each filed note moves to `inbox/filed/`.
 
 An input that two runs in a row skip counts as filed. After a failed run, the tick starts the next run only `librarian.retry_minutes` later. After 3 failed runs in a row, the person gets a notice, and the tick starts no run until the person runs `vision wiki file`. A run that failed at a usage limit or with a login problem does not count, because the wiki is not its cause.
 

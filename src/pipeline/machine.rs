@@ -34,7 +34,7 @@ use crate::ledger::operations::CheckRow;
 use crate::ledger::pipeline::{FindingRow, ReviewRowNew, SpanRow};
 use crate::ledger::turns::TurnRow;
 use crate::ledger::{Event, Ledger, TicketRow};
-use crate::paths::{expand_tilde, TicketKey, TurnId};
+use crate::paths::{expand_tilde, Paths, TicketKey, TurnId};
 use crate::tick::{Action, FlagSet, JobRun, OperationRun, Pass, TurnStart};
 use crate::turn::{self, TurnStatus};
 use crate::util::fs::{atomic_write, read_optional};
@@ -2620,7 +2620,7 @@ pub(crate) fn run_before(
 }
 
 /// Asks `observe` for the ticket, writes `issue.json` to the ticket folder, and keeps the facts
-/// for the status view.
+/// for the status view. It also gets the images of the issue that the folder does not have.
 pub(crate) fn write_issue(ctx: &Ctx, ledger: &Ledger, ticket: &mut Ticket) -> Result<()> {
     let facts = executor::observe_ticket(ctx, ledger, &ticket.key)?;
     let issue = json!({
@@ -2634,10 +2634,91 @@ pub(crate) fn write_issue(ctx: &Ctx, ledger: &Ledger, ticket: &mut Ticket) -> Re
         &ctx.paths.ticket_doc(&ticket.key, "issue.json"),
         format!("{}\n", serde_json::to_string_pretty(&issue)?).as_bytes(),
     )?;
+    fetch_images(ctx, ledger, &ticket.key, &facts.issue);
     let now = time::now_rfc3339();
     ticket.counts.seen = Some(Seen::of(&facts, &now));
     let event = super::kind::decide_kind(ctx, ticket, &facts)?;
     save(ledger, ticket, &now, event)
+}
+
+/// The read verb that gives the images of the issue as the documents `attachment-<id>.<ext>`.
+const IMAGES_VERB: &str = "tracker.attachments";
+/// The kinds of image that a document can hold, as the tracker names them.
+const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// Asks the read verb [`IMAGES_VERB`] for each image of `issue.attachments` that the ticket
+/// folder does not have yet, and writes the images there, so that each turn gets them
+/// (section 7.2). An adapter with no such read verb gets no call. A failure is only a log line,
+/// because the turn can run without the images, and the next entry of a turn step asks again.
+fn fetch_images(ctx: &Ctx, ledger: &Ledger, key: &TicketKey, issue: &Value) {
+    let missing = missing_images(&ctx.paths, key, issue);
+    if missing.is_empty() {
+        return;
+    }
+    let fetched = || -> Result<Vec<String>> {
+        let adapter = adapter::load(ctx)?;
+        if !adapter.verbs.get(IMAGES_VERB).is_some_and(|v| v.read) {
+            return Ok(Vec::new());
+        }
+        let answer = executor::read(ctx, ledger, key, IMAGES_VERB, &json!({ "ids": missing }))?;
+        let secrets = Secrets::read(ctx.config()?)?;
+        executor::write_documents(&ctx.paths, key, &answer.documents, &secrets)
+    };
+    match fetched() {
+        Ok(names) if !names.is_empty() => ctx.log(&format!(
+            "pipeline: the images of {key}: {}",
+            names.join(", ")
+        )),
+        Ok(_) => {}
+        Err(e) => ctx.log(&format!("pipeline: no images of {key}: {e:#}")),
+    }
+}
+
+/// The ids of the images of `issue.attachments` that have no document in the ticket folder: an
+/// attachment of a kind of [`IMAGE_TYPES`], at most as large as a document can be.
+fn missing_images(paths: &Paths, key: &TicketKey, issue: &Value) -> Vec<String> {
+    let have = attachment_images(paths, key);
+    let Some(attachments) = issue.get("attachments").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    attachments
+        .iter()
+        .filter(|a| {
+            a.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| IMAGE_TYPES.contains(&t))
+                && a.get("size")
+                    .and_then(Value::as_u64)
+                    .is_none_or(|size| size <= executor::DOCUMENT_MAX as u64)
+        })
+        .filter_map(|a| a.get("id").and_then(Value::as_str))
+        .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()))
+        .filter(|id| {
+            let start = format!("attachment-{id}.");
+            !have.iter().any(|name| name.starts_with(&start))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// The images of the issue in the ticket folder, `attachment-<id>.<ext>`, sorted by name.
+pub(crate) fn attachment_images(paths: &Paths, key: &TicketKey) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(paths.ticket_dir(key)) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| {
+            name.starts_with("attachment-")
+                && name
+                    .rsplit_once('.')
+                    .is_some_and(|(_, end)| adapter::IMAGE_EXTENSIONS.contains(&end))
+        })
+        .collect();
+    names.sort();
+    names
 }
 
 /// Resumes the session of the last turn, so that its agent merges what an entry of `after`
@@ -2709,17 +2790,55 @@ pub(crate) fn serve(
         .map(|v| v.name.as_str())
         .collect();
     reads.extend(super::git_verbs::NAMES);
+    let verb_of = |request: &Value| {
+        request
+            .get("verb")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
     let mut lines = Vec::new();
     let mut files = Vec::new();
     if requests.is_empty() {
         lines.push("Your result had the kind requests, but it named no request.".to_string());
     }
+    // base.merge and the jobs (job:<name>) go first, and the read verbs wait for their jobs: so
+    // the session resumes one time, with each answer. The jobs run one at a time, in the order
+    // of the requests: a job of the next request starts only after the job before it ended.
+    let mut waits = false;
+    if requests.iter().any(|r| verb_of(r) == adapter::BASE_MERGE) {
+        match base_merge_answer(ctx, ledger, ticket, step, turn_id)? {
+            Some((line, documents)) => {
+                lines.push(line);
+                files.extend(documents);
+            }
+            None => waits = true,
+        }
+    }
     for request in &requests {
-        let verb = request
-            .get("verb")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
+        let verb = verb_of(request);
+        if adapter::requested_job(&verb).is_none() {
+            continue;
+        }
+        let args = request.get("args").cloned().unwrap_or(Value::Null);
+        match job_answer(ctx, ledger, ticket, step, turn_id, &verb, &args, !waits)? {
+            Some((line, documents)) => {
+                lines.push(line);
+                files.extend(documents);
+            }
+            None => waits = true,
+        }
+    }
+    if waits {
+        return Ok(None);
+    }
+    for request in &requests {
+        let verb = verb_of(request);
+        let verb = verb.as_str();
+        if verb == adapter::BASE_MERGE || adapter::requested_job(verb).is_some() {
+            continue;
+        }
         let args = request.get("args").cloned().unwrap_or(Value::Null);
         // The read verbs of git: the core serves them in the clone, with no adapter call.
         if super::git_verbs::NAMES.contains(&verb) && !adapter.verbs.contains_key(verb) {
@@ -2798,6 +2917,158 @@ pub(crate) fn serve(
         Some(session.to_string()),
         Some(message),
     )))
+}
+
+/// The answer to base.merge in the requests of a turn: the line of the message and the
+/// documents of the job, or `None` while the job runs. The runner runs the job `base-merge`
+/// outside the sandbox, one time for the turn, and the merge waits in the clone for the turn.
+/// A step that does not list base.merge in `requests` gets a refusal, and no job runs.
+fn base_merge_answer(
+    ctx: &Ctx,
+    ledger: &Ledger,
+    ticket: &Ticket,
+    step: &Step,
+    turn_id: &str,
+) -> Result<Option<(String, Vec<String>)>> {
+    let listed = matches!(&step.kind, StepKind::Turn(turn) if turn.requests.iter().any(|v| v == adapter::BASE_MERGE));
+    if !listed {
+        return Ok(Some((
+            format!(
+                "- {}: refused. The step {} does not list it in requests, so its turn cannot ask for it",
+                adapter::BASE_MERGE,
+                step.id
+            ),
+            Vec::new(),
+        )));
+    }
+    let mark = format!(
+        "job-run:{}:{}:request:{turn_id}:{}",
+        ticket.key,
+        ticket.visit().seq,
+        adapter::BASE_MERGE_JOB
+    );
+    let outcome = match runs::state(&ctx.paths, ledger, &mark)? {
+        RunState::Ended(outcome) => outcome,
+        RunState::InFlight(_) => return Ok(None),
+        RunState::None => {
+            let run = JobRun {
+                ticket: ticket.key.clone(),
+                step: step.id.clone(),
+                job: adapter::BASE_MERGE_JOB.to_string(),
+                args: Value::Object(Map::new()),
+            };
+            runs::request(ctx, ledger, &run, Some(&mark))?;
+            return Ok(None);
+        }
+    };
+    if !outcome.ok {
+        return Ok(Some((
+            format!(
+                "- {}: it did not pass, so no merge waits in the clone: {}",
+                adapter::BASE_MERGE,
+                outcome.why()
+            ),
+            Vec::new(),
+        )));
+    }
+    let shown: Vec<String> = outcome
+        .documents
+        .iter()
+        .map(|n| format!(".vision/{n}"))
+        .collect();
+    Ok(Some((
+        format!(
+            "- {}: {} ({}). Resolve each conflict, stage the files, and commit the merge with `git commit --no-edit`",
+            adapter::BASE_MERGE,
+            if shown.is_empty() {
+                "no file".to_string()
+            } else {
+                shown.join(", ")
+            },
+            outcome.detail
+        ),
+        outcome.documents,
+    )))
+}
+
+/// The answer to a job (`job:<name>`) in the requests of a turn: the line of the message and
+/// the documents of the job, or `None` while the job runs or waits for the job of an earlier
+/// request. The runner runs the job outside the sandbox with the arguments of the request, one
+/// time for the turn and those arguments. With `start` false, an earlier request still waits,
+/// so this job does not start yet: two jobs of one turn never run at the same time. A step that
+/// does not list the job in `requests` gets a refusal, and no job runs.
+#[allow(clippy::too_many_arguments)]
+fn job_answer(
+    ctx: &Ctx,
+    ledger: &Ledger,
+    ticket: &Ticket,
+    step: &Step,
+    turn_id: &str,
+    verb: &str,
+    args: &Value,
+    start: bool,
+) -> Result<Option<(String, Vec<String>)>> {
+    let listed =
+        matches!(&step.kind, StepKind::Turn(turn) if turn.requests.iter().any(|v| v == verb));
+    let job = adapter::requested_job(verb).unwrap_or_default();
+    if !listed || job.is_empty() {
+        return Ok(Some((
+            format!(
+                "- {verb}: refused. The step {} does not list it in requests, so its turn cannot ask for it",
+                step.id
+            ),
+            Vec::new(),
+        )));
+    }
+    let args = match args {
+        Value::Null => Value::Object(Map::new()),
+        Value::Object(_) => args.clone(),
+        other => {
+            return Ok(Some((
+                format!("- {verb}: refused. Its args must be a JSON object, not `{other}`"),
+                Vec::new(),
+            )))
+        }
+    };
+    let hash = executor::args_hash(&args);
+    let mark = format!(
+        "job-run:{}:{}:request:{turn_id}:{job}{}{hash}",
+        ticket.key,
+        ticket.visit().seq,
+        if hash.is_empty() { "" } else { ":" }
+    );
+    let outcome = match runs::state(&ctx.paths, ledger, &mark)? {
+        RunState::Ended(outcome) => outcome,
+        RunState::InFlight(_) => return Ok(None),
+        RunState::None => {
+            if start {
+                let run = JobRun {
+                    ticket: ticket.key.clone(),
+                    step: step.id.clone(),
+                    job: job.to_string(),
+                    args,
+                };
+                runs::request(ctx, ledger, &run, Some(&mark))?;
+            }
+            return Ok(None);
+        }
+    };
+    let shown: Vec<String> = outcome
+        .documents
+        .iter()
+        .map(|n| format!(".vision/{n}"))
+        .collect();
+    let files = if shown.is_empty() {
+        "no file".to_string()
+    } else {
+        shown.join(", ")
+    };
+    let line = if outcome.ok {
+        format!("- {verb}: {files} ({})", outcome.detail)
+    } else {
+        format!("- {verb}: it did not pass ({files}): {}", outcome.why())
+    };
+    Ok(Some((line, outcome.documents)))
 }
 
 /// Moves a ticket to the step `to`: the span of the old step closes, the span of the new one

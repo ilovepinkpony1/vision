@@ -52,7 +52,7 @@ pub struct AgentSpec {
 pub const TURN_SCHEMA: &str = "turn.schema.json";
 
 /// The agents and their defaults (section 10).
-pub const AGENTS: [AgentSpec; 18] = [
+pub const AGENTS: [AgentSpec; 20] = [
     AgentSpec {
         name: "scout",
         model: "claude-fable-5-2",
@@ -162,6 +162,28 @@ pub const AGENTS: [AgentSpec; 18] = [
         runner: Runner::Claude,
         fallback: None,
         role: "explainer",
+    },
+    AgentSpec {
+        name: "mechanic",
+        model: "claude-opus-5-5",
+        effort: Effort::Medium,
+        reason: "It reads the output of a failed job and picks the repair jobs for the tools of the machine. A wrong pick costs a new turn of the step, and its turns are rare.",
+        alone: true,
+        schema: "mechanic.schema.json",
+        runner: Runner::Claude,
+        fallback: None,
+        role: "mechanic",
+    },
+    AgentSpec {
+        name: "inspector",
+        model: "claude-opus-5-5",
+        effort: Effort::High,
+        reason: "It reads the stops, the failures, and the log of several days and proposes changes of Vision itself. A weak finding costs the time of the person and a session of a fix, and it runs a few times a day.",
+        alone: true,
+        schema: "inspector.schema.json",
+        runner: Runner::Claude,
+        fallback: None,
+        role: "inspector",
     },
     AgentSpec {
         name: "repro",

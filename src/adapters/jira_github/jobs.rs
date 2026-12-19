@@ -48,6 +48,11 @@ const JOBS: [(&str, Job); 8] = [
     ("second-review", second_review),
 ];
 
+/// True for a job that this adapter runs by its name, with no `command`, such as app-start.
+pub fn knows(name: &str) -> bool {
+    JOBS.iter().any(|(known, _)| *known == name)
+}
+
 pub fn job(call: &Map<String, Value>) -> Res<Value> {
     // The table of a job with `command` wins over a job of the same name below.
     if let Some(table) = call
@@ -853,12 +858,14 @@ const COMMAND_ERR_LINES: usize = 20;
 /// The command runs in the clone, or in the adapter folder (the working folder of this call)
 /// when the call has no clone. It gets the environment of this call as it is: the executor
 /// made it plain or full, with or without the secrets. The facts of the ticket come as
-/// `VISION_KEY`, `VISION_CLONE`, `VISION_BRANCH`, `VISION_HEAD`, and `VISION_BASE`, so the
-/// command reads no argument. The exit code decides: 0 passes, and each other code fails. The
-/// standard output goes into the document `doc` of the table, after a pass and after a
-/// failure. The last lines of standard error are the detail of a failure. The time limit is
-/// the one of the job: the executor kills the process group of this call, and the command is
-/// in that group.
+/// `VISION_KEY`, `VISION_CLONE`, `VISION_BRANCH`, `VISION_HEAD`, and `VISION_BASE`, and the
+/// arguments of the call (of `before`, or of the request of a turn) as the JSON object
+/// `VISION_ARGS`, so the command reads no argument. The arguments of a request come from a
+/// session: the command reads them as data. The exit code decides: 0 passes, and each other
+/// code fails. The standard output goes into the document `doc` of the table, after a pass and
+/// after a failure. The last lines of standard error are the detail of a failure. The time
+/// limit is the one of the job: the executor kills the process group of this call, and the
+/// command is in that group.
 fn command_job(call: &Map<String, Value>, table: &Map<String, Value>) -> Res<Value> {
     let name = clean(&text_of(call.get("job")), 64);
     let command = text_field(table, "command").trim().to_string();
@@ -889,6 +896,11 @@ fn command_job(call: &Map<String, Value>, table: &Map<String, Value>) -> Res<Val
             .map(|c| c.display().to_string())
             .unwrap_or_default(),
     );
+    let args = match call.get("args") {
+        Some(Value::Object(args)) => Value::Object(args.clone()),
+        _ => Value::Object(Map::new()),
+    };
+    child.env("VISION_ARGS", args.to_string());
     let output = proc::run(
         child,
         None,
@@ -1256,17 +1268,18 @@ fn comments(config: &Config, call: &Map<String, Value>) -> Res<Value> {
     // A comment from before the newest approval does not wait, as in the review state of
     // observe: the approver saw it, so the ticket goes on.
     let reviews = gh.reviews(number)?;
-    let approval = forge::Approval::of(config, &pull, &reviews)?;
-    let rows: Vec<Value> = forge::waiting_rows(
+    let rows = forge::waiting_rows(
         &reviews,
         &gh.review_comments(number)?,
         &gh.issue_comments(number)?,
         &own,
         &ignore,
-    )
-    .into_iter()
-    .filter(|row| !approval.answers(row))
-    .collect();
+    );
+    let approval = forge::Approval::of(config, &pull, &reviews, &rows)?;
+    let rows: Vec<Value> = rows
+        .into_iter()
+        .filter(|row| !approval.answers(row))
+        .collect();
     let kinds: Vec<String> = forge::KINDS
         .iter()
         .map(|k| {
@@ -1548,8 +1561,8 @@ fn valid_env_name(name: &str) -> bool {
 /// Starts the app of the clone for QA, and waits until its health address answers. The app runs
 /// in its own session with a plain environment, so it outlives the job and gets no secret.
 ///
-/// The job remembers the app that it started in a state file of the temporary folder (see
-/// [`app_state_path`]): the process id, the start time of that process as the system reports
+/// The job remembers the app that it started in a state file of the git folder of the clone (see
+/// [`app_state_folder`]): the process id, the start time of that process as the system reports
 /// it, the head commit, and the log. At the next call for the same clone and env:
 ///
 /// - The app of the state file still runs, and the head commit changed: the job stops its
@@ -1594,8 +1607,19 @@ fn app_start(config: &Config, call: &Map<String, Value>) -> Res<Value> {
         Ok(json!({"ok": ok, "detail": detail,
                   "documents": [{"name": name, "content": format!("{}\n", pretty(info))}]}))
     };
-    let state_path = app_state_path(&std::env::temp_dir(), &clone, &env_name);
+    let state_path = app_state_path(&app_state_folder(&clone), &clone, &env_name);
     let mut state = read_app_state(&state_path);
+    if state.is_none() {
+        // An older Vision kept the state file in the temporary folder: its app stays the app of
+        // the job, and the file moves to the git folder of the clone.
+        let old = app_state_path(&std::env::temp_dir(), &clone, &env_name);
+        if old != state_path
+            && read_app_state(&old).is_some()
+            && std::fs::rename(&old, &state_path).is_ok()
+        {
+            state = read_app_state(&state_path);
+        }
+    }
     let ours = state
         .as_ref()
         .is_some_and(|s| running_since(s.pid).as_deref() == Some(s.started.as_str()));
@@ -1759,13 +1783,33 @@ fn clone_head(clone: &Path) -> Res<Option<String>> {
     Ok((output.code == Some(0) && is_commit(&text)).then_some(text))
 }
 
-/// The state file of the app of one clone and env: `vision-app-<hash>.json` in the temporary
-/// folder `tmp`, where the hash is of the real path of the clone and the name of the env.
-pub fn app_state_path(tmp: &Path, clone: &Path, env_name: &str) -> PathBuf {
+/// The state file of the app of one clone and env: `vision-app-<hash>.json` in `folder` (see
+/// [`app_state_folder`]), where the hash is of the real path of the clone and the name of the
+/// env.
+pub fn app_state_path(folder: &Path, clone: &Path, env_name: &str) -> PathBuf {
     let real = std::fs::canonicalize(clone).unwrap_or_else(|_| clone.to_path_buf());
     let text = format!("{}\0{env_name}", real.display());
     let digest = crate::util::ids::sha256_hex(text.as_bytes());
-    tmp.join(format!("vision-app-{}.json", &digest[..24]))
+    folder.join(format!("vision-app-{}.json", &digest[..24]))
+}
+
+/// The folder of the state file of the app of a clone: the git folder of the clone. macOS
+/// deletes each file of the temporary folder that nobody used for 3 days. An app can run longer
+/// than that with no call of the job, and with no state file the job takes its own app for an
+/// app of the person. A clone with no `.git` of its own keeps the temporary folder.
+fn app_state_folder(clone: &Path) -> PathBuf {
+    if clone.join(".git").exists() {
+        if let Ok(output) = Git::new(&["rev-parse", "--absolute-git-dir"], Some(clone))
+            .unchecked()
+            .run()
+        {
+            let folder = PathBuf::from(output.stdout_text().trim());
+            if output.code == Some(0) && folder.is_absolute() && folder.is_dir() {
+                return folder;
+            }
+        }
+    }
+    std::env::temp_dir()
 }
 
 /// The state of an app that an earlier call started.

@@ -29,6 +29,7 @@ mod needs;
 mod pager;
 mod resume;
 mod stats;
+mod task;
 mod tell;
 
 use std::time::Duration;
@@ -74,6 +75,7 @@ pub fn update(app: &mut App, msg: Msg) -> Vec<Effect> {
             mouse::disarm(app);
             tell::on_paste(app, &text);
             needs::on_paste(app, &text);
+            task::on_paste(app, &text);
         }
         Msg::Ticket { key, data } => live::on_ticket(app, &key, *data),
         Msg::TicketSame { key } => live::on_ticket_same(app, &key),
@@ -126,8 +128,9 @@ pub fn update(app: &mut App, msg: Msg) -> Vec<Effect> {
 fn on_key(app: &mut App, key: Key, fx: &mut Vec<Effect>) {
     // Ctrl-C cancels the line of `t` and the lines of a card, and is `q` everywhere else.
     let typing = matches!(&app.card, Some(super::model::Card::Need(card)) if card.input != super::needs::Input::None);
-    let telling =
-        typing || app.card.is_none() && app.live.as_ref().is_some_and(|l| l.tell.is_some());
+    let telling = typing
+        || task::typing(app)
+        || app.card.is_none() && app.live.as_ref().is_some_and(|l| l.tell.is_some());
     let key = match key {
         Key::Cancel if telling => Key::Esc,
         Key::Cancel => Key::Char('q'),
