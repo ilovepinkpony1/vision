@@ -682,7 +682,9 @@ pub fn tick(pass: &mut Pass) -> Result<()> {
         ctx.log(&format!("curator: {e:#}"));
         failed.push("apply");
     }
-    let started = due(&pass.ledger, pass.now).and_then(|why| match why {
+    // With `curator.auto` false, only `vision curate` starts a run.
+    let auto = super::asks(ctx)?;
+    let started = due(&pass.ledger, pass.now).and_then(|why| match why.filter(|_| auto) {
         Some(why) => start(ctx, &pass.ledger, &memory, &why, "tick", pass.now).map(Some),
         None => Ok(None),
     });

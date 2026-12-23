@@ -42,6 +42,8 @@ pub struct JobResult {
     pub head: String,
     /// True when the job passed.
     pub ok: bool,
+    /// The job passed and said `"moved": true`: the work of its step is gone (section 11.1).
+    pub moved: bool,
     /// What the job said, for people. Each secret is masked.
     pub detail: String,
     /// The names of the documents that it wrote to the ticket folder.
@@ -205,6 +207,7 @@ pub fn finish(
         ticket: run.ticket.to_string(),
         head: head.clone(),
         ok: false,
+        moved: false,
         detail: String::new(),
         documents: Vec::new(),
         checks: Vec::new(),
@@ -217,6 +220,7 @@ pub fn finish(
                 Some(Value::Bool(ok)) => result.ok = *ok,
                 _ => notes.push("bin/job gave no ok, so the job did not pass".to_string()),
             }
+            result.moved = result.ok && map.get("moved") == Some(&Value::Bool(true));
             let (docs, dropped) = clean::documents(map.get("documents"));
             notes.extend(dropped);
             result.documents = write_documents(&ctx.paths, &run.ticket, &docs, secrets)?;

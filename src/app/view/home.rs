@@ -82,12 +82,18 @@ pub fn draw(app: &App, c: &mut Canvas) {
         })
         .filter(|others| *others > 0)
         .map(|others| format!("retry all {}", others + 1));
-    let mut list = vec![("↑↓", "move"), ("enter", "open or start")];
+    // Enter on a ticket in progress only opens it. The short hint leaves room for `x`.
+    let held = selected.is_some_and(|i| matches!(app.items()[i], Item::Held(_)));
+    let enter = if held { "open" } else { "open or start" };
+    let mut list = vec![("↑↓", "move"), ("enter", enter)];
     if app.home.tab == HomeTab::Tasks {
         list = vec![("↑↓", "move"), ("enter", "open"), ("i", "inspect now")];
     }
     if let Some(label) = &retry_all {
         list.push(("R", label.as_str()));
+    }
+    if held {
+        list.push(("x", "remove"));
     }
     list.extend([
         ("tab", "tabs"),
@@ -590,7 +596,7 @@ pub fn tone_color(tone: Tone) -> Rgb {
     }
 }
 
-/// The time since the take, such as `38m` or `2h 10m`.
+/// The time since `at`, such as `38m` or `2h 10m`.
 pub fn since(app: &App, at: Option<&str>) -> String {
     let Some(at) = at.and_then(|a| time::parse_rfc3339(a).ok()) else {
         return "-".to_string();
@@ -629,22 +635,21 @@ fn held_row(app: &App, c: &mut Canvas, ticket: &Held, y: i32, kx: i32, selected:
             c.click(x, y + 1, 2, 1, Act::Link(url.clone()));
         }
     }
-    let right = format!(
-        "{}  {:>6}",
-        money(view.cost_usd),
-        since(app, ticket.taken.as_deref())
-    );
-    let r = c.right(c.w - 4, y, &right, ink(T.dim));
+    let end = c.w - 4;
     let title = app.title_of(ticket);
     if !title.is_empty() {
-        c.put(kx, y, &cut(title, (r - 2 - kx).max(1) as usize), ink(T.fg));
+        c.put(
+            kx,
+            y,
+            &cut(title, (end - kx + 1).max(1) as usize),
+            ink(T.fg),
+        );
     }
     let now = app.now_of(&ticket.view, &ticket.facts);
     let tone = tone_color(now.tone);
     let steps = app.setup.as_ref().map_or(&[][..], |s| s.steps.as_slice());
     let step = view.step.as_deref().unwrap_or("-");
     let at = steps.iter().position(|s| s == step);
-    let end = c.w - 4;
     let mut x = dots(c, kx, y + 1, steps.len(), at, tone, (end - kx) / 2);
     if !steps.is_empty() {
         x += 2;
@@ -660,15 +665,15 @@ fn held_row(app: &App, c: &mut Canvas, ticket: &Held, y: i32, kx: i32, selected:
 }
 
 /// A row of the queue. Its section names its status. A ticket that can start and a ticket that
-/// is in progress outside Vision show bright, because Enter starts both. Each other ticket
-/// shows faint, with the reason that it cannot start.
+/// is in progress outside Vision show bright, because Enter starts both, and so does a ticket
+/// that the person removed from the list, because Enter continues it. Each other ticket shows faint, with the reason that it cannot start.
 fn queue_row(c: &mut Canvas, row: &PickRow, y: i32, kx: i32, selected: bool) {
     c.click(2, y, c.w - 4, 1, Act::Ticket(row.key.clone()));
     if selected {
         c.tint(2, y, c.w - 4, T.sel);
         c.put(3, y, "▸", ink(T.accent).bold());
     }
-    let starts = row.eligible || row.outside();
+    let starts = row.starts();
     let key_color = if !starts {
         T.faint
     } else if selected {

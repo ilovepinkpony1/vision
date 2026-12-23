@@ -32,6 +32,11 @@ pub const WAITS_FOR_SLOT: &str = "waits-for-slot";
 pub struct Counts {
     /// The entries into each step, by step id. A step with a `cap` tests this number.
     pub entries: BTreeMap<String, u32>,
+    /// The entry of each step at which the count of its cap started again, by step id: the
+    /// last entry with a visit of a step of its `cap_restart` since the visit before it. The cap
+    /// counts the entries from there. A step that is not here counts each entry.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub cap_start: BTreeMap<String, u32>,
     /// The number of visits so far. Each visit has its own number in `visit.seq`.
     pub visits: u32,
     /// The visit of the current step.
@@ -100,6 +105,10 @@ pub struct Visit {
     pub step: String,
     /// The entry number of this step, from 1. A retry keeps it.
     pub n: u32,
+    /// The entry at which the count of the cap of the step started again (see
+    /// [`Counts::cap_start`]). `None`: the cap counts each entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cap_start: Option<u32>,
     /// When the visit started.
     pub at: String,
     /// How the ticket entered: `take`, `next`, `on <value>`, `retry`, `restart`, or `move` (the
@@ -136,6 +145,14 @@ pub struct Visit {
     /// A wait step: the interrupt that fired at the last look, if one did.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interrupt: Option<Interrupt>,
+    /// The interrupt of the next path that fired at the same look, if one did. It counts when
+    /// the move of `interrupt` waits for the repair of another ticket.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_interrupt: Option<Interrupt>,
+    /// A wait step: the last ticket whose repair of a red env made a move of this visit wait
+    /// (see `repair.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<String>,
     /// A wait step with `idle`: the idle move that the last look found, if one did. The tick
     /// moves the ticket by it only when Vision has no other work (design section 6, step 7).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -190,20 +207,25 @@ impl Interrupt {
     /// The first interrupt of a wait step that fires in an answer of observe: the paths in
     /// their sorted order, and the first value that names a step.
     pub fn first(wait: &WaitStep, facts: &TicketFacts) -> Option<Interrupt> {
-        Interrupt::first_of(&wait.interrupt, facts)
+        Interrupt::all_of(&wait.interrupt, facts).next()
+    }
+
+    /// The interrupt of the next path that fires after [`Interrupt::first`].
+    pub fn second(wait: &WaitStep, facts: &TicketFacts) -> Option<Interrupt> {
+        Interrupt::all_of(&wait.interrupt, facts).nth(1)
     }
 
     /// The first idle move of a wait step in an answer of observe, in the order of
     /// [`Interrupt::first`].
     pub fn first_idle(wait: &WaitStep, facts: &TicketFacts) -> Option<Interrupt> {
-        Interrupt::first_of(&wait.idle, facts)
+        Interrupt::all_of(&wait.idle, facts).next()
     }
 
-    fn first_of(
-        table: &BTreeMap<String, BTreeMap<String, String>>,
-        facts: &TicketFacts,
-    ) -> Option<Interrupt> {
-        table.iter().find_map(|(path, steps)| {
+    fn all_of<'a>(
+        table: &'a BTreeMap<String, BTreeMap<String, String>>,
+        facts: &'a TicketFacts,
+    ) -> impl Iterator<Item = Interrupt> + 'a {
+        table.iter().filter_map(|(path, steps)| {
             let value = facts.watch_text(path)?;
             let to = steps.get(&value)?;
             Some(Interrupt {
@@ -234,7 +256,8 @@ pub struct FlagReason {
     pub at: String,
     /// What set the flag, when that changes how the flag clears: [`RESUME`] for the test of
     /// the head of a continue, which the next continue clears, and [`LATE`] for the limit of a
-    /// wait step with `at_limit`, which the tick clears when the step moves.
+    /// wait step with `at_limit`, which the tick clears when the step moves. [`REMOVED`] on the
+    /// flag stopped says that the person also removed the ticket from the list.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
 }
@@ -246,6 +269,11 @@ pub const RESUME: &str = "resume";
 /// [`FlagReason::by`]). The step keeps watching under the flag: a look whose value `on` names
 /// clears the flag and moves the ticket.
 pub const LATE: &str = "late";
+
+/// The mark of the flag stopped that `vision remove` set (see [`FlagReason::by`]). Home does not
+/// show the ticket, and nothing of it waits for the person. A continue clears the flag, and the
+/// mark goes with it.
+pub const REMOVED: &str = "removed";
 
 /// The last facts of `observe`, as the status view shows them.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -279,6 +307,13 @@ impl Seen {
 }
 
 impl Counts {
+    /// True for a ticket that the person removed from the list with `vision remove`.
+    pub fn removed(&self) -> bool {
+        self.reasons
+            .get(STOPPED)
+            .is_some_and(|r| r.by.as_deref() == Some(REMOVED))
+    }
+
     /// The counters of a row. A missing or broken value is empty, so that the next tick
     /// repairs the visit.
     pub fn of(row: &TicketRow) -> Counts {
@@ -290,6 +325,25 @@ impl Counts {
 
     pub fn text(&self) -> String {
         serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Starts the count of the cap of `step` again at its next entry, if the ticket visited a
+    /// step of its `cap_restart` since its last visit of `step`. `visited` holds the step of
+    /// each visit of the ticket, oldest first. The first entry starts no new count, because it
+    /// is the first of the count already. Call it before the [`Counts::enter`] of that entry.
+    pub fn restart_cap<'a>(
+        &mut self,
+        step: &Step,
+        visited: impl DoubleEndedIterator<Item = &'a str>,
+    ) {
+        let entries = self.entries.get(&step.id).copied().unwrap_or(0);
+        let restarts = visited
+            .rev()
+            .take_while(|id| *id != step.id)
+            .any(|id| step.cap_restart.iter().any(|s| s == id));
+        if entries > 0 && restarts {
+            self.cap_start.insert(step.id.clone(), entries + 1);
+        }
     }
 
     /// Starts a new visit of `step`. A visit that counts as an entry adds one to the entries of
@@ -308,6 +362,7 @@ impl Counts {
         if counts_entry || *entries == 0 {
             *entries += 1;
         }
+        let n = *entries;
         let (agent, action) = match &step.kind {
             StepKind::Turn(turn) if !turn.team.is_empty() => (None, None),
             StepKind::Turn(turn) => (Some(turn.agent.clone()), None),
@@ -339,7 +394,8 @@ impl Counts {
         let visit = Visit {
             seq: self.visits,
             step: step.id.clone(),
-            n: *entries,
+            n,
+            cap_start: self.cap_start.get(&step.id).copied(),
             at: at.to_string(),
             how: how.to_string(),
             turns,
@@ -507,6 +563,97 @@ mod tests {
         assert_eq!(Interrupt::first_idle(&step, &fresh), None);
         let unknown = facts(json!({"pr": {"fresh": null}}));
         assert_eq!(Interrupt::first_idle(&step, &unknown), None);
+    }
+
+    /// A step with a cap, and the steps whose visit starts the count of the cap again.
+    /// Its kind does not change the count.
+    fn capped(id: &str, restart: &[&str]) -> Step {
+        Step {
+            id: id.into(),
+            kind: StepKind::End,
+            next: None,
+            on: BTreeMap::new(),
+            cap: Some("review_rounds".into()),
+            cap_restart: restart.iter().map(|s| s.to_string()).collect(),
+            rounds: 2,
+            extra_rounds: 0,
+            fail: BTreeMap::new(),
+            expects: Vec::new(),
+            expect_args: BTreeMap::new(),
+            after: Vec::new(),
+            before: Vec::new(),
+            start: Vec::new(),
+            when: Vec::new(),
+            moved: None,
+        }
+    }
+
+    #[test]
+    fn an_entry_after_a_step_of_cap_restart_starts_the_count_of_the_cap_again() {
+        let lanes = capped("review-lanes", &["fix-qa"]);
+        let review = capped("review", &[]);
+        let fix = capped("fix-qa", &[]);
+        let mut counts = Counts::default();
+        let mut visited: Vec<String> = Vec::new();
+        let mut enter = |step: &Step, how: &str, counts_entry: bool| {
+            if counts_entry {
+                counts.restart_cap(step, visited.iter().map(String::as_str));
+            }
+            visited.push(step.id.clone());
+            counts.enter(step, how, "2026-12-18T14:00:00Z", 0, None, counts_entry)
+        };
+        // The first loop counts each entry.
+        let first = enter(&lanes, "next", true);
+        assert_eq!((first.n, first.cap_start), (1, None));
+        enter(&review, "next", true);
+        let second = enter(&lanes, "on commits", true);
+        assert_eq!((second.n, second.cap_start), (2, None));
+        // The QA fix starts the count again at entry 3, and the loop counts on from there.
+        enter(&fix, "fail gate:qa:qa.md", true);
+        let third = enter(&lanes, "next", true);
+        assert_eq!((third.n, third.cap_start), (3, Some(3)));
+        enter(&review, "next", true);
+        let fourth = enter(&lanes, "on commits", true);
+        assert_eq!((fourth.n, fourth.cap_start), (4, Some(3)));
+        // A retry and a move of the person count no entry, so they start no count either.
+        let retry = enter(&lanes, "retry", false);
+        assert_eq!((retry.n, retry.cap_start), (4, Some(3)));
+        enter(&fix, "move", false);
+        let moved = enter(&lanes, "move", false);
+        assert_eq!((moved.n, moved.cap_start), (4, Some(3)));
+        enter(&review, "next", true);
+        let fifth = enter(&lanes, "on commits", true);
+        assert_eq!((fifth.n, fifth.cap_start), (5, Some(3)));
+        // The next QA fix starts the count again.
+        enter(&fix, "fail gate:qa:qa.md", true);
+        let sixth = enter(&lanes, "next", true);
+        assert_eq!((sixth.n, sixth.cap_start), (6, Some(6)));
+        // Other steps between the fix and the entry change nothing, and only a visit since the
+        // last visit of the step counts.
+        enter(&fix, "fail gate:qa:qa.md", true);
+        enter(&review, "next", true);
+        let seventh = enter(&lanes, "on commits", true);
+        assert_eq!((seventh.n, seventh.cap_start), (7, Some(7)));
+        enter(&review, "next", true);
+        let eighth = enter(&lanes, "on commits", true);
+        assert_eq!((eighth.n, eighth.cap_start), (8, Some(7)));
+        assert_eq!(
+            counts.entries["review-lanes"], 8,
+            "the entries count each entry"
+        );
+        assert_eq!(counts.cap_start.get("review"), None);
+
+        // The first entry of a ticket from such a step is the first of the count already.
+        let mut fresh = Counts::default();
+        fresh.enter(&fix, "take", "2026-12-18T14:00:00Z", 0, None, true);
+        fresh.restart_cap(&lanes, ["fix-qa"].into_iter());
+        let entry = fresh.enter(&lanes, "next", "2026-12-18T14:00:00Z", 0, None, true);
+        assert_eq!((entry.n, entry.cap_start), (1, None));
+        assert!(
+            !fresh.text().contains("cap_start"),
+            "a row with no start keeps its old form: {}",
+            fresh.text()
+        );
     }
 
     #[test]

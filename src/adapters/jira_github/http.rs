@@ -1,7 +1,8 @@
 //! HTTP: the base address of a service, one call with a time limit, and a JSON client.
 //!
 //! A redirect is never followed by itself, because it can carry a token to a different host. No
-//! proxy of the environment takes part. Each call has a time limit for the whole call.
+//! proxy of the environment takes part. Each attempt of a call has a time limit for the whole
+//! attempt. A read that gets no complete answer gets a second attempt, and a write never does.
 
 use std::io::Read;
 use std::sync::OnceLock;
@@ -311,6 +312,19 @@ pub fn send(
     })
 }
 
+/// The pause before the second attempt of a read.
+const READ_PAUSE: Duration = Duration::from_secs(1);
+
+/// True for a fault that the next attempt can pass: no answer, an answer whose body stopped, or
+/// HTTP 502, 503, or 504, which a gateway gives for a server that did not answer it.
+fn can_pass(result: &Res<Response>) -> bool {
+    match result {
+        Ok(response) => matches!(response.status, 502..=504),
+        // `send` gives Unexpected only for a fault while the body comes.
+        Err(e) => matches!(e, Error::Unreachable(_) | Error::Unexpected(_)),
+    }
+}
+
 /// A JSON client of one service: the base address, the auth header, and the time limit.
 #[derive(Clone, Debug)]
 pub struct Client {
@@ -328,11 +342,17 @@ pub struct Call<'a> {
     /// The statuses that the call accepts. Empty: 200.
     pub ok: &'a [u16],
     pub limit: Option<usize>,
+    /// True for a POST that only reads, such as a GraphQL query. A GET is always a read.
+    pub read: bool,
 }
 
 impl Client {
     /// Gives the response of a call whose status is in `ok`. A different status is an HTTP
     /// error, which names the call and the status, never a header.
+    ///
+    /// A read with a fault that can pass (see [`can_pass`]) runs one more time after
+    /// [`READ_PAUSE`]. A write gets one attempt only, because the server can have done it before
+    /// the fault: the reconcile of its verb reads what happened.
     pub fn call(&self, method: &str, path: &str, what: &str, call: Call<'_>) -> Res<Response> {
         let mut url = format!("{}{}", self.base, path);
         if !call.query.is_empty() {
@@ -344,15 +364,25 @@ impl Client {
             headers.push(("Content-Type".into(), "application/json".into()));
             serde_json::to_vec(body).unwrap_or_default()
         });
-        let label = format!("{}: {} ({} {})", self.service, what, method, path);
-        let response = match send(
-            method,
-            &url,
-            &headers,
-            data.as_deref(),
-            self.timeout,
-            call.limit,
-        ) {
+        let attempt = || {
+            send(
+                method,
+                &url,
+                &headers,
+                data.as_deref(),
+                self.timeout,
+                call.limit,
+            )
+        };
+        let mut result = attempt();
+        let mut attempts = "";
+        if (method == "GET" || call.read) && can_pass(&result) {
+            std::thread::sleep(READ_PAUSE);
+            result = attempt();
+            attempts = ", 2 attempts";
+        }
+        let label = format!("{}: {what} ({method} {path}{attempts})", self.service);
+        let response = match result {
             Ok(response) => response,
             Err(Error::Unreachable(e)) => {
                 return Err(Error::Unreachable(format!(

@@ -2,8 +2,8 @@
 //! scrolls with its short hash in the title; a rule that stopped the ticket, with the text of
 //! the Explainer first and the rule under it, the other tickets that the same reason stops, and
 //! what each key does; a paused
-//! ticket; a proposal of the Curator with the number of its changes that wait; and a notice of
-//! a gate with its list of issues.
+//! ticket; a proposal of the Curator with the number of its changes that wait; a notice of a
+//! gate with its list of issues; and an answer that Vision gave alone.
 
 use super::canvas::ink;
 use super::cards::Rows;
@@ -15,6 +15,8 @@ use crate::app::needs::{FlagItem, NeedsCard, PlanItem, ProposalItem};
 use crate::app::text::{count, wrap};
 use crate::ledger::notices::NoticeRow;
 use crate::pipeline::SHORT_HASH;
+use crate::questions::card::first_sentence;
+use crate::questions::TakenView;
 
 pub(super) fn plan(app: &App, _card: &NeedsCard, item: &PlanItem) -> Parts {
     let mut body = Rows::default();
@@ -138,6 +140,8 @@ pub(super) fn flag(app: &App, _card: &NeedsCard, item: &FlagItem) -> Parts {
             format!("r runs the writes of the step {step} again. No agent starts.")
         } else if item.held {
             format!("r runs the writes of the step {step} again. Its turn already gave a result, so no agent starts.")
+        } else if let Some(to) = &item.retry_to {
+            format!("r moves {key} to the step {to}.")
         } else if let Some(doc) = &item.check {
             format!("r reads {doc} again. No agent starts, so the ticket stops again unless {doc} changed.")
         } else {
@@ -146,7 +150,8 @@ pub(super) fn flag(app: &App, _card: &NeedsCard, item: &FlagItem) -> Parts {
         body.para(3, &retry, TEXT, ink(T.dim));
         let all = item.same.len() + 1;
         let retry_all = format!("retry all {all}");
-        let mut keys = vec![("r", "try the step again")];
+        let go_on = item.retry_to.as_ref().map(|to| format!("go on at {to}"));
+        let mut keys = vec![("r", go_on.as_deref().unwrap_or("try the step again"))];
         if same {
             body.para(
                 3,
@@ -294,6 +299,92 @@ pub(super) fn proposal(_app: &App, _card: &NeedsCard, item: &ProposalItem) -> Pa
     foot.keys(&[("enter", "review"), ("esc", "later")]);
     Parts {
         title: format!("a proposal of the Curator · {}", item.name),
+        body,
+        foot,
+        ..Parts::default()
+    }
+}
+
+/// The card of an answer that Vision gave alone, or of the offer of a rule: the question, the
+/// choices with the one that the answer took, where the answer comes from, and the rule.
+pub(super) fn taken(app: &App, _card: &NeedsCard, item: &TakenView) -> Parts {
+    let mut body = Rows::default();
+    body.para(3, &item.question, TEXT, ink(T.fg).bold());
+    body.blank();
+    let mut others: Vec<String> = Vec::new();
+    for choice in &item.choices {
+        let took = item.choice == Some(choice.n);
+        let letter = choice.letter.map(String::from).unwrap_or_default();
+        if !took && !letter.is_empty() {
+            others.push(letter.clone());
+        }
+        let text = format!("{}: {}", choice.label, first_sentence(&choice.means));
+        for (i, part) in wrap(&text, TEXT - 5).into_iter().enumerate() {
+            let style = if took { ink(T.ok).bold() } else { ink(T.fg) };
+            let mut row = Vec::new();
+            if i == 0 {
+                row.push((
+                    3,
+                    if took { "✓" } else { " " }.to_string(),
+                    ink(T.ok).bold(),
+                ));
+                row.push((5, letter.clone(), ink(T.accent).bold()));
+            }
+            row.push((8, part, style));
+            body.rows.push(row);
+        }
+    }
+    if item.choice.is_none() {
+        body.para(
+            3,
+            &format!("The answer: {}", item.answer),
+            TEXT,
+            ink(T.ok).bold(),
+        );
+    }
+    body.blank();
+    body.para(3, &item.origin(), TEXT, ink(T.fg));
+    if !item.reason.is_empty() {
+        body.para(3, &item.reason, TEXT, ink(T.dim));
+    }
+    if let Some(rule) = &item.always {
+        body.blank();
+        body.para(3, "Always do this?", TEXT, ink(T.accent).bold());
+        body.para(3, rule, TEXT, ink(T.fg));
+    }
+    body.blank();
+    body.para(
+        3,
+        "The ticket goes on in the meantime. If you change the answer before the merge, Vision changes the work.",
+        TEXT,
+        ink(T.dim),
+    );
+    let mut list: Vec<(&str, &str)> = vec![("enter", "keep it")];
+    let mut decide = vec![Key::Enter];
+    decide.extend(
+        others
+            .iter()
+            .filter_map(|l| l.chars().next())
+            .map(Key::Char),
+    );
+    let others = others.join(" ");
+    if !others.is_empty() {
+        list.push((&others, "take that choice"));
+    }
+    if item.always.is_some() {
+        list.push(("A", "always do this"));
+        decide.push(Key::Char('A'));
+    }
+    list.push(DISCUSS);
+    list.push(("esc", "later"));
+    let mut foot = Rows::default();
+    foot.keys_with(&list, &decide, app.armed_act());
+    Parts {
+        title: if item.alone {
+            format!("Vision answered {}", item.id)
+        } else {
+            format!("your answer to {}", item.id)
+        },
         body,
         foot,
         ..Parts::default()

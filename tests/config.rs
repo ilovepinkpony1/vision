@@ -24,7 +24,7 @@ fn config_json_prints_the_same_values() {
     let json: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
     assert_eq!(json["project"], "demo");
     assert_eq!(json["budget"]["worker"], 25.0);
-    assert_eq!(json["judge"]["always_ask"][0], "security");
+    assert_eq!(json["judge"]["always_ask"][0], "production");
 }
 
 #[test]

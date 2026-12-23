@@ -5,10 +5,10 @@
 
    In progress 2    To take 2    Ready to merge 0
  ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────╮
- │ ▸ DEMO╭─ DEMO-12 · a rule stopped the ticket ────────────────────────────────────────────────────╮   38m │
+ │ ▸ DEMO╭─ DEMO-12 · a rule stopped the ticket ────────────────────────────────────────────────────╮       │
  │      │                                                                                          │       │
  │       │  A rule stopped DEMO-12 at the step build.                                               │       │
- │   DEMO│                                                                                          │2h 10m │
+ │   DEMO│                                                                                          │       │
  │     │  The proof did not pass at 1a2b3c4d5e6f: test_export.py failed on the change.            │       │
  ╰───────│                                                                                          │───────╯
          │  r starts the step build again with a new turn of builder. Its message says why the      │
@@ -28,5 +28,5 @@
   THIS WEEK   $23.84 spent    2 tickets finished    11 of 14 questions answered without you
 
 
- ↑↓ move   enter open or start   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
+ ↑↓ move   enter open   x remove   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
 

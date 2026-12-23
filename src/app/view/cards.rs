@@ -328,6 +328,7 @@ pub fn draw(app: &App, card: &Card, c: &mut Canvas) {
         Card::Need(card) => super::need_card::draw(app, card, c),
         Card::Error { title, text } => error(c, title, text),
         Card::Stop(card) => super::live_cards::stop(app, card, c),
+        Card::Remove(card) => super::live_cards::remove(app, card, c),
         Card::Retry(card) => super::live_cards::retry(app, card, c),
         Card::Open(card) => super::live_cards::open(app, card, c),
         Card::Opened(card) => super::live_cards::opened(card, c),
@@ -569,6 +570,7 @@ fn help(app: &App, c: &mut Canvas) {
     }
     list.extend([
         ("n", "answer what waits for you"),
+        ("x", "remove a ticket in progress from the list"),
         ("R", "retry each ticket that stopped for the same reason"),
         ("U", "a Claude session to unblock each ticket that waits"),
         ("m", "the model of each agent"),

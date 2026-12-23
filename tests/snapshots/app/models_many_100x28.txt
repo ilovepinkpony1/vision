@@ -7,15 +7,15 @@
   ────────────────────────────────────────────────────────────────────────────────────────────────
   ▸ scout      ‹ claude-fable-5-2 ›     high    default                                no turn yet
                  A wrong reading of the ticket costs the full build. Its turns are short.
-    builder      claude-opus-5-5        xhigh   default                                no turn yet
+    builder      claude-opus-5-6        xhigh   default                                no turn yet
                  It writes the code and uses the most tokens. This model costs half as much as t…
-    reviewer     claude-opus-5-5        max     default                                no turn yet
+    reviewer     claude-opus-5-6        max     default                                no turn yet
                  The review is the last gate before a person reads the code.
-    tester       claude-opus-5-5        high    default                                no turn yet
+    tester       claude-opus-5-6        high    default                                no turn yet
                  A false pass sends a bug to a person.
-    shepherd     claude-opus-5-5        high    default                                no turn yet
+    shepherd     claude-opus-5-6        high    default                                no turn yet
                  It gives verdicts on review comments and fixes the valid ones.
-    merger       claude-opus-5-5        high    default                                no turn yet
+    merger       claude-opus-5-6        high    default                                no turn yet
                  It resolves the merge conflicts of a deploy and of the base branch. A wrong mer…
     judge        claude-fable-5-2       high    default                                no turn yet
                  It can answer alone, so a wrong answer costs the most. Its turns are short.

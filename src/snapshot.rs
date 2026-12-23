@@ -81,13 +81,19 @@ pub enum NeedKind {
     /// A notice of a gate that waits until the person reads it with `vision needs --read`. It
     /// never stops a ticket.
     Notice,
+    /// An answer that Vision gave alone, or a repeated choice with the offer of a rule. The
+    /// person keeps it or changes it. It never stops a ticket.
+    Taken,
 }
 
 impl NeedKind {
     /// True for a need that keeps its ticket from going on until the person or a fix acts:
-    /// each kind but a proposal of the Curator and a notice.
+    /// each kind but a proposal of the Curator, a notice, and an answer to look at.
     pub fn blocks(self) -> bool {
-        !matches!(self, NeedKind::Proposal | NeedKind::Notice)
+        !matches!(
+            self,
+            NeedKind::Proposal | NeedKind::Notice | NeedKind::Taken
+        )
     }
 }
 
@@ -170,6 +176,7 @@ pub fn collect_needs_with(ctx: &Ctx, ledger: &Ledger, proposals: Vec<Need>) -> R
     needs.extend(executor::needs(ctx, ledger)?);
     needs.extend(proposals);
     needs.extend(pipeline::notice_needs(ledger)?);
+    needs.extend(questions::taken::needs(ledger)?);
     // A ticket that the person stopped asks for nothing until it goes on.
     pipeline::drop_stopped(ledger, &mut needs)?;
     Ok(needs)

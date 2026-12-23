@@ -26,12 +26,13 @@ use crate::util::time;
 pub const DAYS: i64 = 7;
 /// The kinds of events that are news for the Inspector: a run starts by itself only after one
 /// of them came since the last run.
-pub const NEWS: [&str; 7] = [
+pub const NEWS: [&str; 8] = [
     "flag",
     "retry",
     "mechanic-applied",
     "mechanic-failed",
     "explainer-failed",
+    "page-failed",
     "librarian-failed",
     "curator-failed",
 ];
@@ -48,8 +49,9 @@ const LOG_WORDS: [&str; 5] = ["failed", "could not", "refused", "error", "timed 
 /// The flag of a ticket that waits for a clone.
 const WAITS_FOR_SLOT: &str = "waits-for-slot";
 /// The helper agents, with the kinds of the events of a failed run and of a started run.
-const HELPERS: [(&str, &str, &str); 4] = [
+const HELPERS: [(&str, &str, &str); 5] = [
     ("explainer", "explainer-started", "explainer-failed"),
+    ("explainer", "page-started", "page-failed"),
     ("mechanic", "mechanic-started", "mechanic-failed"),
     ("librarian", "librarian-started", "librarian-failed"),
     ("curator", "curator-started", "curator-failed"),
@@ -327,7 +329,8 @@ fn setup(ctx: &Ctx) -> Result<Value> {
     }))
 }
 
-/// Each ticket in progress that waits for the person now.
+/// Each ticket in progress that waits for the person now. A ticket that the person removed from
+/// the list keeps its flags, but nothing of it waits.
 fn blocked_now(ledger: &Ledger) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     for row in ledger.tickets()? {
@@ -338,6 +341,7 @@ fn blocked_now(ledger: &Ledger) -> Result<Vec<Value>> {
         let counts = Counts::of(&row);
         if key.is_reserved()
             || counts.finished.is_some()
+            || counts.removed()
             || !flags
                 .iter()
                 .any(|f| f == NEEDS_YOU || f == PAUSED || f == STOPPED)

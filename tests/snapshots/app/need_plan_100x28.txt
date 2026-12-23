@@ -5,10 +5,10 @@
     │                                                                                          │
    I│  ## Decisions                                                                            │
  ╭──│                                                                                          │──╮
- │ ▸│  - The export keeps the order of the columns.                                            │m │
+ │ ▸│  - The export keeps the order of the columns.                                            │  │
  │  │  - The file uses commas and a header row.                                                │  │
  │  │                                                                                          │  │
- │  │  ## Proof                                                                                │m │
+ │  │  ## Proof                                                                                │  │
  │  │                                                                                          │  │
  ╰──│  test_export.py fails on the base and passes after the change.                           │──╯
     │                                                                                          │

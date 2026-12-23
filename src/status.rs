@@ -348,6 +348,7 @@ fn need_word(kind: NeedKind) -> &'static str {
         NeedKind::Flag => "flag",
         NeedKind::Proposal => "proposal",
         NeedKind::Notice => "notice",
+        NeedKind::Taken => "answer",
     }
 }
 

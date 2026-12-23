@@ -126,6 +126,12 @@ fn dropped_cards(ledger: &Ledger, asking: &str) -> Result<Vec<Value>> {
 /// The writer of the answer of a card for people: `judge`, or the person with a note.
 fn writer(question: &Question, person: &str) -> String {
     match &question.answer {
+        Some(a)
+            if a.by_judge()
+                && question.row.basis.as_deref() == Some(super::rules::RECOMMENDATION) =>
+        {
+            "judge (the recommended choice, which the person did not see yet)".into()
+        }
         Some(a) if a.by_judge() => "judge".into(),
         Some(a) => format!("{} (the person)", a.by),
         None => format!("{person} (the person)"),

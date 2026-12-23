@@ -246,6 +246,7 @@ mod tests {
             next: Some("done".into()),
             on: BTreeMap::new(),
             cap: None,
+            cap_restart: Vec::new(),
             rounds: 2,
             extra_rounds: 0,
             fail: BTreeMap::new(),

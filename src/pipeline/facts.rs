@@ -44,6 +44,10 @@ pub struct StateFacts {
     /// A check step: the document that it reads. It runs no turn, so a retry reads the
     /// document again.
     pub check: Option<String>,
+    /// The step where a plain retry goes, when it is not the current step: a check step found its
+    /// stop line, and its `stop_retry` names that step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_to: Option<String>,
     /// The first `before` or `after` entry of the step that is not done, or the first entry of
     /// `run` of an act step.
     pub entry: Option<EntryFact>,
@@ -387,10 +391,11 @@ fn facts_of(
         }
     }
     if visit.kind == "check" {
-        if let Some(StepKind::Check(check)) =
-            adapter.and_then(|a| a.step(&visit.step)).map(|s| &s.kind)
-        {
-            facts.check = Some(check.doc.clone());
+        if let Some(step) = adapter.and_then(|a| a.step(&visit.step)) {
+            if let StepKind::Check(check) = &step.kind {
+                facts.check = Some(check.doc.clone());
+            }
+            facts.retry_to = super::ask::stop_retry(ctx, ticket, step)?.map(str::to_string);
         }
     }
     if visit.kind == "wait" {
@@ -415,7 +420,8 @@ fn kept_back(outcome: &str) -> bool {
 /// The operations of the step of a ticket that the mode shadow or hold kept from running, as
 /// the next pass would ask for them again: each verb entry of the visit of now (the `before`
 /// entries before its first turn, the `after` entries after a turn that held, the `start`
-/// entries of a wait step, or the `run` entries of an act step) whose stored operation at the
+/// entries of a wait step, the `run` entries of an act step, or the `after` entries of a job
+/// step) whose stored operation at the
 /// commit of now is pending in one of these modes. The app shows each one on the card of a
 /// first write.
 pub fn open_writes(
@@ -457,6 +463,7 @@ pub fn open_writes(
         }
         StepKind::Wait(_) => entries.extend(step.start.iter().map(|e| (e, None))),
         StepKind::Act(act) => entries.extend(act.run.iter().map(|e| (e, None))),
+        StepKind::Job(_) => entries.extend(step.after.iter().map(|e| (e, None))),
         _ => {}
     }
     let mut out = Vec::new();

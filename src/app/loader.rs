@@ -508,7 +508,11 @@ impl State {
         let Some(ledger) = self.ledger.as_ref() else {
             anyhow::bail!("the loader has no connection to the ledger");
         };
-        let open = crate::curator::open_of(&self.proposals.list, ledger);
+        let open = if crate::curator::asks(&self.ctx)? {
+            crate::curator::open_of(&self.proposals.list, ledger)
+        } else {
+            Vec::new()
+        };
         let local = load::local_with(&self.ctx, ledger, crate::curator::needs_of(open), wall)?;
         self.reads.local += 1;
         let shown: Vec<String> = local.tickets.iter().map(|h| h.view.key.clone()).collect();

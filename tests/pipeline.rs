@@ -847,6 +847,102 @@ fn stop_frees_the_clone_and_take_starts_the_ticket_again_in_the_clone_of_its_bra
     assert_eq!(step_turns(&world, "refine").len(), 2);
 }
 
+/// The keys of the tickets that Home lists, and the ids of the things that wait for the person.
+fn home_lists(world: &World) -> (Vec<String>, Vec<String>) {
+    let local =
+        vision::app::load::local(&world.ctx().paths, ::time::OffsetDateTime::now_utc()).unwrap();
+    (
+        local.tickets.iter().map(|t| t.view.key.clone()).collect(),
+        local.needs.iter().map(|n| n.id.clone()).collect(),
+    )
+}
+
+#[test]
+fn remove_takes_the_ticket_off_the_list_and_a_take_brings_it_back() {
+    let world = World::new();
+    world.scenario(
+        "scout",
+        "refine",
+        json!([
+            [{"do": "init"}, {"do": "sleep", "seconds": 60}, {"do": "result", "structured_output": {"kind": "result", "summary": "late"}}],
+            ends_with(result("Refined.", &[("refine.md", "R."), ("description.md", "D.")]))
+        ]),
+    );
+    world.run(&["take", KEY]).expect_code(0);
+    world.tick_until("the running turn", LONG, |w| {
+        w.ledger().running_turns_of_ticket(KEY).unwrap() > 0
+            && w.scenario_runs("scout", "refine") >= 1
+    });
+    let issues = [vision::ledger::notices::NoticeIssue {
+        id: "ISSUE-001".into(),
+        severity: "low".into(),
+        title: "A typo".into(),
+    }];
+    world
+        .ledger()
+        .add_notice(&vision::ledger::notices::NewNotice {
+            ticket: KEY,
+            step: "refine",
+            turn: "T1",
+            gate: "qa",
+            doc: "qa.md",
+            issues: &issues,
+            note: None,
+            created: "2026-12-22T10:00:00Z",
+        })
+        .unwrap();
+    assert_eq!(home_lists(&world), (vec![KEY.into()], vec!["N-1".into()]));
+
+    // The removal stops the turn, and neither the ticket nor its notice shows.
+    let removed = world.run(&["remove", KEY]);
+    removed.expect_code(0);
+    assert!(
+        removed
+            .stdout
+            .contains("Removed DEMO-12 at the step refine")
+            && removed.stdout.contains("Killed the turn(s)"),
+        "{removed:?}"
+    );
+    assert_eq!(home_lists(&world), (Vec::new(), Vec::new()));
+    let waits: Value = serde_json::from_str(&world.run(&["needs", "--json"]).stdout).unwrap();
+    assert_eq!(waits["notices"], json!([]));
+    let again = world.run(&["remove", KEY]);
+    again.expect_code(0);
+    assert!(again.stdout.contains("already removed"), "{again:?}");
+    world.tick();
+    world.settle();
+    assert_eq!(step_turns(&world, "refine").len(), 1, "it starts nothing");
+    assert_eq!(
+        git(world.clone(), &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "vision/DEMO-12",
+        "the branch stays"
+    );
+
+    // The queue offers it again, and a take continues it at its step.
+    let rows: Value = serde_json::from_str(&world.run(&["pick", "--json"]).stdout).unwrap();
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["key"] == KEY)
+        .unwrap();
+    assert_eq!(row["removed"], "refine");
+    assert_eq!(row["taken"], Value::Null);
+    let back = world.run(&["take", KEY]);
+    back.expect_code(0);
+    assert!(
+        back.stdout.contains("starts again at the step refine"),
+        "{back:?}"
+    );
+    assert_eq!(home_lists(&world), (vec![KEY.into()], vec!["N-1".into()]));
+
+    // A stopped ticket stays on the list until the person removes it.
+    world.run(&["stop", KEY]).expect_code(0);
+    assert_eq!(home_lists(&world).0, [KEY]);
+    world.run(&["remove", KEY]).expect_code(0);
+    assert_eq!(home_lists(&world), (Vec::new(), Vec::new()));
+}
+
 #[test]
 fn a_full_window_starts_the_turn_and_a_budget_refusal_needs_you() {
     let world = World::new();
@@ -2240,6 +2336,115 @@ fn a_retry_after_a_turn_that_stopped_with_no_result_resumes_it_without_the_befor
         "{message}"
     );
     assert!(message.contains("401 OAuth access token"), "{message}");
+}
+
+#[test]
+fn a_retry_after_a_turn_that_stopped_with_no_result_runs_a_job_with_again_on_retry_again() {
+    let world = World::new();
+    // The job browser starts something that stops while the ticket waits for the person. It
+    // counts its starts, and it fails while the file `broken` exists.
+    let starts = world.user_home.join("browser-starts");
+    let broken = world.user_home.join("browser-broken");
+    let command = format!(
+        "echo start >> '{0}'; test ! -f '{1}' || exit 7; wc -l < '{0}'",
+        starts.display(),
+        broken.display()
+    );
+    world.write_adapter(|text| {
+        let old = "turn = \"worker\"\nreads = [\"approved-plan.md\", \"refine.md\", \"answers.md\"]";
+        assert!(text.contains(old));
+        let text = text.replacen(
+            old,
+            "turn = \"worker\"\nbefore = [\"job:second-review\", \"job:browser\"]\nreads = [\"approved-plan.md\", \"refine.md\", \"answers.md\", \"browser.txt\"]",
+            1,
+        );
+        format!(
+            "{text}\n[jobs.browser]\ncommand = {}\ndoc = \"browser.txt\"\nagain_on_retry = true\n",
+            serde_json::to_string(&command).unwrap()
+        )
+    });
+    simple_scenarios(&world);
+    let expired = "API Error: 401 OAuth access token has expired";
+    world.scenario(
+        "builder",
+        "build",
+        json!([
+            [
+                {"do": "init"},
+                {"do": "run", "command": "echo part > part.txt && git add part.txt && git commit -q -m Part"},
+                {"do": "exit", "code": 1, "stderr": expired}
+            ],
+            [{"do": "init"}, {"do": "exit", "code": 1, "stderr": expired}],
+            runs_then(
+                BUILD_COMMAND,
+                result(
+                    "Built.",
+                    &[("pr.md", "Add subtract\n\nThe calculator can subtract.")]
+                )
+            )
+        ]),
+    );
+    let reviews = |w: &World| {
+        w.ledger()
+            .checks_of(KEY, None)
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.kind == "job" && c.source == "job:second-review")
+            .count()
+    };
+    let browsers = || std::fs::read_to_string(&starts).unwrap().lines().count();
+    take_and_approve(&world);
+    let base = git(world.clone(), &["rev-parse", "HEAD"]);
+    world.tick_until("the flag needs-you", LONG, |w| has_flag(w, "needs-you"));
+    assert_eq!(step_turns(&world, "build").len(), 2);
+    assert_eq!((reviews(&world), browsers()), (1, 1));
+
+    // The first retry runs the job again before a turn, and the job fails.
+    std::fs::write(&broken, "").unwrap();
+    world.run(&["retry", KEY]).expect_code(0);
+    world.tick_until("the job browser ran again and failed", LONG, |w| {
+        has_flag(w, "needs-you") || step_turns(w, "build").len() > 2
+    });
+    assert_eq!(
+        browsers(),
+        2,
+        "the job with again_on_retry runs again before the new turn"
+    );
+    assert!(
+        world
+            .reason("needs-you")
+            .contains("the job browser before the step build"),
+        "{}",
+        world.reason("needs-you")
+    );
+    assert_eq!(step_turns(&world, "build").len(), 2, "no turn started");
+
+    // The second retry still goes on with the visit of the turn that stopped.
+    std::fs::remove_file(&broken).unwrap();
+    world.run(&["retry", KEY]).expect_code(0);
+    world.tick_to("review");
+    assert_eq!(
+        (reviews(&world), browsers()),
+        (1, 3),
+        "only the job with again_on_retry runs again"
+    );
+    let turns = step_turns(&world, "build");
+    assert_eq!(turns.len(), 3);
+    assert_eq!(
+        turns[2].resumes, turns[0].session,
+        "the turn resumes the session that stopped"
+    );
+    assert_eq!(world.doc("browser.txt").unwrap().trim(), "3");
+    let message = facts_of(&world, &turns[2].id)["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(message.contains("401 OAuth access token"), "{message}");
+    assert!(
+        message.contains("run again before this turn: browser (.vision/browser.txt)"),
+        "{message}"
+    );
+    assert_ne!(git(world.clone(), &["rev-parse", "HEAD"]), base);
 }
 
 #[test]
@@ -3767,4 +3972,105 @@ fn a_merge_of_the_pull_request_ends_a_ticket_whose_push_waits_for_approval() {
         "{}",
         world.log_text()
     );
+}
+
+/// Records a card of the build step of DEMO-12 that Vision answered alone with the recommended
+/// choice, as the Judge and the resume leave it.
+fn taken_card(world: &World, id: &str, asking: &str, created: &str) {
+    let card = json!({"text": "Must subtract take floats?", "kind": "product", "recommended": 0,
+        "options": [{"label": "Integers", "means": "Only integers."}, {"label": "Floats", "means": "Floats too."}]});
+    let answer = json!({"choice": 0, "text": "Integers", "by": "judge", "why": "R", "when": ""});
+    let ledger = world.ledger();
+    ledger
+        .conn()
+        .execute(
+            "INSERT INTO questions (id, ticket, turn, card, state, outcome, basis, proposal, answer, created, answered)
+             VALUES (?1, ?2, ?3, ?4, 'answered', 'answer', 'recommendation', '{}', ?5, ?6, ?6)",
+            [id, KEY, asking, &card.to_string(), &answer.to_string(), created],
+        )
+        .unwrap();
+    ledger
+        .add_event(
+            &vision::ledger::Event::now("tick", "questions-resumed")
+                .ticket(KEY)
+                .external_id(&format!("questions-resumed:{asking}")),
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_changed_answer_takes_a_ticket_that_waits_back_to_the_step_that_changes_the_work() {
+    let world = World::new();
+    simple_scenarios(&world);
+    world.scenario(
+        "builder",
+        "build",
+        json!([runs_then(
+            GREEN_BUILD,
+            result(
+                "Built.",
+                &[("pr.md", "Add subtract\n\nThe calculator can subtract.")]
+            )
+        )]),
+    );
+    world.scenario(
+        "reviewer",
+        "review",
+        json!([ends_with(result(
+            "Reviewed.",
+            &[("review.md", "# Review\n\n## Findings\n\nNone.\n")]
+        ))]),
+    );
+    take_and_approve(&world);
+    world.tick_to("ready");
+    let builds = world.turns_of("build");
+    let plan = world.ledger().step_turn_ids(KEY, "plan").unwrap()[0].clone();
+    // The plan asked before each build, so the build is the step that changes the work.
+    taken_card(&world, "Q-0001", &plan, "2026-01-01T00:00:00Z");
+    for _ in 0..2 {
+        world.tick();
+    }
+    assert_eq!(
+        world.step().as_deref(),
+        Some("ready"),
+        "nothing changed yet"
+    );
+
+    let run = world.run(&["correct", "Q-0001", "Floats"]);
+    run.expect_code(0);
+    assert!(
+        run.stdout
+            .contains("the next tick takes it back to the step that changes the work"),
+        "{run:?}"
+    );
+    world.tick();
+    assert_eq!(world.step().as_deref(), Some("build"));
+    let moved = world
+        .ledger()
+        .events_of_ticket(KEY)
+        .unwrap()
+        .into_iter()
+        .rfind(|e| e.kind == "move")
+        .expect("the event move");
+    assert_eq!(moved.actor, "tick");
+    let detail: Value = serde_json::from_str(moved.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["from"], "ready");
+    assert_eq!(detail["to"], "build");
+    assert_eq!(detail["corrected"], json!(["Q-0001"]));
+    let message = world.counts()["visit"]["message"].to_string();
+    assert!(
+        message.contains("is \\\"Floats\\\", not \\\"Integers\\\""),
+        "{message}"
+    );
+    let log = world.run(&["log", KEY]);
+    assert!(
+        log.stdout
+            .contains("moved the ticket from ready to build after your correction"),
+        "{log:?}"
+    );
+
+    // The build runs one more time, and the correction takes the ticket back only once.
+    world.tick_until("the second build", LONG, |w| w.turns_of("build") > builds);
+    let ledger = world.ledger();
+    assert_eq!(ledger.pending_corrections(KEY).unwrap(), Vec::new());
 }

@@ -16,6 +16,7 @@ use crate::config::Mode;
 use crate::executor::{commit_arg, promoted, LADDER};
 use crate::ledger::notices::NoticeRow;
 use crate::pipeline::SHORT_HASH;
+use crate::questions::TakenView;
 
 /// The words of a place of a needless card.
 pub fn needless_words(place: &str) -> &'static str {
@@ -87,6 +88,42 @@ pub fn read_notice(id: u64, notice: &NoticeRow) -> Chain {
             "Marked the notice {name} as read. {} goes on as before.",
             notice.ticket
         ),
+    )
+}
+
+/// What the person does with an answer that Vision gave alone: keeps it, keeps it with its rule,
+/// or takes a different choice. The ticket goes on in the meantime.
+pub fn look(id: u64, item: &TakenView, action: Action) -> Chain {
+    let card = &item.id;
+    let (label, done, end) = match &action {
+        Action::AlwaysAnswer { .. } => (
+            format!("make the rule of {card}"),
+            "The rule is active.",
+            "Made the rule. Vision answers this kind of question itself from now on.".to_string(),
+        ),
+        Action::ChangeAnswer { text, .. } => (
+            format!("change the answer to {card}"),
+            "Your answer is saved.",
+            format!(
+                "Changed the answer to {card} to \"{text}\". {} changes its work before the merge.",
+                item.ticket
+            ),
+        ),
+        _ => (
+            format!("keep the answer to {card}"),
+            "The answer stays.",
+            format!(
+                "Kept the answer to {card}. {} goes on as before.",
+                item.ticket
+            ),
+        ),
+    };
+    Chain::new(
+        id,
+        Owner::Need(format!("taken:{card}")),
+        vec![Step::new(Work::Act(action), label, done)],
+        format!("The answer to {card} still waits for your look."),
+        end,
     )
 }
 
@@ -348,7 +385,7 @@ pub fn retry(id: u64, item: &FlagItem, paused: bool) -> Chain {
         (
             format!("flag:{key}"),
             retry_label(item),
-            format!("{key} goes on at the step {step}."),
+            format!("{key} goes on at the step {}.", next_step(item)),
             format!("{key} still waits for you at the step {step}."),
         )
     };
@@ -365,11 +402,18 @@ pub fn retry(id: u64, item: &FlagItem, paused: bool) -> Chain {
     )
 }
 
-/// What the retry of a ticket that a rule stopped does: only the writes of its step, or the
-/// whole step.
+/// The step where a ticket goes on after its retry.
+fn next_step(item: &FlagItem) -> &str {
+    item.retry_to.as_deref().unwrap_or(&item.step)
+}
+
+/// What the retry of a ticket that a rule stopped does: only the writes of its step, the whole
+/// step, or a move to another step.
 fn retry_label(item: &FlagItem) -> String {
     let (key, step) = (&item.ticket, &item.step);
-    if item.writes_only {
+    if let Some(to) = &item.retry_to {
+        format!("move {key} from the step {step} to the step {to}")
+    } else if item.writes_only {
         format!("run the writes of the step {step} of {key} again")
     } else {
         format!("start the step {step} of {key} again")
@@ -421,8 +465,8 @@ pub fn retry_all(id: u64, item: &FlagItem, owner: Owner) -> Chain {
             after,
         ));
     }
-    let at = if all.iter().all(|f| f.step == item.step) {
-        format!("at the step {}", item.step)
+    let at = if all.iter().all(|f| next_step(f) == next_step(item)) {
+        format!("at the step {}", next_step(item))
     } else {
         "at their steps".to_string()
     };

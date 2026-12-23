@@ -31,6 +31,7 @@ pub mod replay;
 mod resume;
 pub mod rules;
 pub mod set;
+pub mod taken;
 mod tick;
 mod view;
 
@@ -57,6 +58,7 @@ pub use replay::{
 };
 pub use rules::{Entry, Outcome, Ruling};
 pub use set::{answer_set, SetAnswer, SetReply};
+pub use taken::{taken_views, TakenView};
 pub use tick::tick;
 pub use view::{card_views, CardView, ChoiceView, ProposalView};
 
@@ -71,7 +73,11 @@ pub fn run(ctx: &Ctx, command: QuestionsCommand) -> Result<()> {
         QuestionsCommand::Needs { read: Some(id), .. } => view::read_notice_command(ctx, &id),
         QuestionsCommand::Needs { json, read: None } => view::needs_command(ctx, json),
         QuestionsCommand::Answer(args) => commands::answer_command(ctx, args),
-        QuestionsCommand::Answers { days, json } => commands::answers_command(ctx, days, json),
+        QuestionsCommand::Answers { ok: Some(id), .. } => taken::ok_command(ctx, &id),
+        QuestionsCommand::Answers {
+            always: Some(id), ..
+        } => taken::always_command(ctx, &id),
+        QuestionsCommand::Answers { days, json, .. } => commands::answers_command(ctx, days, json),
         QuestionsCommand::Correct { id, answer, why } => {
             commands::correct_command(ctx, &id, &answer, why.as_deref())
         }

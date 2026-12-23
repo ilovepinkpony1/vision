@@ -1140,6 +1140,50 @@ fn c_on_each_card_of_a_ticket_opens_the_session_of_the_person_and_the_card_stays
 }
 
 #[test]
+fn b_on_a_question_opens_its_page_in_the_browser_and_the_card_stays() {
+    let pages = |fx: &[Effect]| -> Vec<String> {
+        fx.iter()
+            .filter_map(|e| match e {
+                Effect::OpenPage(key) => Some(key.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut app = open_with(SIZE, vec![one(false)]);
+    assert_eq!(pages(&key(&mut app, 3.0, Key::Char('B'))), ["DEMO-12"]);
+    assert_eq!(notice(&app), "The page of DEMO-12 opens in your browser.");
+    assert_eq!(input(&app), Input::None);
+    assert!(need_card(&app).drafts.is_empty());
+    send(
+        &mut app,
+        3.1,
+        Msg::PageOpened {
+            key: "DEMO-12".into(),
+            result: Ok(()),
+        },
+    );
+    assert!(matches!(app.card, Some(Card::Need(_))));
+
+    // A page that did not open says why.
+    send(
+        &mut app,
+        3.2,
+        Msg::PageOpened {
+            key: "DEMO-12".into(),
+            result: Err("no question of DEMO-12 waits for you now".into()),
+        },
+    );
+    assert_eq!(
+        notice(&app),
+        "The page of DEMO-12: no question of DEMO-12 waits for you now"
+    );
+
+    // Only a question has a page.
+    let mut app = open_with(SIZE, vec![flag(false)]);
+    assert!(pages(&key(&mut app, 3.0, Key::Char('B'))).is_empty());
+}
+
+#[test]
 fn a_second_c_while_the_session_opens_opens_no_second_tab() {
     let mut app = open_with(SIZE, vec![flag(false)]);
     key(&mut app, 3.0, Key::Char('C'));
@@ -1320,4 +1364,34 @@ fn u_on_home_opens_the_session_to_unblock_and_a_notice_or_a_proposal_alone_opens
     assert!(!unblocks(&fx), "{fx:?}");
     assert_eq!(notice(&app), "No ticket waits for you now.");
     assert!(!app.unblocking);
+}
+
+#[test]
+fn an_answer_that_vision_gave_alone_is_kept_changed_or_made_a_rule() {
+    for (press, always, expected) in [
+        (Key::Enter, false, args(&["answers", "--ok", "Q-0002"])),
+        (
+            Key::Char('b'),
+            false,
+            args(&["correct", "Q-0002", "--", "Sort by name"]),
+        ),
+        (
+            Key::Char('A'),
+            true,
+            args(&["answers", "--always", "Q-0002"]),
+        ),
+    ] {
+        let mut app = open_with(SIZE, vec![taken_item(always)]);
+        let fx = key(&mut app, 3.0, press);
+        let done = drive(&mut app, 3.1, fx, None, still);
+        assert_eq!(done.actions, [expected], "{press:?}");
+    }
+    // The letter of the choice that the answer took, and `A` with no rule, do nothing.
+    for press in [Key::Char('a'), Key::Char('A')] {
+        let mut app = open_with(SIZE, vec![taken_item(false)]);
+        let fx = key(&mut app, 3.0, press);
+        let done = drive(&mut app, 3.1, fx, None, still);
+        assert!(done.actions.is_empty(), "{press:?}: {done:?}");
+        assert!(matches!(need_card(&app).item(), Some(NeedItem::Taken(_))));
+    }
 }

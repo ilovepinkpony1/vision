@@ -2227,12 +2227,33 @@ fn deploy(
             );
             // The merge starts in a worktree of the clone, so that an agent can resolve it. git
             // can also merge each file that GitHub refused, such as when the two branches share
-            // more than one merge base: then the agent checks the merge.
-            match prepare_merge(config, call, &key, &name, &branch, &head) {
-                Ok(merge) => Ok(conflict_answer(&key, &name, &branch, &head, &text, &merge)),
-                Err(e) => failed(&format!(
-                    "{text}. The merge did not start in the clone: {e}. Merge it by hand, or fix the branch"
-                )),
+            // more than one merge base: then the agent checks the merge. A conflict that an
+            // agent resolved before the branch moved needs no agent again: its resolution goes
+            // to the new tip. The branch can move during that push too, so it has some tries.
+            let mut tries = REUSE_TRIES;
+            loop {
+                let merge =
+                    match prepare_merge(config, call, &key, &name, &branch, &head, tries > 0) {
+                        Ok(merge) => merge,
+                        Err(e) => return failed(&format!(
+                            "{text}. The merge did not start in the clone: {e}. Merge it by hand, or fix the branch"
+                        )),
+                    };
+                let (Some(old), Some(clone)) = (&merge.reused, clone_of(call)) else {
+                    return Ok(conflict_answer(&key, &name, &branch, &head, &text, &merge));
+                };
+                let note = format!(", with the resolution of the merge {}", short(old));
+                let target = Target {
+                    key: &key,
+                    env: &name,
+                    branch: &branch,
+                    head: &head,
+                };
+                let pushed = push_merge(config, call, &clone, &target, &external, &note, state)?;
+                if pushed.get("moved") != Some(&json!(true)) {
+                    return Ok(pushed);
+                }
+                tries -= 1;
             }
         }
         _ => failed(&format!(
@@ -2248,6 +2269,18 @@ const CONFLICT_DOC: &str = "deploy-conflict.md";
 /// The file in the git folder of a merge worktree that lists the files with a conflict.
 const CONFLICT_LIST: &str = "vision-conflicts";
 
+/// How often one `deploy` pushes a reused resolution to a branch that moves again, before it
+/// gives the merge to an agent.
+const REUSE_TRIES: usize = 3;
+
+/// The merge of the head of a ticket into the branch of an env.
+struct Target<'a> {
+    key: &'a str,
+    env: &'a str,
+    branch: &'a str,
+    head: &'a str,
+}
+
 /// A merge that waits in its worktree for an agent.
 struct Merge {
     /// The tip of the env branch that the merge starts from.
@@ -2257,6 +2290,8 @@ struct Merge {
     message: String,
     files: Vec<String>,
     said: String,
+    /// The older merge whose resolution is in the files now, so that no agent needs to work.
+    reused: Option<String>,
 }
 
 /// The folder of the merge of an env, relative to the clone: inside `.vision/`, which the
@@ -2350,11 +2385,119 @@ fn conflict_list(work: &Path) -> Res<Option<Vec<String>>> {
         .map(|text| names(&text)))
 }
 
+/// The ref of the resolved merge of a ticket that lost its push, because the env branch moved.
+/// Clones can share one git folder, so the ref names the ticket.
+fn resolved_ref(env: &str, key: &str) -> String {
+    format!("refs/vision/resolved/{env}/{key}")
+}
+
+/// Drops the merge folder of `target` after the env branch moved, and keeps the commit `merge`
+/// as [`resolved_ref`], so that the next `deploy` can reuse its resolution. With no ref, an
+/// agent resolves the conflict again, so a failure here fails nothing.
+fn drop_moved_merge(clone: &Path, target: &Target<'_>, merge: &str) {
+    let reference = resolved_ref(target.env, target.key);
+    let _ = Git::new(&["update-ref", &reference, merge], Some(clone))
+        .unchecked()
+        .run();
+    remove_merge(clone, &merge_folder(target.env));
+}
+
+/// The items of a text that git ends with a NUL each.
+fn nul_items(text: &str) -> BTreeSet<String> {
+    text.split('\0')
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Puts the resolution of the merge at `reference` into the files with a conflict of the merge
+/// that waits in `work`, and gives that older merge. `None` changes nothing: then an agent
+/// resolves the conflicts.
+///
+/// It reuses a resolution only for the same conflict: the older merge has the same `head`, and
+/// git lists the same versions of the same files for both merges (the base, the env branch, and
+/// the ticket). A merge that also changes a file with no conflict, as a person can commit it, is
+/// not reused, because that change would be lost. This is not `git rerere`: its cache folder
+/// turns rerere on for each git call in each clone that shares the git folder.
+fn reuse_resolved(work: &Path, reference: &str, head: &str) -> Res<Option<String>> {
+    let read = |args: &[&str], codes: &[i32]| -> Res<Option<String>> {
+        let output = Git::new(args, Some(work)).unchecked().run()?;
+        let known = output.code.is_some_and(|code| codes.contains(&code));
+        Ok(known.then(|| output.stdout_text().to_string()))
+    };
+    let range = format!("{reference}^{{commit}}");
+    let Some(line) = read(&["rev-list", "--parents", "-n", "1", &range, "--"], &[0])? else {
+        return Ok(None);
+    };
+    let commits: Vec<&str> = line.split_whitespace().collect();
+    let [old, old_tip, old_head] = commits.as_slice() else {
+        return Ok(None);
+    };
+    if *old_head != head {
+        return Ok(None);
+    }
+    // git makes the older merge again, with no work tree: exit code 1 means a conflict. The
+    // first item is its tree, and each other item is `<mode> <blob> <stage>\t<path>`.
+    let args = [
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        "-z",
+        old_tip,
+        head,
+    ];
+    let Some(before) = read(&args, &[1])? else {
+        return Ok(None);
+    };
+    let Some((tree, before)) = before.split_once('\0') else {
+        return Ok(None);
+    };
+    let now = nul_items(&Git::new(&["ls-files", "-u", "-z"], Some(work)).text()?);
+    if now.is_empty() || now != nul_items(before) {
+        return Ok(None);
+    }
+    let files: BTreeSet<String> = now
+        .iter()
+        .filter_map(|item| item.split_once('\t'))
+        .map(|(_, path)| path.to_string())
+        .collect();
+    let Some(changed) = read(
+        &["diff", "--name-only", "--no-renames", "-z", tree, old],
+        &[0],
+    )?
+    else {
+        return Ok(None);
+    };
+    if !nul_items(&changed).is_subset(&files) {
+        return Ok(None);
+    }
+    // The work tree gets the files only: `deploy.merge` stages them, as it does for an agent.
+    let mut list = vec!["ls-tree", "-r", "-z", "--name-only", old, "--"];
+    list.extend(files.iter().map(String::as_str));
+    let kept = nul_items(&Git::new(&list, Some(work)).text()?);
+    if !kept.is_empty() {
+        let source = format!("--source={old}");
+        let mut restore = vec!["restore", source.as_str(), "--worktree", "--"];
+        restore.extend(kept.iter().map(String::as_str));
+        Git::new(&restore, Some(work)).run()?;
+    }
+    for gone in files.difference(&kept) {
+        match std::fs::remove_file(work.join(gone)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(Error::Unexpected(format!("OSError: {e}")))
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(old.to_string()))
+}
+
 /// Starts the merge of `head` into the env branch in a worktree of the clone, so that an agent
 /// can resolve its conflicts: fetches the tip of the branch as `refs/vision/deploy/<env>`, makes
 /// the worktree `.vision/merge/<env>` at that tip (an old one goes first), and runs `git merge`
 /// with no commit. The worktree has no branch, so no branch of the clone changes. When git
-/// merges each file, the merge waits too, with an empty list, so that the agent checks it.
+/// merges each file, the merge waits too, with an empty list, so that the agent checks it. With
+/// `reuse`, the resolution of an older merge goes into the files when the conflict is the same.
 fn prepare_merge(
     config: &Config,
     call: &Map<String, Value>,
@@ -2362,6 +2505,7 @@ fn prepare_merge(
     env: &str,
     branch: &str,
     head: &str,
+    reuse: bool,
 ) -> Res<Merge> {
     let why = "deploy";
     let Some(clone) = clone_of(call) else {
@@ -2443,6 +2587,11 @@ fn prepare_merge(
         format!("{}\n", files.join("\n")),
     )
     .map_err(|e| Error::Unexpected(format!("OSError: {e}")))?;
+    let reused = if reuse {
+        reuse_resolved(&work, &resolved_ref(env, key), head)?
+    } else {
+        None
+    };
     let said = format!("{}{}", merged.stdout_text(), merged.stderr_text());
     Ok(Merge {
         tip,
@@ -2450,18 +2599,24 @@ fn prepare_merge(
         message,
         files,
         said: clean(said.trim(), 4000),
+        reused,
     })
 }
 
 /// Removes the merge worktree of an env, if there is one.
 fn remove_merge(clone: &Path, folder: &str) {
-    let _ = Git::new(&["worktree", "remove", "--force", folder], Some(clone))
-        .unchecked()
-        .run();
-    let _ = Git::new(&["worktree", "prune"], Some(clone))
-        .unchecked()
-        .run();
+    // Clones can share one git folder, and git takes a relative path as the end of the path of
+    // any worktree of the repository: with no folder here, `.vision/fix/<env>` named the folder
+    // of another clone. git takes an absolute path only as that exact worktree.
+    let clone = std::path::absolute(clone).unwrap_or_else(|_| clone.to_path_buf());
     let path = clone.join(folder);
+    let path_text = path.display().to_string();
+    let _ = Git::new(&["worktree", "remove", "--force", &path_text], Some(&clone))
+        .unchecked()
+        .run();
+    let _ = Git::new(&["worktree", "prune"], Some(&clone))
+        .unchecked()
+        .run();
     let vision = clone.join(".vision");
     if (path.starts_with(vision.join("merge")) || path.starts_with(vision.join("fix")))
         && path.exists()
@@ -2561,7 +2716,8 @@ fn conflict_answer(
 /// merge of the head into the tip that the branch still has, so the push is a fast-forward,
 /// and never a merge that holds a conflict marker in a file that had a conflict. After the
 /// push, the merge folder goes away. It also goes away when the branch moved after the merge
-/// started: the answer then says `moved`, as it does when no merge waits.
+/// started: the answer then says `moved`, as it does when no merge waits. The next `deploy`
+/// reuses the resolution of that merge if the conflict is the same (see [`reuse_resolved`]).
 fn deploy_merge(
     config: &Config,
     call: &Map<String, Value>,
@@ -2619,6 +2775,34 @@ fn deploy_merge(
     let Some(clone) = clone else {
         return fail("deploy.merge needs the clone of the ticket");
     };
+    let target = Target {
+        key: &key,
+        env: &name,
+        branch: &branch,
+        head: &head,
+    };
+    push_merge(config, call, &clone, &target, &external, "", state)
+}
+
+/// Commits the merge that waits in the merge folder of `target`, and pushes it, as
+/// [`deploy_merge`] says. `note` ends the detail of a confirmed push.
+fn push_merge(
+    config: &Config,
+    call: &Map<String, Value>,
+    clone: &Path,
+    target: &Target<'_>,
+    external: &str,
+    note: &str,
+    state: &mut Acting,
+) -> Res<Value> {
+    let why = "deploy.merge";
+    let Target {
+        key,
+        env,
+        branch,
+        head,
+    } = *target;
+    let folder = merge_folder(env);
     let work = clone.join(&folder);
     if !work.is_dir() {
         return moved(&format!(
@@ -2626,7 +2810,7 @@ fn deploy_merge(
         ));
     }
     if merge_waits(&work)? {
-        let message = merge_message(&key, &head, &branch);
+        let message = merge_message(key, head, branch);
         if let Some(refused) = commit_merge(call, &work, &folder, &message)? {
             return failed(&refused);
         }
@@ -2638,7 +2822,7 @@ fn deploy_merge(
         return failed(&format!(
             "the commit {} in {folder} is not the merge of {} into {branch}: its parents are {}",
             short(&merge),
-            short(&head),
+            short(head),
             if parents.is_empty() {
                 "none".to_string()
             } else {
@@ -2659,9 +2843,9 @@ fn deploy_merge(
     }
     let url = remote_url(config, why)?;
     let auth = auth_config(&url, &secret("FORGE_TOKEN", why)?);
-    let remote = remote_head(&url, &branch, &auth)?;
+    let remote = remote_head(&url, branch, &auth)?;
     if remote.as_deref() != Some(tip.as_str()) {
-        remove_merge(&clone, &folder);
+        drop_moved_merge(clone, target, &merge);
         return moved(&format!(
             "{branch} moved from {} to {} after the merge started, and Vision never forces a push, so the merge is gone and must start again at the new tip",
             short(&tip),
@@ -2669,7 +2853,7 @@ fn deploy_merge(
         ));
     }
     state.acted = true;
-    let output = push_commit(&clone, &url, &branch, &merge, &auth)?;
+    let output = push_commit(clone, &url, branch, &merge, &auth)?;
     if output.code != Some(0) {
         let text = output.stderr_text();
         let lines: Vec<&str> = splitlines(&text)
@@ -2684,25 +2868,29 @@ fn deploy_merge(
             .iter()
             .any(|w| all.contains(w))
         {
-            remove_merge(&clone, &folder);
+            drop_moved_merge(clone, target, &merge);
             return moved(&format!(
                 "{branch} moved after the merge started, and Vision never forces a push: {err}. The merge is gone and must start again at the new tip"
             ));
         }
         return uncertain(&format!("git push of the merge failed: {err}"));
     }
-    if remote_head(&url, &branch, &auth)?.as_deref() != Some(merge.as_str()) {
+    if remote_head(&url, branch, &auth)?.as_deref() != Some(merge.as_str()) {
         return uncertain(&format!(
             "git push ended, but {branch} is not at the merge {} on the remote",
             short(&merge)
         ));
     }
-    remove_merge(&clone, &folder);
+    remove_merge(clone, &folder);
+    let reference = resolved_ref(env, key);
+    let _ = Git::new(&["update-ref", "-d", &reference], Some(clone))
+        .unchecked()
+        .run();
     confirmed(
         &format!(
-            "pushed the merge {} of {} into {branch}",
+            "pushed the merge {} of {} into {branch}{note}",
             short(&merge),
-            short(&head)
+            short(head)
         ),
         external,
     )
@@ -2971,7 +3159,9 @@ fn check_env_fix(settings: &Map<String, Value>) -> Vec<String> {
 /// tip with no branch (an old one goes first), links the ignored files of `links` of the job
 /// table into it, and writes env-fix.md and ci-log.txt: the run, the end of the log of each
 /// failed job, the files of the change of the ticket, and what to do. The job never commits
-/// and never pushes: deploy.fix does that after the turn.
+/// and never pushes: deploy.fix does that after the turn. When the run at the tip is green,
+/// such as after a push of another ticket, the job makes no folder and answers `moved`. It does
+/// the same when that run has no end and no failed job yet, or when the tip has no run yet.
 pub(super) fn env_fix(config: &Config, call: &Map<String, Value>) -> Res<Value> {
     let why = "the job env-fix";
     let Some(clone) = clone_of(call) else {
@@ -3011,6 +3201,40 @@ pub(super) fn env_fix(config: &Config, call: &Map<String, Value>) -> Res<Value> 
     .text()?;
     let folder = fix_folder(&name);
     remove_merge(&clone, &folder);
+    let gh = GitHub::new(config, why, None)?;
+    let run = gh.last_run(Some(&tip), &workflow)?;
+    let state = forge::run_state(run.as_ref());
+    // With a green run at the tip, a turn has nothing to fix.
+    if let Some(run) = run.as_ref().filter(|_| state == "green") {
+        return Ok(json!({
+            "ok": true,
+            "moved": true,
+            "detail": format!(
+                "the run {} at the tip {} of {branch} is green, so nothing is left to fix there",
+                py_opt(run.get("id")),
+                short(&tip)
+            ),
+        }));
+    }
+    let keep = (config.number("log_tail_kb", 64.0)? * 1024.0).trunc() as usize;
+    let (log, log_detail, failed) = jobs::ci_log_text(&gh, config, &tip, &workflow, keep, None)?;
+    // A run with no end yet and no failed job says nothing to fix, and neither does a tip whose
+    // run GitHub does not list yet. The step that waits for the deploy waits for the run.
+    if failed == 0 && matches!(state.as_str(), "running" | "none") {
+        let at = format!("the tip {} of {branch}", short(&tip));
+        let found = match &run {
+            Some(run) => format!(
+                "the run {} at {at} still runs with no failed job",
+                py_opt(run.get("id"))
+            ),
+            None => format!("{at} has no run of {workflow} yet"),
+        };
+        return Ok(json!({
+            "ok": true,
+            "moved": true,
+            "detail": format!("{found}, so there is nothing to fix now"),
+        }));
+    }
     std::fs::create_dir_all(clone.join(".vision").join("fix"))
         .map_err(|e| Error::Unexpected(format!("OSError: {e}")))?;
     Git::new(
@@ -3032,9 +3256,6 @@ pub(super) fn env_fix(config: &Config, call: &Map<String, Value>) -> Res<Value> 
     };
     let (linked, skipped) = link_ignored(&clone, &work, &links);
 
-    let gh = GitHub::new(config, why, None)?;
-    let run = gh.last_run(Some(&tip), &workflow)?;
-    let state = forge::run_state(run.as_ref());
     let run_line = match &run {
         Some(run) => format!(
             "{} ({state}, attempt {}): {}",
@@ -3044,8 +3265,6 @@ pub(super) fn env_fix(config: &Config, call: &Map<String, Value>) -> Res<Value> 
         ),
         None => format!("none: no run of {workflow} at this tip"),
     };
-    let keep = (config.number("log_tail_kb", 64.0)? * 1024.0).trunc() as usize;
-    let (log, log_detail) = jobs::ci_log_text(&gh, config, &tip, &workflow, keep, None)?;
 
     let files = match (head.is_empty(), ticket_files(config, &clone, &head)) {
         (false, Some(files)) if !files.is_empty() => files
@@ -3775,7 +3994,7 @@ fn ci_log_read(config: &Config, call: &Map<String, Value>) -> Res<Value> {
     let workflow = config.text_need("ci_workflow", "ci.log")?;
     let gh = GitHub::new(config, "ci.log", None)?;
     let keep = (config.number("log_tail_kb", 64.0)? * 1024.0).trunc() as usize;
-    let (content, detail) = jobs::ci_log_text(&gh, config, &head, &workflow, keep, run_id)?;
+    let (content, detail, _) = jobs::ci_log_text(&gh, config, &head, &workflow, keep, run_id)?;
     let name = match run_id.filter(|r| *r != 0) {
         Some(run) => format!("ci-log-{run}.txt"),
         None => format!("ci-log-{}.txt", short(&head)),

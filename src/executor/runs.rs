@@ -103,6 +103,10 @@ pub struct RunOutcome {
     pub job: String,
     pub head: String,
     pub ok: bool,
+    /// The job passed and said that the work of its step is gone, so a step with `moved` sends
+    /// the ticket on with no turn (section 11.1).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moved: bool,
     #[serde(default)]
     pub failure: Option<String>,
     #[serde(default)]
@@ -566,6 +570,7 @@ fn store(ctx: &Ctx, ledger: &Ledger, record: &RunRecord, answer: RunAnswer) -> R
         job: record.job.clone(),
         head: record.call.head.clone(),
         ok: result.ok && result.failure.is_none(),
+        moved: result.moved,
         failure: result.failure.clone(),
         detail: result.detail.clone(),
         documents: result.documents.clone(),
@@ -703,6 +708,7 @@ mod tests {
             job: "proof".into(),
             head: "abc".into(),
             ok: false,
+            moved: false,
             failure: None,
             detail: "1 test fails".into(),
             documents: Vec::new(),

@@ -230,7 +230,7 @@ fn a_replay_compares_the_judge_with_the_person_against_a_second_memory() {
     assert!(report.seconds > 0.0);
     assert_eq!(report.reason.as_deref(), Some("result"));
     assert!(!report.timed_out);
-    assert_eq!(report.model, "claude-opus-5-5");
+    assert_eq!(report.model, "claude-opus-5-6");
     assert_eq!(report.effort, Effort::Low);
     assert!(report.turn.contains("-eval-replay-"), "{}", report.turn);
 

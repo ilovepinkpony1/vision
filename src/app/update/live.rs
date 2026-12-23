@@ -429,6 +429,7 @@ fn retry_card(app: &mut App) {
         held: data.facts.held,
         act: data.facts.act,
         check: data.facts.check.clone(),
+        retry_to: data.facts.retry_to.clone(),
         explained: reason.as_ref().and(data.facts.explained.clone()),
         reason,
         run: Run::Idle,

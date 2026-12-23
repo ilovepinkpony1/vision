@@ -38,7 +38,7 @@ pub enum Reason {
     Result,
     /// The session failed: no result, an error result, or `claude` could not start.
     Error,
-    /// The time limit of the kind killed it.
+    /// The time limit of the kind killed it, or its session waited too long for an approval.
     Timeout,
     /// The tools, the permission mode, or the MCP servers differed from the contract.
     Contract,

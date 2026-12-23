@@ -20,6 +20,7 @@ mod collect;
 mod control;
 mod inbox;
 mod launch;
+mod owner;
 pub mod pane;
 mod plugins;
 mod roles;
@@ -41,7 +42,7 @@ use crate::tick::{Pass, TurnStart};
 
 pub use codex::ran_on_codex;
 pub use collect::{
-    collect, outcome, session_started, Collected, TurnOutcome, TurnStatus, CONTINUE,
+    collect, login_problem, outcome, session_started, Collected, TurnOutcome, TurnStatus, CONTINUE,
 };
 pub use control::{
     kill_all, kill_turn, running_turn_of, running_turns, tell, tell_from_person, RunningTurn, Told,

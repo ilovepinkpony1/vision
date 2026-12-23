@@ -214,6 +214,13 @@ pub fn replay_start(
             .collect(),
         asking: Value::Null,
         documents: Vec::new(),
+        past: judge::past_answers(
+            ledger,
+            &questions
+                .iter()
+                .map(|q| q.row.id.clone())
+                .collect::<Vec<_>>(),
+        )?,
         memory: copy.clone(),
         wiki: None,
     };
@@ -294,7 +301,7 @@ pub fn replay_end(
         let entry = entries.get(&q.row.id);
         let ruling = rules::rule(&q.card, entry, &config.judge, &active);
         let person = q.answer.clone().unwrap_or_default();
-        let judge_reply = entry.and_then(|e| e.reply(&q.card));
+        let judge_reply = ruling.reply(entry, &q.card);
         let agree = match (&judge_reply, ruling.outcome) {
             (Some(reply), Outcome::Answer | Outcome::Propose) => {
                 reply.same(&person.reply(), &q.card)

@@ -53,28 +53,28 @@ fn line(agent: &str, model: &str, effort: &str, reason: &str) -> ModelLine {
 pub fn model_lines() -> Vec<ModelLine> {
     let mut builder = line(
         "builder",
-        "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
         "high",
         "It writes the code and uses the most tokens.",
     );
     builder.pinned = true;
     builder.since = Some("2026-11-02T10:00:00Z".into());
-    builder.default_model = "claude-opus-5-5".into();
+    builder.default_model = "claude-opus-5-6".into();
     builder.default_effort = "xhigh".into();
     builder.evidence = vec![
         Evidence {
-            model: "claude-opus-5-5".into(),
+            model: "claude-opus-5-6".into(),
             turns: 24,
             cost_per_turn: 0.84,
         },
         Evidence {
-            model: "claude-sonnet-5-5".into(),
+            model: "claude-sonnet-5-6".into(),
             turns: 21,
             cost_per_turn: 0.41,
         },
     ];
-    builder.recommendation = "claude-sonnet-5-5: $0.41 for each turn, first try 81% against the best 83%. Run `vision model set builder claude-sonnet-5-5` to use it".into();
-    builder.recommended = Some("claude-sonnet-5-5".into());
+    builder.recommendation = "claude-sonnet-5-6: $0.41 for each turn, first try 81% against the best 83%. Run `vision model set builder claude-sonnet-5-6` to use it".into();
+    builder.recommended = Some("claude-sonnet-5-6".into());
     let mut scout = line(
         "scout",
         "claude-fable-5-2",
@@ -91,19 +91,19 @@ pub fn model_lines() -> Vec<ModelLine> {
         builder,
         line(
             "reviewer",
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             "max",
             "The review is the last gate before a person reads the code.",
         ),
         line(
             "tester",
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             "high",
             "A false pass sends a bug to a person.",
         ),
         line(
             "shepherd",
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             "high",
             "It gives verdicts on review comments and fixes the valid ones.",
         ),
@@ -326,7 +326,7 @@ fn models_and_stats_show_the_agents_of_the_adapter() {
     design.adapter = true;
     design.pinned = true;
     design.since = Some("2026-11-03T09:00:00Z".into());
-    design.default_model = "claude-sonnet-5-5".into();
+    design.default_model = "claude-sonnet-5-6".into();
     design.default_effort = "high".into();
     lines.push(codex);
     lines.push(design);
@@ -379,7 +379,7 @@ fn the_arrows_change_the_model_and_e_the_effort_with_a_mark() {
     assert_eq!(
         app.models.edits.get("scout"),
         Some(&Edit {
-            model: "claude-opus-5-5".into(),
+            model: "claude-opus-5-6".into(),
             effort: "high".into()
         })
     );
@@ -428,7 +428,7 @@ fn enter_pins_the_values_that_show() {
             "model".to_string(),
             "set".into(),
             "scout".into(),
-            "claude-opus-5-5".into(),
+            "claude-opus-5-6".into(),
             "--effort".into(),
             "xhigh".into()
         ]]
@@ -436,7 +436,7 @@ fn enter_pins_the_values_that_show() {
     assert!(app.models.edits.is_empty());
     assert_eq!(
         notice(&app),
-        "scout uses claude-opus-5-5 xhigh from its next turn."
+        "scout uses claude-opus-5-6 xhigh from its next turn."
     );
     assert!(
         done.other.contains(&Effect::LoadModels),
@@ -470,7 +470,7 @@ fn u_goes_back_to_the_default_of_a_pinned_agent() {
     assert_eq!(done.actions, [["model", "reset", "builder"]]);
     assert_eq!(
         notice(&app),
-        "builder uses the default again from its next turn: claude-opus-5-5 xhigh."
+        "builder uses the default again from its next turn: claude-opus-5-6 xhigh."
     );
 
     // An agent on its default needs no reset.

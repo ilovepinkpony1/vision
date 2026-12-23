@@ -48,6 +48,9 @@ pub fn command(ctx: &Ctx, herdr_only: bool) -> Result<()> {
     }
     let session = prepare(ctx)?;
     let home = (session.workdir != ctx.paths.home()).then(|| ctx.paths.home());
+    if let Some(home) = home {
+        super::trust::trust_home(home);
+    }
     let start = start_line(&config.discuss.command, home, &session.message);
     discuss::launch(
         config,

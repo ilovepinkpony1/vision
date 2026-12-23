@@ -5,10 +5,10 @@
 
    In progress 2    To take 2    Ready to merge 0
  ╭───────╭─ DEMO-12 · the write tracker.describe waits for your approval ───────────────────────────╮───────╮
- │ ▸ DEMO│                                                                                          │   38m │
+ │ ▸ DEMO│                                                                                          │       │
  │      │  Replaces the description of the ticket in the tracker.                                  │       │
  │       │  Vision wants to run tracker.describe for DEMO-12 at the commit 1a2b3c4d5e6f.            │       │
- │   DEMO│  The diff touches db/migrate/0042_orders.sql, which the approved plan does not name, so  │2h 10m │
+ │   DEMO│  The diff touches db/migrate/0042_orders.sql, which the approved plan does not name, so  │       │
  │     │  it waits for your approval.                                                             │       │
  ╰───────│                                                                                          │───────╯
          │  What it sends                                                                           │
@@ -28,5 +28,5 @@
   THIS WEEK   $23.84 spent    2 tickets finished    11 of 14 questions answered without you
 
 
- ↑↓ move   enter open or start   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
+ ↑↓ move   enter open   x remove   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
 

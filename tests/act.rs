@@ -511,6 +511,217 @@ kind = "end"
     );
 }
 
+/// A private adapter with two loops through the act step `open-pr`, as a review loop and a QA
+/// fix that goes through the review again. `look` watches the draft flag of the pull request:
+/// a draft goes to the act step `fix`, and a pull request that is ready goes back to `open-pr`
+/// at once. `open-pr` has `cap = 2` and starts the count of its cap again after `fix`, and `fix`
+/// has `cap = 2`.
+fn restart_adapter(world: &World) {
+    world.write_adapter(|text| {
+        let scripts = text
+            .lines()
+            .find(|l| l.starts_with("scripts = "))
+            .unwrap()
+            .to_string();
+        format!(
+            r#"name = "demo"
+base = "origin/main"
+{scripts}
+
+[[step]]
+id = "push"
+kind = "act"
+run = ["git.push"]
+next = "open-pr"
+
+[[step]]
+id = "open-pr"
+kind = "act"
+run = [{{ verb = "pr.open", args = {{ text = "{{doc:pr.md}}" }} }}]
+cap = 2
+cap_restart = ["fix"]
+next = "look"
+
+[[step]]
+id = "look"
+kind = "wait"
+watch = "pr.draft"
+on = {{ "true" = "fix", "false" = "open-pr" }}
+every = 1
+
+[[step]]
+id = "fix"
+kind = "act"
+run = ["git.push"]
+cap = 2
+next = "open-pr"
+
+[[step]]
+id = "done"
+kind = "end"
+{VERBS}"#
+        )
+    });
+}
+
+#[test]
+fn an_entry_from_a_step_of_cap_restart_starts_the_count_of_the_cap_again() {
+    let world = World::new();
+    restart_adapter(&world);
+    take_with_change(&world);
+    // The draft sends the ticket to fix, and fix sends it back to open-pr: the second entry
+    // into open-pr is the first one of a new count.
+    world.tick_until("the entry from fix", LONG, |w| {
+        w.counts()["entries"]["open-pr"] == 2
+    });
+    assert_eq!(world.step().as_deref(), Some("open-pr"));
+    assert_eq!(world.counts()["cap_start"]["open-pr"], 2);
+    assert!(
+        world.log_text().contains(
+            "moved from fix to open-pr (next, entry 2, the count of its cap starts again)"
+        ),
+        "{}",
+        world.log_text()
+    );
+
+    // A ready pull request loops back to open-pr at once. These entries count on from the
+    // entry from fix: entry 3 is the second of the new count, and entry 4 the third.
+    world.world_cmd(&["ready", world.root(), "1"]);
+    world.tick_until("the cap of open-pr", LONG, |w| has_flag(w, "needs-you"));
+    assert_eq!(world.step().as_deref(), Some("open-pr"));
+    assert_eq!(
+        world.counts()["entries"]["open-pr"],
+        4,
+        "the entries count each entry"
+    );
+    let reason = world.reason("needs-you");
+    assert!(
+        reason.contains(
+            "the step open-pr reached its cap 2 = 2: this is entry 3 since the count started again at entry 2, and entry 4 in all"
+        ),
+        "{reason}"
+    );
+}
+
+#[test]
+fn the_cap_of_the_step_of_cap_restart_still_stops_the_loop_through_it() {
+    let world = World::new();
+    restart_adapter(&world);
+    take_with_change(&world);
+    // The draft stays: each later entry into open-pr comes from fix and starts the count
+    // again, so the third entry stays under the cap of open-pr. The cap of fix stops the loop
+    // at its third entry.
+    world.tick_until("the cap of fix", LONG, |w| has_flag(w, "needs-you"));
+    let reason = world.reason("needs-you");
+    assert!(
+        reason.contains("the step fix reached its cap 2 = 2: this is entry 3"),
+        "{reason}"
+    );
+    assert_eq!(world.step().as_deref(), Some("fix"));
+    assert_eq!(world.counts()["entries"]["open-pr"], 3);
+    assert_eq!(world.counts()["cap_start"]["open-pr"], 3);
+}
+
+/// A private adapter with the deploy of an env, its repair, and its QA. The status of the issue
+/// stands in for the CI of the env: `Red` goes over the step `rerun`, which has no cap, to
+/// `fix`, and `Green` goes to `qa`, whose next is a new deploy. `fix` has `cap = 2` and starts
+/// the count of its cap again after `qa`.
+fn repair_adapter(world: &World) {
+    world.write_adapter(|text| {
+        let scripts = text
+            .lines()
+            .find(|l| l.starts_with("scripts = "))
+            .unwrap()
+            .to_string();
+        format!(
+            r#"name = "demo"
+base = "origin/main"
+{scripts}
+
+[[step]]
+id = "deploy"
+kind = "act"
+run = ["git.push"]
+next = "deployed"
+
+[[step]]
+id = "deployed"
+kind = "wait"
+watch = "tracker_status"
+on = {{ Red = "rerun", Green = "qa", Done = "done" }}
+wait = ["To Do"]
+every = 1
+
+[[step]]
+id = "rerun"
+kind = "wait"
+watch = "tracker_status"
+on = {{ Red = "fix", Green = "deployed" }}
+every = 1
+
+[[step]]
+id = "fix"
+kind = "act"
+run = ["git.push"]
+cap = 2
+cap_restart = ["qa"]
+next = "deployed"
+
+[[step]]
+id = "qa"
+kind = "act"
+run = ["git.push"]
+cap = 6
+next = "deploy"
+
+[[step]]
+id = "done"
+kind = "end"
+{VERBS}"#
+        )
+    });
+}
+
+#[test]
+fn a_step_of_cap_restart_on_the_way_starts_the_count_of_the_cap_again() {
+    let world = World::new();
+    repair_adapter(&world);
+    take_with_change(&world);
+    world.world_cmd(&["status", world.root(), KEY, "Red"]);
+    let entries = |w: &World, step: &str| w.counts()["entries"][step].as_u64().unwrap_or(0);
+    // Two red runs of the first deploy use the whole cap.
+    world.tick_until("the second repair", LONG, |w| entries(w, "fix") == 2);
+    assert!(world.counts()["cap_start"].is_null(), "no QA pass yet");
+
+    // The repair holds, the QA passes, and the next deploy is red. The step before the repair is
+    // `rerun` again, but `qa` came since the last repair: entry 3 is the first of a new count.
+    world.world_cmd(&["status", world.root(), KEY, "Green"]);
+    world.tick_until("the QA pass", LONG, |w| entries(w, "qa") == 1);
+    world.world_cmd(&["status", world.root(), KEY, "Red"]);
+    world.tick_until("the repair of the next deploy", LONG, |w| {
+        entries(w, "fix") == 3
+    });
+    assert_eq!(world.counts()["cap_start"]["fix"], 3);
+    assert!(
+        world.log_text().contains(
+            "moved from rerun to fix (on Red, entry 3, the count of its cap starts again)"
+        ),
+        "{}",
+        world.log_text()
+    );
+
+    // The run stays red: the cap still stops the loop on one deploy after two entries.
+    world.tick_until("the cap of fix", LONG, |w| has_flag(w, "needs-you"));
+    let reason = world.reason("needs-you");
+    assert!(
+        reason.contains(
+            "the step fix reached its cap 2 = 2: this is entry 3 since the count started again at entry 3, and entry 5 in all"
+        ),
+        "{reason}"
+    );
+    assert_eq!(entries(&world, "qa"), 1);
+}
+
 #[test]
 fn a_when_that_does_not_hold_skips_an_act_step_to_its_next() {
     let world = World::with_clones(2);

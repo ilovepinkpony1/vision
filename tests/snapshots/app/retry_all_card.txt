@@ -5,13 +5,13 @@
 
    In progress 3    To take 1    Ready to merge 0
  ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────╮
- │ ▸ DEMO-12     ╭─ Retry 2 tickets ────────────────────────────────────────────────────────╮ $1.03     38m │
+ │ ▸ DEMO-12     ╭─ Retry 2 tickets ────────────────────────────────────────────────────────╮               │
  │              │                                                                          │he job proof…  │
  │               │  Retry the 2 tickets that stopped for the same reason?                   │               │
- │   DEMO-7      │                                                                          │ $1.03     38m │
+ │   DEMO-7      │                                                                          │               │
  │              │  Before the step build, the job proof failed: http://ci.internal does    │he job proof…  │
  │               │  not answer. Turn on the work VPN, then retry.                           │               │
- │   DEMO-15     │                                                                          │ $1.03     38m │
+ │   DEMO-15     │                                                                          │               │
  │              │    DEMO-12  regression  Export the report of the month as a CSV file     │ did not hol…  │
  ╰───────────────│    DEMO-7   regression  Show the totals under the table of orders        │───────────────╯
                  │                                                                          │
@@ -28,5 +28,5 @@
   THIS WEEK   $23.84 spent    2 tickets finished    11 of 14 questions answered without you
 
 
- ↑↓ move   enter open or start   R retry all 2   tab tabs   n needs   m models   s stats   p pause   q quit
+ ↑↓ move   enter open   R retry all 2   x remove   tab tabs   n needs   m models   s stats   p pause   q quit
 

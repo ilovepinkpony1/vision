@@ -108,7 +108,7 @@ fn add_turn(
             kind: "worker",
             session: &format!("session-{id}"),
             resumes: None,
-            model: "claude-opus-5-5",
+            model: "claude-opus-5-6",
             effort: "xhigh",
             started,
             role_hash: "role",
@@ -240,7 +240,7 @@ fn rebuild_writes_one_entry_for_each_turn_of_a_ticket_and_masks_each_secret() {
     let text = entry_text(&home, "DEMO-12", &build);
     assert!(!text.contains(SECRET_VALUE), "the secret is masked: {text}");
     assert!(text.contains("[secret DEMO_TOKEN]"), "{text}");
-    assert!(text.starts_with(&format!("---\nid: {build}\nticket: DEMO-12\nstep: build\nagent: builder\nmodel: claude-opus-5-5\n")), "{text}");
+    assert!(text.starts_with(&format!("---\nid: {build}\nticket: DEMO-12\nstep: build\nagent: builder\nmodel: claude-opus-5-6\n")), "{text}");
     assert!(text.contains("\noutcome: result\n"), "{text}");
     assert!(text.contains("\nfiles: [/clone/calc.py]\n"), "{text}");
     assert!(text.contains("\ncost: 0.5000\n"), "{text}");

@@ -3,13 +3,17 @@
 //! For each turn row with the status `running`, the collector reads `turn.json` and the
 //! stream. When the turn ended, it writes the row (status, reason, times, session id, cost,
 //! the four usage numbers, the refused tool calls, and both limit readings with their reset
-//! times), writes `result.json`, and adds an event. A turn whose supervisor is dead while
-//! `turn.json` still says it runs, also when read again after the test of the lock, gets the
-//! reason `crash`.
+//! times), writes `result.json`, and adds an event. Claude Code gives the cost of the whole
+//! session, so the cost of a turn that resumes one is the total minus the total before it.
+//!
+//! A turn whose supervisor is dead while `turn.json` still says it runs, also when read again
+//! after the test of the lock, gets the reason `crash`.
 //!
 //! A turn that ended with no valid result object, with an error, or with a crash gets one
 //! automatic resume of its session with the message `continue` (section 7.6). When that turn
-//! fails too, its status is `failed`, so that the pipeline can set the flag "needs you".
+//! fails too, its status is `failed`, so that the pipeline can set the flag "needs you". A turn
+//! that failed on the Claude login gets no such resume: the login stops of section 11.10 start
+//! its step again when a Claude turn works again.
 
 use std::path::Path;
 
@@ -36,6 +40,22 @@ pub const CONTINUE: &str = "continue";
 /// Seconds that a supervisor may take to start before a turn with no live supervisor counts
 /// as crashed.
 pub const START_GRACE_SECS: i64 = 30;
+
+/// The texts that say that a turn failed on the Claude login: the API error of a turn in a pane,
+/// the error result of a headless session, the request of Claude Code to log in, and the setup
+/// screen in a pane ([`crate::turn::pane::LOGGED_OUT`]).
+const LOGIN_TEXTS: [&str; 4] = [
+    "`authentication_failed`",
+    "Failed to authenticate",
+    "Please run /login",
+    "Claude Code is logged out",
+];
+
+/// True when the detail of a turn, or the reason of a flag that holds it, says that the turn
+/// failed on the Claude login (section 11.10).
+pub fn login_problem(detail: &str) -> bool {
+    LOGIN_TEXTS.iter().any(|text| detail.contains(text))
+}
 
 /// The status of a turn row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -194,6 +214,17 @@ fn collect_one(
     let valid = reason == Reason::Result && problems.is_empty();
     let session = summary.session_id.clone().or(ended.session.clone());
     let result = summary.result.clone().unwrap_or_default();
+    // Codex gives the tokens of the turn, so its cost is the cost of the turn alone.
+    let on_codex = launch_file
+        .as_ref()
+        .is_some_and(|file| file.plan.runner == crate::config::Runner::Codex);
+    let session_cost_usd = result.cost_usd.filter(|_| !on_codex);
+    let cost_usd = match (session_cost_usd, &row.resumes) {
+        (Some(total), Some(resumed)) => {
+            Some(added_cost(total, ledger.session_cost(resumed, &row.id)?))
+        }
+        _ => result.cost_usd,
+    };
     let end = TurnEnd {
         status: if valid {
             TurnStatus::Done.as_str().into()
@@ -203,7 +234,8 @@ fn collect_one(
         reason: reason.as_str().into(),
         ended: ended.ended.clone().unwrap_or_else(|| time::rfc3339(now)),
         session: session.clone(),
-        cost_usd: result.cost_usd,
+        cost_usd,
+        session_cost_usd,
         input: result.usage.input,
         cache_creation: result.usage.cache_creation,
         cache_read: result.usage.cache_read,
@@ -231,8 +263,13 @@ fn collect_one(
     let mut retry = None;
     let mut retry_error = None;
     if !valid {
-        if let Some(why_not) = no_retry(reason, &summary, launch_file.as_ref(), session.as_deref())
-        {
+        if let Some(why_not) = no_retry(
+            reason,
+            ended.detail.as_deref(),
+            &summary,
+            launch_file.as_ref(),
+            session.as_deref(),
+        ) {
             retry_error = Some(why_not);
         } else if let (Some(file), Some(session)) = (&launch_file, &session) {
             let mut request = file.request.clone();
@@ -256,7 +293,7 @@ fn collect_one(
             .external_id(&format!("turn-ended:{}", row.id))
             .detail(json!({
                 "turn": row.id, "status": status, "reason": reason,
-                "cost_usd": result.cost_usd,
+                "cost_usd": cost_usd,
                 "result_kind": object.as_ref().and_then(|o| o.get("kind")).cloned(),
                 "problems": problems, "detail": detail, "retry": retry, "no_retry": retry_error,
             })),
@@ -278,9 +315,20 @@ fn collect_one(
     }))
 }
 
-/// Why a failed turn gets no automatic resume, or `None` when it gets one.
+/// What a turn added to the cost of its session: `total` at its end, minus the total `before` it.
+/// A total that is less than before started again from 0, so it counts whole.
+fn added_cost(total: f64, before: Option<f64>) -> f64 {
+    match before {
+        Some(before) if before <= total => total - before,
+        _ => total,
+    }
+}
+
+/// Why a failed turn gets no automatic resume, or `None` when it gets one. `detail` is what went
+/// wrong, from `turn.json`.
 fn no_retry(
     reason: Reason,
+    detail: Option<&str>,
     summary: &Summary,
     launch_file: Option<&LaunchFile>,
     session: Option<&str>,
@@ -311,6 +359,14 @@ fn no_retry(
                 "a turn that ended with the reason {reason} is not resumed by itself"
             ));
         }
+    }
+    // A resume a few seconds later fails on the login the same way. The tick starts the step
+    // again when a Claude turn works again (section 11.10).
+    if detail.is_some_and(login_problem) {
+        return Some(
+            "the turn failed on the Claude login, so it is not resumed at once: the step starts again when a Claude turn works again"
+                .into(),
+        );
     }
     if summary
         .result
@@ -505,6 +561,29 @@ mod tests {
         assert_eq!(got.reason, Some(Reason::Crash));
         let on_disk = TurnState::read(&turn.status).unwrap().unwrap();
         assert_eq!(on_disk.reason, Some(Reason::Crash));
+    }
+
+    /// The texts of the login stops that the log of Vision shows, and texts of other stops.
+    #[test]
+    fn a_login_problem_is_known_by_its_text() {
+        for detail in [
+            "Claude stopped with the API error `authentication_failed`: Please run /login · API Error: 401 OAuth access token has expired. Re-authenticate to continue.",
+            "the session ended with the error result `success`: Failed to authenticate. API Error: 401 OAuth access token has expired. Re-authenticate to continue.",
+            "the session ended with the error result `success`: Invalid API key · Please run /login",
+            crate::turn::pane::LOGGED_OUT,
+        ] {
+            assert!(login_problem(detail), "{detail}");
+        }
+        for detail in [
+            "Claude hit a usage limit: You've hit your 5-hour limit · resets 6:30pm",
+            "Claude stopped with the API error `invalid_request`",
+            "the session gave no result object",
+            "the supervisor stopped before it wrote the end",
+            "Claude waited 30 minutes for your approval in its pane",
+            "the job tqa-local did not pass: the app does not answer (status 401)",
+        ] {
+            assert!(!login_problem(detail), "{detail}");
+        }
     }
 
     #[test]

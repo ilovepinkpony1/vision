@@ -33,6 +33,8 @@ pub const TEXT: usize = 86;
 /// The hint of `C` on each card of a thing of a ticket: the own Claude Code session of the
 /// person about the ticket, in a new tab of Herdr.app.
 pub const DISCUSS: (&str, &str) = ("C", "discuss with Claude");
+/// The key of the page of the questions, on each page of the question form.
+pub const PAGE: (&str, &str) = ("B", "in the browser");
 /// The label of the button `U`: the own Claude Code session of the person about each ticket that
 /// waits, to unblock them.
 const UNBLOCK_LABEL: &str = "unblock all";
@@ -188,6 +190,7 @@ fn parts(app: &App, card: &NeedsCard) -> Parts {
         NeedItem::Paused(flag) => other_cards::paused(app, card, flag),
         NeedItem::Proposal(proposal) => other_cards::proposal(app, card, proposal),
         NeedItem::Notice(notice) => other_cards::notice(app, card, notice),
+        NeedItem::Taken(taken) => other_cards::taken(app, card, taken),
     };
     let place = if card.len() > 1 {
         format!("{} of {} · ", card.at + 1, card.len())

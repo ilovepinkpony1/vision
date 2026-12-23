@@ -1030,7 +1030,9 @@ fn pr_base(config: &Config, call: &Map<String, Value>, why: &str) -> Res<String>
 /// idle move of a wait step). The base branch is the one that the pull request
 /// merges into (see [`pr_base`]). The job fetches it from the forge (see [`base_target`]), then
 /// runs `git merge` with no commit. The merge waits in the clone with its conflicts, and Merger
-/// resolves them and commits the merge. The job never commits and never pushes, and git runs no
+/// resolves them and commits the merge. With `args.commit`, the job commits a merge with no
+/// conflict and no file that both sides changed, and its answer says `moved`: no work is left
+/// for Merger. The job never pushes, and git runs no
 /// hook of the project. A merge that waits from an earlier run goes first. The job refuses a
 /// clone with other changes that no commit holds, and a branch that holds the tip of the base
 /// already.
@@ -1041,6 +1043,15 @@ fn base_merge(config: &Config, call: &Map<String, Value>) -> Res<Value> {
         _ => return fail(format!("{why} needs the clone of the ticket")),
     };
     let key = check_key(call.get("key"), "the ticket key")?;
+    let commit = match call.get("args").and_then(|a| a.get("commit")) {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(commit)) => *commit,
+        Some(other) => {
+            return fail(format!(
+                "{why}: args.commit must be true or false, not {other}"
+            ))
+        }
+    };
     let base = pr_base(config, call, why)?;
     if super::act::bad_ref(&base) {
         return fail(format!(
@@ -1107,7 +1118,7 @@ fn base_merge(config: &Config, call: &Map<String, Value>) -> Res<Value> {
         ));
     }
     let message = format!("Merge {base} ({}) into {branch}", short(&tip));
-    // The merge records no identity, because Merger commits it. git asks for one all the same.
+    // A merge that Merger commits records no identity. git asks for one all the same.
     let mut identity = super::act::identity_settings(call);
     if identity.is_empty() {
         identity = vec![
@@ -1137,6 +1148,42 @@ fn base_merge(config: &Config, call: &Map<String, Value>) -> Res<Value> {
     let files = super::act::names(
         &Git::new(&["diff", "--name-only", "--diff-filter=U"], Some(&clone)).text()?,
     );
+    let both = if commit && files.is_empty() {
+        changed_on_both_sides(&clone, &head, &tip)?
+    } else {
+        Vec::new()
+    };
+    if commit && files.is_empty() && both.is_empty() {
+        let mut settings = identity;
+        settings.push("commit.gpgsign=false".into());
+        Git::new(
+            &["commit", "--quiet", "--no-verify", "--no-edit"],
+            Some(&clone),
+        )
+        .config(&settings)
+        .run()?;
+        let merge = Git::new(&["rev-parse", "--verify", "HEAD^{commit}"], Some(&clone)).text()?;
+        let content = format!(
+            "# The merge of {base} into the branch of {key}\n\n\
+             The branch of {key} lacked work of its base branch. git merged each file with no conflict, and no file changed on both sides. Vision committed the merge as `{merge}`, in the clone. No agent read the merged code.\n\n\
+             - Base branch: `{base}`\n\
+             - Tip of the base branch: `{tip}`\n\
+             - Branch of the ticket: `{branch}`\n\
+             - Head of the ticket before the merge: `{head}`\n\
+             - Merge message: `{message}`\n\n\
+             The merge is done: do not start it again. If a check of Vision failed on it, fix the cause in a new commit after the merge commit. Do not rebase, reset, or push.\n"
+        );
+        return Ok(json!({
+            "ok": true,
+            "moved": true,
+            "detail": format!(
+                "the merge of {base} at {} had no conflict and no file that both sides changed, so the job committed it as {}",
+                short(&tip),
+                short(&merge)
+            ),
+            "documents": [{"name": BASE_MERGE_DOC, "content": content}],
+        }));
+    }
     let list = if files.is_empty() {
         "None: git merged each file. Make sure that the merged code still works with the change of the ticket, then commit the merge.".to_string()
     } else {
@@ -1145,6 +1192,15 @@ fn base_merge(config: &Config, call: &Map<String, Value>) -> Res<Value> {
             .map(|f| format!("- `{f}`"))
             .collect::<Vec<_>>()
             .join("\n")
+    };
+    let shared = if both.is_empty() {
+        String::new()
+    } else {
+        let rows: Vec<String> = both.iter().map(|f| format!("- `{f}`")).collect();
+        format!(
+            "## Files that both sides changed\n\n{}\n\n",
+            rows.join("\n")
+        )
     };
     let why_merge = if files.is_empty() {
         format!("The branch of {key} lacks work of its base branch, and git merged each file with no conflict.")
@@ -1159,32 +1215,58 @@ fn base_merge(config: &Config, call: &Map<String, Value>) -> Res<Value> {
          - Branch of the ticket: `{branch}`\n\
          - Head of the ticket before the merge: `{head}`\n\
          - Merge message: `{message}`\n\n\
-         ## Files with a conflict\n\n{list}\n\n\
+         ## Files with a conflict\n\n{list}\n\n{shared}\
          Resolve each conflict in the clone. Then stage the files and commit the merge with `git commit --no-edit`, which keeps the merge message above. Do not abort the merge, rebase, reset, or push: after the turn, Vision runs the precheck and pushes the branch.\n\n\
          ## What git merge said\n\n```text\n{said}\n```\n"
     );
-    let detail = if files.is_empty() {
-        format!(
-            "the merge of {base} at {} waits in the clone with no conflict",
-            short(&tip)
-        )
-    } else {
+    let first = |files: &[String]| {
         let shown: Vec<&str> = files.iter().take(5).map(String::as_str).collect();
         let more = files.len().saturating_sub(shown.len());
         let mut names = shown.join(", ");
         if more > 0 {
             names.push_str(&format!(" and {more} more"));
         }
-        format!(
-            "the merge of {base} at {} waits in the clone with a conflict in {names}",
-            short(&tip)
-        )
+        names
     };
+    let state = match (files.is_empty(), both.is_empty()) {
+        (true, true) => "no conflict".to_string(),
+        (true, false) => format!("no conflict, and both sides changed {}", first(&both)),
+        (false, _) => format!("a conflict in {}", first(&files)),
+    };
+    let detail = format!(
+        "the merge of {base} at {} waits in the clone with {state}",
+        short(&tip)
+    );
     Ok(json!({
         "ok": true,
         "detail": detail,
         "documents": [{"name": BASE_MERGE_DOC, "content": content}],
     }))
+}
+
+/// The files that both sides of a merge changed since a merge base. A rename counts as its old
+/// name and its new name, so a file that one side moved and the other side edited is one of
+/// them. With more than one merge base, a file counts when it changed since any of them.
+fn changed_on_both_sides(clone: &Path, ours: &str, theirs: &str) -> Res<Vec<String>> {
+    let bases =
+        super::act::names(&Git::new(&["merge-base", "--all", ours, theirs], Some(clone)).text()?);
+    let changed = |side: &str| -> Res<BTreeSet<String>> {
+        let mut files = BTreeSet::new();
+        for base in &bases {
+            let text = Git::new(
+                &["diff", "--name-only", "--no-renames", base, side],
+                Some(clone),
+            )
+            .text()?;
+            files.extend(super::act::names(&text));
+        }
+        Ok(files)
+    };
+    let theirs = changed(theirs)?;
+    Ok(changed(ours)?
+        .into_iter()
+        .filter(|file| theirs.contains(file))
+        .collect())
 }
 
 // second-review ---------------------------------------------------------------------------------
@@ -1243,7 +1325,8 @@ fn second_review(config: &Config, call: &Map<String, Value>) -> Res<Value> {
 
 /// Each comment that waits for an answer, as comments.json: the inline threads, the reviews
 /// that ask for changes or comment with a body, and the conversation comments, one row each with
-/// its kind. A comment from before the newest approval does not wait (see
+/// its kind. A bot of `review_verdicts` gives only its newest verdict, when that verdict blocks
+/// (see [`forge::waiting_rows`]). A comment from before the newest approval does not wait (see
 /// [`forge::Approval::answers`]). The text is untrusted data.
 fn comments(config: &Config, call: &Map<String, Value>) -> Res<Value> {
     let why = "the job comments";
@@ -1254,6 +1337,7 @@ fn comments(config: &Config, call: &Map<String, Value>) -> Res<Value> {
         ));
     }
     let ignore = Ignore::new(&config.logins("ignore_logins")?)?;
+    let verdicts = forge::Verdicts::of(config)?;
     let gh = GitHub::new(config, why, None)?;
     let branch = text_of(call.get("branch"));
     let Some(pull) = gh.find_pr(pr_number(call.get("pr")), &branch)? else {
@@ -1267,13 +1351,14 @@ fn comments(config: &Config, call: &Map<String, Value>) -> Res<Value> {
         .ok_or_else(|| Error::Unexpected("KeyError: 'number'".into()))?;
     // A comment from before the newest approval does not wait, as in the review state of
     // observe: the approver saw it, so the ticket goes on.
-    let reviews = gh.reviews(number)?;
+    let reviews = forge::with_verdicts(&gh.reviews(number)?, &verdicts);
     let rows = forge::waiting_rows(
         &reviews,
         &gh.review_comments(number)?,
         &gh.issue_comments(number)?,
         &own,
         &ignore,
+        &verdicts,
     );
     let approval = forge::Approval::of(config, &pull, &reviews, &rows)?;
     let rows: Vec<Value> = rows
@@ -1323,7 +1408,7 @@ fn ci_log(config: &Config, call: &Map<String, Value>) -> Res<Value> {
         },
         None => head,
     };
-    let (content, detail) = ci_log_text(&gh, config, &head, &workflow, keep, None)?;
+    let (content, detail, _) = ci_log_text(&gh, config, &head, &workflow, keep, None)?;
     Ok(
         json!({"ok": true, "detail": detail, "documents": [{"name": "ci-log.txt", "content": content}]}),
     )
@@ -1337,7 +1422,8 @@ const JOBS_PER_PAGE: usize = 20;
 /// The pages of jobs that ci-log reads: up to 500 jobs.
 const JOBS_MAX_PAGES: usize = 25;
 
-/// The text of ci-log.txt and the detail: the end of the log of each failed job of a run.
+/// The text of ci-log.txt, the detail, and the number of failed jobs: the text holds the end of
+/// the log of each failed job of a run.
 pub fn ci_log_text(
     gh: &GitHub,
     config: &Config,
@@ -1345,7 +1431,7 @@ pub fn ci_log_text(
     workflow: &str,
     keep: usize,
     run_id: Option<i64>,
-) -> Res<(String, String)> {
+) -> Res<(String, String, usize)> {
     let run = match run_id.filter(|r| *r != 0) {
         Some(id) => {
             let run = gh.client.get(
@@ -1360,6 +1446,7 @@ pub fn ci_log_text(
         return Ok((
             format!("No run of {workflow} at {}.\n", short(head)),
             format!("no run of {workflow} at {}", short(head)),
+            0,
         ));
     };
     let id = forge::int(&run, "id")
@@ -1437,6 +1524,7 @@ pub fn ci_log_text(
             failed.len(),
             py_opt(run.get("id"))
         ),
+        failed.len(),
     ))
 }
 
@@ -1817,6 +1905,7 @@ fn app_state_folder(clone: &Path) -> PathBuf {
 pub struct AppState {
     pub pid: i64,
     pub started: String,
+    pub env: Option<String>,
     pub head: Option<String>,
     pub log: Option<String>,
 }
@@ -1853,12 +1942,57 @@ pub fn read_app_state(path: &Path) -> Option<AppState> {
     Some(AppState {
         pid,
         started,
+        env: state.get("env").and_then(Value::as_str).map(str::to_string),
         head: state
             .get("head")
             .and_then(Value::as_str)
             .map(str::to_string),
         log: state.get("log").and_then(Value::as_str).map(str::to_string),
     })
+}
+
+/// Stops each app that the job started in `clone`, for each env, before the clone goes to
+/// another ticket. A dev server of the app of the last ticket keeps running in the clone, and
+/// it writes the generated files of the clone again from the code of that ticket. An example
+/// is the manifest of the packs, which the tests of the next ticket read.
+///
+/// It stops only the process of a state file of the job, and only while that process has the
+/// start time of the file, as at a restart. An app that the person started has no state file,
+/// so it runs on. A state file whose app ended goes. Gives the process id of each app that it
+/// stopped.
+pub fn stop_apps(clone: &Path) -> Vec<i64> {
+    let folder = app_state_folder(clone);
+    let Ok(entries) = std::fs::read_dir(&folder) else {
+        return Vec::new();
+    };
+    let mut stopped = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("vision-app-") || !name.ends_with(".json") {
+            continue;
+        }
+        let path = folder.join(&name);
+        let Some(state) = read_app_state(&path) else {
+            continue;
+        };
+        // The file belongs to this clone only when its name is the name of the clone and env.
+        let Some(env) = state.env.as_deref() else {
+            continue;
+        };
+        if app_state_path(&folder, clone, env) != path {
+            continue;
+        }
+        if running_since(state.pid).as_deref() == Some(state.started.as_str()) {
+            stop_pid(state.pid, &state.started, 3.0);
+            if running_since(state.pid).as_deref() == Some(state.started.as_str()) {
+                continue;
+            }
+            stopped.push(state.pid);
+        }
+        remove_file(&path);
+    }
+    stopped.sort_unstable();
+    stopped
 }
 
 /// Writes the state file for this user only: to a new temporary name first, and then a

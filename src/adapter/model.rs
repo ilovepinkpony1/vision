@@ -217,6 +217,11 @@ pub struct Step {
     pub on: BTreeMap<String, String>,
     /// A key of `[caps]`: the step counts each entry.
     pub cap: Option<String>,
+    /// `cap_restart` of a step with a cap: if the ticket visited one of these steps since its
+    /// last visit of this step, the entry starts the count of the cap again at 1. An example is
+    /// a QA fix that goes through the review loop again, or the QA between two deploys.
+    /// Each of them has a cap of its own. Empty: the cap counts each entry of the ticket.
+    pub cap_restart: Vec<String>,
     /// `rounds` of a turn step: the turns that one visit gets for failed end facts. After that
     /// many failed turns, the ticket gets the flag needs-you. [`DEFAULT_ROUNDS`] when missing.
     pub rounds: u32,
@@ -245,7 +250,9 @@ pub struct Step {
     /// `moved` of a turn step or an act step: the step where the ticket goes when a verb of
     /// `after` or `run` failed because the branch of its push moved after its work started,
     /// such as a fix for an env whose branch got a new commit. That step starts the work again
-    /// at the new tip. `None`: such a failure sets the flag needs-you, as each other one does.
+    /// at the new tip. It is also the step where the ticket goes, with no turn, when a job of
+    /// `before` said that the work is gone, such as env-fix at a tip whose run is green.
+    /// `None`: each of the two sets the flag needs-you.
     pub moved: Option<String>,
 }
 
@@ -298,6 +305,7 @@ impl Step {
             next: self.next.clone(),
             on: BTreeMap::new(),
             cap: None,
+            cap_restart: Vec::new(),
             rounds: member.rounds,
             extra_rounds: 0,
             fail: BTreeMap::new(),
@@ -450,6 +458,9 @@ pub struct CheckStep {
     pub line: String,
     /// A line equal to this text sets the flag needs-you: the person stops the ticket.
     pub stop_line: Option<String>,
+    /// The step where a plain `vision retry KEY` moves a ticket that waits at its stop line. With
+    /// none, the retry reads the document again.
+    pub stop_retry: Option<String>,
     /// The step when no line holds. The move counts as an entry of that step.
     pub fail: String,
 }
@@ -458,7 +469,14 @@ pub struct CheckStep {
 #[derive(Clone, Debug, PartialEq)]
 pub struct JobStep {
     pub job: String,
+    /// The arguments of the job. A text can hold `{doc:NAME}`, as an argument of an end-fact
+    /// job, and a missing document gives an empty text.
     pub args: Map<String, Value>,
+    /// `fail`: the turn step where the ticket goes when the job did not pass, such as the merge
+    /// step whose agent repairs a merge that a job committed. Its turn gets the reason and the
+    /// documents of the job, and its `before` entries do not run, because the work is in the
+    /// clone. `None`: such a job sets the flag needs-you.
+    pub fail: Option<String>,
 }
 
 /// A human step: it waits for a command of the person, such as `approve-plan`.
@@ -742,6 +760,10 @@ pub struct Job {
     /// such as app-start. A step, or a member of a team, lists such a job in `requests` as
     /// `job:<name>`, and its turn can ask for it. `None`: no turn can ask for the job.
     pub about: Option<String>,
+    /// `again_on_retry`: true for a job of `before` that starts something that can stop while
+    /// the ticket waits for the person, such as a browser or an app. A retry that goes on with
+    /// a visit that stopped runs it again. Each other `before` entry of that visit stays done.
+    pub again_on_retry: bool,
     /// The keys of the table of a job that a built-in adapter knows by its name, such as the
     /// precheck of jira-github, as JSON. The call of `bin/job` gets them in `table`. Empty for
     /// each other job.
@@ -1280,7 +1302,7 @@ fn parse_agents(
                 }
             },
             None => {
-                problems.add(&at, "it needs model, such as model = \"claude-opus-5-5\"");
+                problems.add(&at, "it needs model, such as model = \"claude-opus-5-6\"");
                 String::new()
             }
         };
@@ -1311,7 +1333,7 @@ fn parse_agents(
                     None => {
                         problems.add(
                             &here,
-                            "it names the model with Claude, such as fallback = { model = \"claude-opus-5-5\", effort = \"high\" }",
+                            "it names the model with Claude, such as fallback = { model = \"claude-opus-5-6\", effort = \"high\" }",
                         );
                         None
                     }
@@ -1329,7 +1351,7 @@ fn parse_agents(
             Some(other) => {
                 problems.add(
                     &at,
-                    format!("fallback is a table, such as fallback = {{ model = \"claude-opus-5-5\", effort = \"high\" }}, not `{other}`"),
+                    format!("fallback is a table, such as fallback = {{ model = \"claude-opus-5-6\", effort = \"high\" }}, not `{other}`"),
                 );
                 None
             }
@@ -1840,6 +1862,12 @@ fn parse_jobs(
                 );
             }
         }
+        let again_on_retry = boolean(
+            fields.remove("again_on_retry"),
+            &format!("{at} again_on_retry"),
+            problems,
+        )
+        .unwrap_or(false);
         let about = string(fields.remove("about"), &format!("{at} about"), problems)
             .map(|text| text.trim().to_string());
         if about.as_deref().is_some_and(str::is_empty) {
@@ -1935,7 +1963,7 @@ fn parse_jobs(
             problems.add(
                 &at,
                 format!(
-                    "`{key}` is not a key of a job. The keys: timeout, secrets, command, doc, env, about{more}"
+                    "`{key}` is not a key of a job. The keys: timeout, secrets, command, doc, env, about, again_on_retry{more}"
                 ),
             );
         }
@@ -1949,6 +1977,7 @@ fn parse_jobs(
                 doc,
                 env,
                 about,
+                again_on_retry,
                 settings,
             },
         );
@@ -1996,6 +2025,7 @@ fn allowed_keys(kind: &str) -> &'static [&'static str] {
             "start",
             "next",
             "cap",
+            "cap_restart",
             "findings",
             "fixes",
             "on",
@@ -2008,9 +2038,28 @@ fn allowed_keys(kind: &str) -> &'static [&'static str] {
             "requests",
         ],
         "job" => &[
-            "job", "args", "expects", "before", "after", "start", "next", "cap", "when",
+            "job",
+            "args",
+            "fail",
+            "expects",
+            "before",
+            "after",
+            "start",
+            "next",
+            "cap",
+            "cap_restart",
+            "when",
         ],
-        "human" => &["action", "expects", "after", "start", "next", "cap", "when"],
+        "human" => &[
+            "action",
+            "expects",
+            "after",
+            "start",
+            "next",
+            "cap",
+            "cap_restart",
+            "when",
+        ],
         "wait" => &[
             "start",
             "watch",
@@ -2020,20 +2069,31 @@ fn allowed_keys(kind: &str) -> &'static [&'static str] {
             "limit",
             "at_limit",
             "cap",
+            "cap_restart",
             "from",
             "interrupt",
             "idle",
             "conflict",
         ],
-        "ask" => &["docs", "on", "cap", "when"],
-        "check" => &["doc", "line", "stop_line", "next", "fail", "cap", "when"],
+        "ask" => &["docs", "on", "cap", "cap_restart", "when"],
+        "check" => &[
+            "doc",
+            "line",
+            "stop_line",
+            "stop_retry",
+            "next",
+            "fail",
+            "cap",
+            "cap_restart",
+            "when",
+        ],
         "act" => ACT_KEYS,
         _ => &[],
     }
 }
 
 /// The keys of an act step, next to `id` and `kind`.
-const ACT_KEYS: &[&str] = &["run", "next", "cap", "when", "moved"];
+const ACT_KEYS: &[&str] = &["run", "next", "cap", "when", "moved", "cap_restart"];
 
 /// The step kinds that the loader knows.
 const STEP_KINDS: [&str; 8] = ["turn", "job", "human", "wait", "ask", "check", "act", "end"];
@@ -2155,6 +2215,17 @@ fn parse_step(index: usize, mut table: Table, problems: &mut Problems) -> Option
             None
         }
     };
+    let cap_restart = strings(
+        table.remove("cap_restart"),
+        &format!("{at} cap_restart"),
+        problems,
+    );
+    if cap.is_none() && !cap_restart.is_empty() {
+        problems.add(
+            &at,
+            "cap_restart starts the count of the cap of the step again, so it needs cap, such as cap = \"review_rounds\"",
+        );
+    }
     let when = strings(table.remove("when"), &format!("{at} when"), problems);
     let rounds = match table.remove("rounds") {
         None => DEFAULT_ROUNDS,
@@ -2184,6 +2255,9 @@ fn parse_step(index: usize, mut table: Table, problems: &mut Problems) -> Option
                 "a check step names the step of a failed check in fail, such as fail = \"investigate\"",
             );
         }
+        (BTreeMap::new(), target.unwrap_or_default())
+    } else if kind == "job" {
+        let target = string(fail_value, &format!("{at} fail"), problems);
         (BTreeMap::new(), target.unwrap_or_default())
     } else {
         (
@@ -2262,10 +2336,22 @@ fn parse_step(index: usize, mut table: Table, problems: &mut Problems) -> Option
                     "stop_line is one line, such as stop_line = \"Decision: drop\"",
                 );
             }
+            let stop_retry = string(
+                table.remove("stop_retry"),
+                &format!("{at} stop_retry"),
+                problems,
+            );
+            if stop_retry.is_some() && stop_line.is_none() {
+                problems.add(
+                    &at,
+                    "stop_retry needs stop_line: it is the step of a retry at the stop line",
+                );
+            }
             StepKind::Check(CheckStep {
                 doc,
                 line: line.trim().to_string(),
                 stop_line: stop_line.map(|l| l.trim().to_string()),
+                stop_retry,
                 fail: check_fail,
             })
         }
@@ -2275,7 +2361,11 @@ fn parse_step(index: usize, mut table: Table, problems: &mut Problems) -> Option
                 problems.add(&at, "a job step names its job, such as job = \"proof\"");
             }
             let args = object(table.remove("args"), &format!("{at} args"), problems);
-            StepKind::Job(JobStep { job, args })
+            if let Err(e) = check_doc_refs(&Value::Object(args.clone())) {
+                problems.add(&at, format!("args: {e}"));
+            }
+            let fail = Some(check_fail).filter(|target| !target.is_empty());
+            StepKind::Job(JobStep { job, args, fail })
         }
         "human" => {
             let action = string(table.remove("action"), &at, problems).unwrap_or_default();
@@ -2404,6 +2494,7 @@ fn parse_step(index: usize, mut table: Table, problems: &mut Problems) -> Option
         next,
         on,
         cap,
+        cap_restart,
         rounds,
         extra_rounds,
         fail,
@@ -3289,6 +3380,19 @@ fn check_links(adapter: &Adapter, problems: &mut Problems) {
             if !job.job.is_empty() && !adapter.jobs.contains_key(&job.job) {
                 problems.add(&at, missing_job(&job.job, "job"));
             }
+            if let Some(target) = &job.fail {
+                match adapter.step(target).map(|s| &s.kind) {
+                    None => problems.add(
+                        &at,
+                        format!("fail names the step `{target}`, which does not exist"),
+                    ),
+                    Some(StepKind::Turn(turn)) if turn.team.is_empty() => {}
+                    Some(_) => problems.add(
+                        &at,
+                        format!("fail names the step `{target}`, which is not a turn step of one agent. A turn repairs what the job found"),
+                    ),
+                }
+            }
         }
         if let StepKind::Turn(turn) = &step.kind {
             if turn.requests.iter().any(|v| v == BASE_MERGE)
@@ -3331,12 +3435,48 @@ fn check_links(adapter: &Adapter, problems: &mut Problems) {
                 );
             }
         }
+        // A visit of a step of cap_restart starts the count of the cap again at the next entry,
+        // so the cap of that step is what still stops the loop through it.
+        for target in &step.cap_restart {
+            match adapter.step(target) {
+                None => problems.add(
+                    &at,
+                    format!("cap_restart names the step `{target}`, which does not exist"),
+                ),
+                Some(_) if *target == step.id => problems.add(
+                    &at,
+                    format!("cap_restart names its own step `{target}`, so the cap of the step never stops its loop. Name the step of a fix that comes back into it"),
+                ),
+                Some(other) if other.cap.is_none() => problems.add(
+                    &at,
+                    format!("cap_restart names the step `{target}`, which has no cap, so a loop through it never stops for the person. Give `{target}` a cap"),
+                ),
+                Some(_) => {}
+            }
+        }
         if let StepKind::Check(check) = &step.kind {
             if !check.fail.is_empty() && !ids.contains(check.fail.as_str()) {
                 problems.add(
                     &at,
                     format!("fail names the step `{}`, which does not exist", check.fail),
                 );
+            }
+            if let Some(target) = &check.stop_retry {
+                match adapter.step(target) {
+                    None => problems.add(
+                        &at,
+                        format!("stop_retry names the step `{target}`, which does not exist"),
+                    ),
+                    Some(_) if *target == step.id => problems.add(
+                        &at,
+                        format!("stop_retry names its own step `{target}`, so a retry finds the same stop line again. Name another step, or remove the key"),
+                    ),
+                    Some(other) if other.kind == StepKind::End => problems.add(
+                        &at,
+                        format!("stop_retry names the end step `{target}`, and only the pipeline moves a ticket there"),
+                    ),
+                    Some(_) => {}
+                }
             }
         }
     }
@@ -3713,6 +3853,41 @@ url = "http://localhost:3000"
             panic!("proof is a job step")
         };
         assert_eq!(job.args["green"], true);
+        assert_eq!(job.fail, None);
+    }
+
+    #[test]
+    fn a_job_step_can_name_the_turn_step_of_a_failed_job() {
+        let fail = |target: &str| {
+            with(
+                "args = { green = true }\n",
+                &format!("args = {{ green = true }}\nfail = \"{target}\"\n"),
+            )
+        };
+        let adapter = parse(&fail("build")).unwrap();
+        let step = adapter.step("proof").unwrap();
+        let StepKind::Job(job) = &step.kind else {
+            panic!("proof is a job step")
+        };
+        assert_eq!(job.fail.as_deref(), Some("build"));
+        assert!(step.fail.is_empty(), "it is no route of a gate");
+        for (target, expected) in [
+            (
+                "nowhere",
+                "step `proof`: fail names the step `nowhere`, which does not exist",
+            ),
+            (
+                "ci",
+                "step `proof`: fail names the step `ci`, which is not a turn step of one agent",
+            ),
+            (
+                "proof",
+                "step `proof`: fail names the step `proof`, which is not a turn step of one agent",
+            ),
+        ] {
+            let err = error(&fail(target));
+            assert!(err.contains(expected), "expected `{expected}` in:\n{err}");
+        }
     }
 
     #[test]
@@ -3790,7 +3965,7 @@ url = "http://localhost:3000"
             ("timeout = 60\ncap_max = \"10m\"", "timeout is 60 s, but the job precheck needs more than 600 s"),
             ("lint = [\"ssh deploy@host make\"]", "the executor refuses: a shell on a remote machine (ssh)"),
             ("command = \"x\"\nspecs = \"y\"", "a job with command runs that command, so it has none of the keys of the job precheck"),
-            ("speks = \"x\"", "`speks` is not a key of a job. The keys: timeout, secrets, command, doc, env, about, lint, specs"),
+            ("speks = \"x\"", "`speks` is not a key of a job. The keys: timeout, secrets, command, doc, env, about, again_on_retry, lint, specs"),
         ] {
             let text = builtin.replacen("[jobs.lint]", &format!("[jobs.precheck]\n{keys}\n\n[jobs.lint]"), 1);
             let err = error(&text);
@@ -4642,7 +4817,7 @@ url = "http://localhost:3000"
             "[[step]]\nid = \"lanes\"\nkind = \"turn\"\nteam = [\n  { agent = \"cr-a\", turn = \"reader\", expects = [\"doc:findings-cr-a.md\"] },\n  { agent = \"cr-codex\", turn = \"reader\", expects = [\"doc:findings-cr-codex.md\"] },\n]\nnext = \"approve\"\n\n[[step]]\nid = \"approve\"",
         );
         format!(
-            "{text}\n[agents.cr-a]\nmodel = \"opus\"\nreason = \"It reads for faults.\"\n\n[agents.cr-codex]\nrole = \"roles/lane.md\"\nmodel = \"gpt-6.1-sol\"\neffort = \"xhigh\"\nrunner = \"codex\"\nfallback = {{ model = \"claude-opus-5-5\" }}\n\n[agents.cr-b]\nmodel = \"claude-sonnet-5-5\"\neffort = \"medium\"\n"
+            "{text}\n[agents.cr-a]\nmodel = \"opus\"\nreason = \"It reads for faults.\"\n\n[agents.cr-codex]\nrole = \"roles/lane.md\"\nmodel = \"gpt-6.1-sol\"\neffort = \"xhigh\"\nrunner = \"codex\"\nfallback = {{ model = \"claude-opus-5-6\" }}\n\n[agents.cr-b]\nmodel = \"claude-sonnet-5-6\"\neffort = \"medium\"\n"
         )
     }
 
@@ -4656,7 +4831,7 @@ url = "http://localhost:3000"
         let a = &adapter.agents["cr-a"];
         assert_eq!(a.role, "roles/cr-a.md", "the default role file");
         assert_eq!(
-            a.model, "claude-opus-5-5",
+            a.model, "claude-opus-5-6",
             "a short name becomes the full id"
         );
         assert_eq!(
@@ -4670,7 +4845,7 @@ url = "http://localhost:3000"
         assert_eq!(
             codex.fallback,
             Some(Fallback {
-                model: "claude-opus-5-5".into(),
+                model: "claude-opus-5-6".into(),
                 effort: Effort::High
             })
         );
@@ -4727,7 +4902,7 @@ url = "http://localhost:3000"
                 "[agents.cr-codex]: it runs on Codex, but no step makes it a reader",
             ),
             (
-                good.replacen("model = \"claude-sonnet-5-5\"\n", "", 1),
+                good.replacen("model = \"claude-sonnet-5-6\"\n", "", 1),
                 "[agents.cr-b]: it needs model",
             ),
             (
@@ -4755,7 +4930,7 @@ url = "http://localhost:3000"
                 "[agents.cr-a]: `colour` is not a key of an agent. The keys: role, model, effort, runner, fallback, reason",
             ),
             (
-                good.replacen("fallback = { model = \"claude-opus-5-5\" }", "fallback = { effort = \"high\" }", 1),
+                good.replacen("fallback = { model = \"claude-opus-5-6\" }", "fallback = { effort = \"high\" }", 1),
                 "[agents.cr-codex] fallback: it names the model with Claude",
             ),
         ];
@@ -4977,8 +5152,18 @@ url = "http://localhost:3000"
         };
         assert_eq!(gate.line, "Reproduced: yes");
         assert_eq!(gate.stop_line.as_deref(), Some("Decision: drop"));
+        assert_eq!(gate.stop_retry, None);
         assert_eq!(gate.fail, "investigate");
         assert_eq!(check.cap.as_deref(), Some("2"));
+        let with_retry = parse(&investigate_with(
+            "stop_line = \"Decision: drop\"",
+            "stop_line = \"Decision: drop\"\nstop_retry = \"investigate\"",
+        ))
+        .unwrap();
+        let StepKind::Check(gate) = &with_retry.step("reproduced").unwrap().kind else {
+            panic!("reproduced");
+        };
+        assert_eq!(gate.stop_retry.as_deref(), Some("investigate"));
         // From the build on, the path is that of the demo: the act step open-pr pushes the
         // branch and opens the pull request after the review.
         assert!(adapter.step("build").unwrap().after.is_empty());
@@ -5010,6 +5195,10 @@ url = "http://localhost:3000"
             (investigate_with("Task = \"chore\"", "Task = \"wide\""), "`wide` is a word of [width], so it cannot be a kind"),
             (investigate_with("same = \"reproduced\"", "kept = \"reproduced\""), "step `questions`: on of an ask step has exactly the keys changed and same"),
             (investigate_with("fail = \"investigate\"\ncap = 2", "fail = \"dig\"\ncap = 2"), "step `reproduced`: fail names the step `dig`, which does not exist"),
+            (investigate_with("fail = \"investigate\"\ncap = 2", "fail = \"investigate\"\nstop_retry = \"dig\"\ncap = 2"), "step `reproduced`: stop_retry names the step `dig`, which does not exist"),
+            (investigate_with("fail = \"investigate\"\ncap = 2", "fail = \"investigate\"\nstop_retry = \"reproduced\"\ncap = 2"), "step `reproduced`: stop_retry names its own step `reproduced`"),
+            (investigate_with("fail = \"investigate\"\ncap = 2", "fail = \"investigate\"\nstop_retry = \"done\"\ncap = 2"), "step `reproduced`: stop_retry names the end step `done`"),
+            (investigate_with("stop_line = \"Decision: drop\"", "stop_retry = \"investigate\""), "step `reproduced`: stop_retry needs stop_line"),
             (investigate_with("line = \"Reproduced: yes\"\n", ""), "step `reproduced`: a check step names the line that moves the ticket on"),
             (investigate_with("docs = [\"questions-analyst.json\", \"questions-critic.json\"]\n", ""), "step `questions`: an ask step names the documents of its cards"),
             (investigate_with("id = \"done\"\nkind = \"end\"", "id = \"done\"\nkind = \"end\"\nwhen = [\"bug\"]"), "step `done`: the end step has no when"),
@@ -5115,6 +5304,21 @@ url = "http://localhost:3000"
             let err = error(&text);
             assert!(err.contains(expected), "expected `{expected}` in:\n{err}");
         }
+    }
+
+    #[test]
+    fn a_job_can_run_again_on_a_retry_and_the_default_is_false() {
+        let text = with("[jobs.lint]", "[jobs.lint]\nagain_on_retry = true");
+        assert!(parse(&text).unwrap().jobs["lint"].again_on_retry);
+        assert!(!parse(&with("[jobs.lint]", "[jobs.lint]")).unwrap().jobs["lint"].again_on_retry);
+        let err = error(&with(
+            "[jobs.lint]",
+            "[jobs.lint]\nagain_on_retry = \"yes\"",
+        ));
+        assert!(
+            err.contains("[jobs.lint] again_on_retry: `\"yes\"` must be true or false"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -5402,6 +5606,52 @@ url = "http://localhost:3000"
             (
                 with("every = 30\n", "every = 30\nmoved = \"build\"\n"),
                 "step `ci`: a wait step has no moved",
+            ),
+        ];
+        for (text, expected) in cases {
+            let err = error(&text);
+            assert!(err.contains(expected), "expected `{expected}` in:\n{err}");
+        }
+    }
+
+    #[test]
+    fn the_loader_reads_cap_restart_and_refuses_one_that_cannot_stop_a_loop() {
+        let restart = |list: &str| {
+            with(
+                "cap = \"review_rounds\"\n",
+                &format!("cap = \"review_rounds\"\ncap_restart = {list}\n"),
+            )
+        };
+        let adapter =
+            parse(&restart("[\"ci\"]").replacen("every = 30\n", "every = 30\ncap = 2\n", 1))
+                .unwrap();
+        assert_eq!(adapter.step("build").unwrap().cap_restart, vec!["ci"]);
+        assert!(parse(GOOD)
+            .unwrap()
+            .step("build")
+            .unwrap()
+            .cap_restart
+            .is_empty());
+        let cases: Vec<(String, &str)> = vec![
+            (
+                with("next = \"build\"\n", "next = \"build\"\ncap_restart = [\"build\"]\n"),
+                "step `refine`: cap_restart starts the count of the cap of the step again, so it needs cap",
+            ),
+            (
+                restart("[\"nowhere\"]"),
+                "step `build`: cap_restart names the step `nowhere`, which does not exist",
+            ),
+            (
+                restart("[\"build\"]"),
+                "step `build`: cap_restart names its own step `build`, so the cap of the step never stops its loop",
+            ),
+            (
+                restart("[\"ci\"]"),
+                "step `build`: cap_restart names the step `ci`, which has no cap, so a loop through it never stops for the person. Give `ci` a cap",
+            ),
+            (
+                restart("\"ci\""),
+                "step `build` cap_restart: it must be a list of strings",
             ),
         ];
         for (text, expected) in cases {

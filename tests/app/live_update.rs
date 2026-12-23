@@ -28,7 +28,7 @@ fn key(app: &mut App, at: f64, k: Key) -> Vec<Effect> {
 }
 
 /// The actions that the effects start.
-fn actions(effects: &[Effect]) -> Vec<(u64, Action)> {
+pub fn actions(effects: &[Effect]) -> Vec<(u64, Action)> {
     effects
         .iter()
         .filter_map(|e| match e {
@@ -42,7 +42,7 @@ fn actions(effects: &[Effect]) -> Vec<(u64, Action)> {
 }
 
 /// Ends a job with this output.
-fn done(app: &mut App, at: f64, id: u64, action: Action, stdout: &str) -> Vec<Effect> {
+pub fn done(app: &mut App, at: f64, id: u64, action: Action, stdout: &str) -> Vec<Effect> {
     send(
         app,
         at,

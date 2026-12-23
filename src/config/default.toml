@@ -51,11 +51,13 @@ refusals = 3                  # the refusal of one requested change of a review 
 
 [judge]
 answer_when_sure = true       # the Judge also answers alone from its own inference
-always_ask = ["security", "money", "customer-data", "production", "deploy",
-              "delete", "irreversible", "credentials", "external-fact"]
+take_recommended = true       # no past choice fits: take the recommended choice, and show it after
+always_ask = ["production", "deploy", "delete", "irreversible", "credentials",
+              "external-fact"]   # a card with one of these topics always goes to the person
 
 [curator]
 replay = 20
+auto = true                   # false: only `vision curate` starts it, and its proposals do not wait
 
 [sandbox]                     # what a worker session can reach, next to its clone
 allow_read = []               # more folders that it can read, such as a toolchain folder

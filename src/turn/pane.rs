@@ -16,13 +16,18 @@
 //! 3. The hooks of the session run `vision turn-hook`, which adds each hook event to
 //!    `hooks.jsonl`. The status line writes the cost of the session to `status-line.json`.
 //! 4. The supervisor copies each message of the transcript to `stream.jsonl`, in the form of
-//!    the headless stream, so that the live view and the collection read it as before.
+//!    the headless stream, so that the live view and the collection read it as before. The
+//!    transcript of a resumed session starts with the earlier turns: their messages stay out.
 //! 5. At each `Stop`, it reads the last message of the agent. A result object that fits the
 //!    schema ends the turn. Else it reminds the agent, unless the person wrote in the pane in
-//!    the last 15 minutes.
+//!    the last 15 minutes, or the agent waits for a background task.
 //! 6. Each message of the inbox goes to the session with `hc send`.
 //! 7. At the time limit, on a signal, or when the session does not start, it stops `claude`.
 //!    A pane that closes before the result ends the turn with the reason `killed`.
+//! 8. When Claude asks for an approval in the pane and then writes nothing for 30 minutes, it
+//!    stops `claude` with the reason `timeout`, so that the ticket needs the person at once.
+//! 9. When a sleep of the Mac cut an answer, it waits until the Mac stays awake for 3 minutes,
+//!    and types `continue`. This is no failure of Claude, so it does not count as one.
 
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
@@ -33,8 +38,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use ::time::OffsetDateTime;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -73,8 +79,25 @@ const START_LIMIT: Duration = Duration::from_secs(120);
 const REMINDERS: u32 = 2;
 /// How long the agent can talk with the person before the next reminder.
 const PERSON_QUIET: Duration = Duration::from_secs(15 * 60);
+/// How long the agent can wait for a background task before the next reminder. Some tasks never
+/// end, such as a server.
+const TASK_WAIT: Duration = Duration::from_secs(15 * 60);
+/// The start of the prompt that Claude Code sends when a background task ends.
+const TASK_NOTIFICATION: &str = "<task-notification>";
+/// How long a session that asked for an approval can write nothing before the turn ends. A
+/// session that goes on writes sooner: one call of Bash runs for at most 10 minutes in the
+/// foreground.
+const APPROVAL_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// The times that the supervisor types `continue` after a short API failure.
 const CONTINUES: u32 = 2;
+/// What each message of Claude Code about a sleep of the Mac says.
+const SLEEP_TEXT: &str = "computer went to sleep";
+/// How long the Mac must stay awake after a sleep before the supervisor types `continue`. With a
+/// closed lid, the Mac wakes for less than 30 seconds about each 15 minutes, and a `continue`
+/// there only starts an answer that the next sleep cuts.
+const AWAKE_WAIT: Duration = Duration::from_secs(3 * 60);
+/// How much more time than the awake time passes between two looks when the Mac slept.
+const SLEEP_GAP: Duration = Duration::from_secs(5);
 /// How long `claude` can run after the result before the supervisor stops it.
 const EXIT_GRACE: Duration = Duration::from_secs(10);
 /// The wait between TERM and KILL.
@@ -817,25 +840,30 @@ pub fn screen_tail(screen: &str) -> String {
 
 // The transcript --------------------------------------------------------------------------------
 
-/// Copies the messages of the transcript of a session as lines of the headless stream, and
-/// counts its tokens.
+/// Copies the messages of one turn from the transcript of its session as lines of the headless
+/// stream, and counts their tokens.
 pub struct Transcript {
     path: Option<PathBuf>,
     offset: u64,
     partial: String,
     session: String,
+    /// The start of the turn. A line with an earlier time belongs to an earlier turn of the
+    /// session. The time decides, and not the length of the file at the start: Claude Code can
+    /// write the first prompt before the supervisor knows the path.
+    since: OffsetDateTime,
     seen: HashSet<String>,
     pub usage: crate::turn::stream::Usage,
     pub turns: i64,
 }
 
 impl Transcript {
-    pub fn new(session: &str) -> Transcript {
+    pub fn new(session: &str, since: OffsetDateTime) -> Transcript {
         Transcript {
             path: None,
             offset: 0,
             partial: String::new(),
             session: session.to_string(),
+            since,
             seen: HashSet::new(),
             usage: Default::default(),
             turns: 0,
@@ -891,11 +919,36 @@ impl Transcript {
         out
     }
 
+    /// True when a subagent of the session wrote in the last `time`. Its messages go to a file
+    /// of its own in `<session>/subagents`, next to the transcript.
+    fn subagent_wrote_in(&self, time: Duration) -> bool {
+        let Some(path) = &self.path else {
+            return false;
+        };
+        let Ok(files) = std::fs::read_dir(path.with_extension("").join("subagents")) else {
+            return false;
+        };
+        files
+            .flatten()
+            .filter_map(|file| file.metadata().ok()?.modified().ok())
+            .any(|at| at.elapsed().is_ok_and(|age| age < time))
+    }
+
+    /// True when the time of a line of the transcript is before the start of the turn.
+    fn is_earlier(&self, value: &Value) -> bool {
+        value
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(|at| time::parse_rfc3339(at).ok())
+            .is_some_and(|at| at < self.since)
+    }
+
     /// The stream line of one line of the transcript, or none.
     pub fn line(&mut self, value: &Value) -> Option<Value> {
         let kind = value.get("type").and_then(Value::as_str)?;
         if !matches!(kind, "user" | "assistant")
             || value.get("isSidechain").and_then(Value::as_bool) == Some(true)
+            || self.is_earlier(value)
         {
             return None;
         }
@@ -965,6 +1018,16 @@ pub fn judge_stop(message: Option<&str>, schema: &Value) -> Stop {
     }
 }
 
+/// The agent ended its answer to wait for a task that still runs in the background. Claude Code
+/// sends a prompt when the task ends. An agent that gave a JSON object does not wait: it tried
+/// to end its turn.
+fn waits_for_task(stop: &Value, message: Option<&str>) -> bool {
+    stop.get("background_tasks")
+        .and_then(Value::as_array)
+        .is_some_and(|tasks| !tasks.is_empty())
+        && message.and_then(crate::turn::codex::parse_result).is_none()
+}
+
 /// The reminder to end the turn with the result object.
 pub fn reminder(problem: &str) -> String {
     format!(
@@ -972,18 +1035,62 @@ pub fn reminder(problem: &str) -> String {
     )
 }
 
-/// What a `StopFailure` with this error means: `Some(text)` ends the turn, `None` lets the
-/// supervisor type `continue`.
-pub fn stop_failure(error: &str, message: Option<&str>) -> Option<String> {
-    let said = message
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .map(|m| format!(": {}", m.chars().take(300).collect::<String>()))
-        .unwrap_or_default();
+/// What a `StopFailure` means.
+#[derive(Debug, PartialEq)]
+pub enum Failure {
+    /// A sleep of the Mac cut the answer: `continue` when the Mac stays awake.
+    Slept,
+    /// A short failure of the API: `continue` at once, at most [`CONTINUES`] times. The text is
+    /// the reason of the turn when it fails again after that.
+    Short(String),
+    /// The turn ends with this text.
+    End(String),
+}
+
+pub fn stop_failure(error: &str, message: Option<&str>) -> Failure {
+    let message = message.map(str::trim).unwrap_or_default();
+    if message.contains(SLEEP_TEXT) {
+        return Failure::Slept;
+    }
+    let said = if message.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", message.chars().take(300).collect::<String>())
+    };
     match error {
-        "server_error" | "overloaded" => None,
-        "rate_limit" => Some(format!("Claude hit a usage limit{said}")),
-        other => Some(format!("Claude stopped with the API error `{other}`{said}")),
+        "server_error" | "overloaded" => Failure::Short(format!(
+            "Claude stopped with the API error `{error}` again after {CONTINUES} times continue{said}"
+        )),
+        "rate_limit" => Failure::End(format!("Claude hit a usage limit{said}")),
+        other => Failure::End(format!("Claude stopped with the API error `{other}`{said}")),
+    }
+}
+
+/// How long the Mac is awake with no sleep. An `Instant` stands still while the Mac sleeps, and
+/// the wall clock goes on, so a sleep is a gap between the two.
+struct Awake {
+    since: Instant,
+    seen: (Instant, SystemTime),
+}
+
+impl Awake {
+    fn new(now: Instant, wall: SystemTime) -> Awake {
+        Awake {
+            since: now,
+            seen: (now, wall),
+        }
+    }
+
+    /// The time since the last sleep, or since the start of the watch.
+    fn look(&mut self, now: Instant, wall: SystemTime) -> Duration {
+        let ran = now.duration_since(self.seen.0);
+        // A wall clock that went back is a correction of the clock, not a sleep.
+        let passed = wall.duration_since(self.seen.1).unwrap_or_default();
+        if passed > ran + SLEEP_GAP {
+            self.since = now;
+        }
+        self.seen = (now, wall);
+        now.duration_since(self.since)
     }
 }
 
@@ -998,6 +1105,7 @@ pub fn supervise(
     pane_plan: &PanePlan,
     mut status: TurnState,
 ) -> Result<()> {
+    let since = OffsetDateTime::now_utc();
     let herdr = Herdr::new(pane_plan.clone());
     let end = |status: TurnState, reason: Reason, detail: String| {
         super::supervisor::finish(ctx, turn, status.ended(reason, Some(detail)), None)
@@ -1060,7 +1168,7 @@ pub fn supervise(
     ));
 
     let schema = roles::schema(&ctx.paths, &plan.agent)?;
-    let mut watch = Watch::new(plan, turn);
+    let mut watch = Watch::new(plan, turn, since);
     watch.sent.insert(plan.first_message.trim().to_string());
     let outcome = watch.run(ctx, ledger, &herdr, &terminal, &schema, &mut status);
     let pid = watch.pid;
@@ -1100,7 +1208,8 @@ pub fn supervise(
     super::supervisor::finish(ctx, turn, status.ended(reason, detail), object)
 }
 
-/// The cost of the session from its status line, or none.
+/// The cost of the whole session from its status line, or none. The collector takes the cost of
+/// the earlier turns off.
 fn read_cost(path: &Path) -> Option<f64> {
     let text = std::fs::read_to_string(path).ok()?;
     let value: Value = serde_json::from_str(text.trim()).ok()?;
@@ -1125,18 +1234,25 @@ struct Watch {
     pid_file: PathBuf,
     pid: Option<u32>,
     transcript: Transcript,
-    /// Each prompt that Vision typed: a prompt that is not here came from the person.
+    /// Each prompt that Vision typed: a prompt that is not here came from the person, or from
+    /// Claude Code at the end of a background task.
     sent: HashSet<String>,
     last_message: Option<String>,
     deadline: Instant,
     time_limit: u64,
+    /// [`APPROVAL_LIMIT`], or less in a test.
+    approval_limit: Duration,
+    /// [`AWAKE_WAIT`], or less in a test.
+    awake_wait: Duration,
+    /// [`TASK_WAIT`], or less in a test.
+    task_wait: Duration,
     contract_mode: String,
     model: String,
     session: String,
 }
 
 impl Watch {
-    fn new(plan: &Plan, turn: &TurnPaths) -> Watch {
+    fn new(plan: &Plan, turn: &TurnPaths, since: OffsetDateTime) -> Watch {
         Watch {
             stream: OpenOptions::new()
                 .create(true)
@@ -1149,11 +1265,14 @@ impl Watch {
             inbox_sent: turn.inbox_sent.clone(),
             pid_file: turn.dir.join(PID_FILE),
             pid: None,
-            transcript: Transcript::new(&plan.session),
+            transcript: Transcript::new(&plan.session, since),
             sent: HashSet::new(),
             last_message: None,
             deadline: Instant::now() + Duration::from_secs(plan.time_limit_secs),
             time_limit: plan.time_limit_secs,
+            approval_limit: APPROVAL_LIMIT,
+            awake_wait: AWAKE_WAIT,
+            task_wait: TASK_WAIT,
             contract_mode: plan.contract.permission_mode.clone(),
             model: plan.model.clone(),
             session: plan.session.clone(),
@@ -1239,6 +1358,12 @@ impl Watch {
         let mut reminders = 0u32;
         let mut continues = 0u32;
         let mut waits_for_person = false;
+        // Since when the agent waits for a background task.
+        let mut task_since: Option<Instant> = None;
+        // Since when the session writes nothing after it asked for an approval.
+        let mut asked_at: Option<Instant> = None;
+        // The watch for a Mac that stays awake, after a sleep cut an answer.
+        let mut awake: Option<Awake> = None;
         let mut result: Option<Value> = None;
         let mut result_at: Option<Instant> = None;
         let mut checked_mode = false;
@@ -1279,6 +1404,11 @@ impl Watch {
                         self.write(&init);
                     }
                     "UserPromptSubmit" => {
+                        asked_at = None;
+                        // The session works again, so it needs no `continue` and waits for nothing.
+                        awake = None;
+                        waits_for_person = false;
+                        task_since = None;
                         if !checked_mode {
                             checked_mode = true;
                             if let Some(mode) = event.get("permission_mode").and_then(Value::as_str)
@@ -1296,9 +1426,10 @@ impl Watch {
                             }
                         }
                         let text = event.get("prompt").and_then(Value::as_str).unwrap_or("");
-                        if !self.sent.contains(text.trim()) {
+                        if !self.sent.contains(text.trim())
+                            && !text.trim_start().starts_with(TASK_NOTIFICATION)
+                        {
                             person_at = Some(Instant::now());
-                            waits_for_person = false;
                             ctx.log(&format!(
                                 "turn {}: the person wrote in the pane",
                                 status.turn
@@ -1306,6 +1437,7 @@ impl Watch {
                         }
                     }
                     "Stop" => {
+                        asked_at = None;
                         let message = event.get("last_assistant_message").and_then(Value::as_str);
                         self.last_message = message.map(str::to_string);
                         match judge_stop(message, schema) {
@@ -1315,7 +1447,9 @@ impl Watch {
                                 let _ = herdr.prompt(pane, "/exit");
                             }
                             Stop::NoResult(problem) => {
-                                if person_at.is_some_and(|at| at.elapsed() < PERSON_QUIET) {
+                                if waits_for_task(&event, message) {
+                                    task_since = Some(Instant::now());
+                                } else if person_at.is_some_and(|at| at.elapsed() < PERSON_QUIET) {
                                     waits_for_person = true;
                                 } else if reminders < REMINDERS {
                                     reminders += 1;
@@ -1331,24 +1465,26 @@ impl Watch {
                         }
                     }
                     "StopFailure" => {
+                        asked_at = None;
                         let error = event
                             .get("error")
                             .and_then(Value::as_str)
                             .unwrap_or("unknown");
                         let message = event.get("last_assistant_message").and_then(Value::as_str);
                         match stop_failure(error, message) {
-                            None if continues < CONTINUES => {
+                            Failure::Slept => {
+                                awake = Some(Awake::new(Instant::now(), SystemTime::now()));
+                                ctx.log(&format!(
+                                    "turn {}: the Mac slept during an answer. Vision types `continue` when the Mac stays awake for {} minutes",
+                                    status.turn,
+                                    AWAKE_WAIT.as_secs() / 60
+                                ));
+                            }
+                            Failure::Short(_) if continues < CONTINUES => {
                                 continues += 1;
                                 self.prompt(herdr, pane, "continue");
                             }
-                            None => {
-                                self.stop();
-                                return force(
-                                    Reason::Error,
-                                    format!("Claude stopped with the API error `{error}` again after {CONTINUES} times continue"),
-                                );
-                            }
-                            Some(detail) => {
+                            Failure::Short(detail) | Failure::End(detail) => {
                                 self.stop();
                                 return force(Reason::Error, detail);
                             }
@@ -1360,6 +1496,7 @@ impl Watch {
                             .and_then(Value::as_str)
                             .unwrap_or("");
                         if kind == "permission_prompt" {
+                            asked_at = Some(Instant::now());
                             ctx.log(&format!(
                                 "turn {}: Claude waits for your approval in its pane. Answer it in Herdr.app",
                                 status.turn
@@ -1386,8 +1523,14 @@ impl Watch {
                     _ => {}
                 }
             }
-            for line in self.transcript.poll() {
-                self.write(&line);
+            let lines = self.transcript.poll();
+            if !lines.is_empty() {
+                // The person answered, so the limit starts again. It does not end here: after a
+                // rejected call, Claude Code waits for the person with no Stop.
+                asked_at = asked_at.map(|_| Instant::now());
+            }
+            for line in &lines {
+                self.write(line);
             }
             if let Some(object) = &result {
                 let pid_gone = self
@@ -1418,6 +1561,35 @@ impl Watch {
                             &reminder("the person wrote nothing for 15 minutes"),
                         );
                     }
+                }
+                if task_since.is_some_and(|at| at.elapsed() >= self.task_wait) {
+                    task_since = None;
+                    if reminders < REMINDERS {
+                        reminders += 1;
+                        self.prompt(
+                            herdr,
+                            pane,
+                            &reminder("your background task did not end in 15 minutes"),
+                        );
+                    }
+                }
+                if awake.as_mut().is_some_and(|awake| {
+                    awake.look(Instant::now(), SystemTime::now()) >= self.awake_wait
+                }) {
+                    awake = None;
+                    self.prompt(herdr, pane, "continue");
+                }
+                if asked_at.is_some_and(|at| at.elapsed() >= self.approval_limit)
+                    && !self.transcript.subagent_wrote_in(self.approval_limit)
+                {
+                    self.stop();
+                    return force(
+                        Reason::Timeout,
+                        format!(
+                            "Claude waited {} minutes for your approval in its pane",
+                            APPROVAL_LIMIT.as_secs() / 60
+                        ),
+                    );
                 }
                 if !session_started {
                     if started.elapsed() >= START_LIMIT {
@@ -1610,16 +1782,50 @@ mod tests {
 
     #[test]
     fn a_short_api_failure_gets_continue_and_a_limit_ends_the_turn() {
-        assert_eq!(stop_failure("overloaded", None), None);
-        assert_eq!(stop_failure("server_error", Some("x")), None);
         assert_eq!(
-            stop_failure("rate_limit", Some("You've hit your limit · resets 3pm")).as_deref(),
-            Some("Claude hit a usage limit: You've hit your limit · resets 3pm")
+            stop_failure("overloaded", None),
+            Failure::Short(
+                "Claude stopped with the API error `overloaded` again after 2 times continue"
+                    .into()
+            )
         );
         assert_eq!(
-            stop_failure("invalid_request", None).as_deref(),
-            Some("Claude stopped with the API error `invalid_request`")
+            stop_failure("server_error", Some("API Error: Server error mid-response.")),
+            Failure::Short("Claude stopped with the API error `server_error` again after 2 times continue: API Error: Server error mid-response.".into())
         );
+        assert_eq!(
+            stop_failure("rate_limit", Some("You've hit your limit · resets 3pm")),
+            Failure::End("Claude hit a usage limit: You've hit your limit · resets 3pm".into())
+        );
+        assert_eq!(
+            stop_failure("invalid_request", None),
+            Failure::End("Claude stopped with the API error `invalid_request`".into())
+        );
+    }
+
+    #[test]
+    fn each_sleep_text_of_claude_code_is_a_sleep_and_no_api_failure() {
+        for text in [
+            SLEPT,
+            "API Error: Your computer went to sleep before a response was produced. Try again.",
+        ] {
+            assert_eq!(stop_failure("server_error", Some(text)), Failure::Slept);
+        }
+    }
+
+    #[test]
+    fn each_sleep_of_the_mac_starts_the_awake_time_again() {
+        let secs = Duration::from_secs;
+        let (start, wall) = (Instant::now(), SystemTime::now());
+        let mut awake = Awake::new(start, wall);
+        assert_eq!(awake.look(start + secs(20), wall + secs(20)), secs(20));
+        // The Mac slept for 15 minutes, then it was awake for 20 seconds, then it slept again.
+        assert_eq!(awake.look(start + secs(21), wall + secs(921)), secs(0));
+        assert_eq!(awake.look(start + secs(41), wall + secs(941)), secs(20));
+        assert_eq!(awake.look(start + secs(41), wall + secs(1841)), secs(0));
+        // A slow look and a correction of the wall clock are no sleep.
+        assert_eq!(awake.look(start + secs(131), wall + secs(1931)), secs(90));
+        assert_eq!(awake.look(start + secs(221), wall + secs(1000)), secs(180));
     }
 
     #[test]
@@ -1672,7 +1878,8 @@ mod tests {
 
     #[test]
     fn the_transcript_gives_the_messages_once_and_counts_each_answer_once() {
-        let mut t = Transcript::new("s-1");
+        let since = time::parse_rfc3339("2026-11-16T14:30:00.500Z").unwrap();
+        let mut t = Transcript::new("s-1", since);
         let user = json!({"type": "user", "message": {"role": "user", "content": "Do the step."}});
         assert_eq!(
             t.line(&user),
@@ -1702,6 +1909,330 @@ mod tests {
         let side = json!({"type": "assistant", "isSidechain": true, "message": {"id": "m2"}});
         assert_eq!(t.line(&side), None);
         assert_eq!(t.line(&json!({"type": "attachment"})), None);
+        // The time of a line says if it belongs to this turn or to an earlier one.
+        let at = |time: &str, id: &str| json!({"type": "assistant", "timestamp": time, "message": {"id": id, "usage": usage}});
+        assert_eq!(t.line(&at("2026-11-16T14:30:00.499Z", "m3")), None);
+        assert_eq!((t.turns, t.usage.output), (1, 5));
+        assert!(t.line(&at("2026-11-16T14:30:00.500Z", "m4")).is_some());
+        assert_eq!((t.turns, t.usage.output), (2, 10));
+    }
+
+    /// The limit of an approval in these tests.
+    const SHORT: Duration = Duration::from_secs(2);
+
+    /// What Claude Code says when a sleep of the Mac cut an answer.
+    const SLEPT: &str = "API Error: Your computer went to sleep mid-response. The response above may be incomplete.";
+
+    /// The files of a session that has no process: a test writes there what Claude Code and its
+    /// hooks write.
+    #[derive(Clone)]
+    struct Session {
+        hooks: PathBuf,
+        transcript: PathBuf,
+        /// Each prompt that the supervisor typed, one on a line.
+        typed: PathBuf,
+    }
+
+    impl Session {
+        fn typed(&self) -> Vec<String> {
+            let text = std::fs::read_to_string(&self.typed).unwrap_or_default();
+            text.lines().map(str::to_string).collect()
+        }
+
+        /// The prompts that the supervisor typed, after the first one comes.
+        fn wait_typed(&self) -> Vec<String> {
+            let until = Instant::now() + Duration::from_secs(15);
+            while self.typed().is_empty() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(20));
+            }
+            self.typed()
+        }
+
+        /// The Mac slept during an answer.
+        fn slept(&self) {
+            self.hook(
+                "StopFailure",
+                json!({"error": "server_error", "last_assistant_message": SLEPT}),
+            );
+        }
+
+        fn add(path: &Path, line: &Value) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap();
+            writeln!(file, "{line}").unwrap();
+        }
+
+        fn hook(&self, event: &str, more: Value) {
+            let mut line = json!({"session_id": "s-1", "hook_event_name": event, "transcript_path": self.transcript});
+            line.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            Session::add(&self.hooks, &line);
+        }
+
+        fn message(&self, kind: &str, content: Value) {
+            let line = json!({"type": kind, "message": {"role": kind, "content": content}});
+            Session::add(&self.transcript, &line);
+        }
+
+        /// The call that waited for the approval. Claude Code holds its line back until the
+        /// person answers.
+        fn held_call(&self) {
+            self.message(
+                "assistant",
+                json!([{"type": "tool_use", "id": "t-1", "name": "Bash", "input": {}}]),
+            );
+        }
+
+        fn end_with_a_result(&self) {
+            self.hook(
+                "Stop",
+                json!({"last_assistant_message": r#"{"kind":"result"}"#}),
+            );
+            self.hook("SessionEnd", json!({"reason": "prompt_input_exit"}));
+        }
+    }
+
+    /// Watches a session that asks for an approval, while `then` writes what comes after the
+    /// prompt. Gives the end of the turn and how long the watch took.
+    fn after_a_prompt(then: impl FnOnce(Session) + Send + 'static) -> (Outcome, Duration) {
+        watch_a_session(8, |session| {
+            session.hook(
+                "Notification",
+                json!({"notification_type": "permission_prompt", "message": "Claude needs your permission"}),
+            );
+            then(session);
+        })
+    }
+
+    /// Watches a session that got its first prompt, while `then` writes what comes after it.
+    /// Gives the end of the turn and how long the watch took.
+    fn watch_a_session(
+        time_limit: u64,
+        then: impl FnOnce(Session) + Send + 'static,
+    ) -> (Outcome, Duration) {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new(crate::paths::Paths::new(home.path()));
+        let turn = ctx.paths.turn(
+            &crate::paths::TicketKey::parse("DEMO-1").unwrap(),
+            &crate::paths::TurnId::parse("20261116T143000Z-DEMO-1-build-1").unwrap(),
+        );
+        std::fs::create_dir_all(&turn.dir).unwrap();
+        let plan: Plan = serde_json::from_value(json!({
+            "turn": "T-1", "ticket": "DEMO-1", "agent": "builder", "kind": "worker",
+            "program": "claude", "args": [], "workdir": "/w", "env_pass": [], "env_set": {},
+            "first_message": "Turn T-1.", "time_limit_secs": time_limit,
+            "contract": {"tools": [], "permission_mode": "acceptEdits", "mcp_servers": []},
+            "session": "s-1", "model": "m", "effort": "high", "schema": "turn.schema.json"
+        }))
+        .unwrap();
+        let mut watch = Watch::new(&plan, &turn, OffsetDateTime::now_utc());
+        assert_eq!(watch.approval_limit, Duration::from_secs(30 * 60));
+        watch.approval_limit = SHORT;
+        assert_eq!(watch.awake_wait, Duration::from_secs(3 * 60));
+        watch.awake_wait = SHORT / 2;
+        assert_eq!(watch.task_wait, Duration::from_secs(15 * 60));
+        watch.task_wait = SHORT;
+        watch.sent.insert(plan.first_message.clone());
+        // An `hc` that only keeps the text of each `hc send <terminal> <text>`.
+        let hc = home.path().join("hc");
+        std::fs::write(&hc, "#!/bin/sh\nprintf '%s\\n' \"$3\" >> \"$0.typed\"\n").unwrap();
+        let mode = <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700);
+        std::fs::set_permissions(&hc, mode).unwrap();
+        let session = Session {
+            hooks: turn.dir.join(HOOKS_FILE),
+            transcript: home.path().join("projects/s-1.jsonl"),
+            typed: home.path().join("hc.typed"),
+        };
+        session.hook("SessionStart", json!({}));
+        session.hook(
+            "UserPromptSubmit",
+            json!({"permission_mode": "acceptEdits", "prompt": "Turn T-1."}),
+        );
+        session.message("user", json!("Turn T-1."));
+        let herdr = Herdr::new(PanePlan {
+            session: "vision".into(),
+            bin: hc.display().to_string(),
+            app: "/no/herdr-app".into(),
+        });
+        let ledger = Ledger::open_in_memory().unwrap();
+        let schema = json!({"type": "object", "required": ["kind"]});
+        let started = Instant::now();
+        let person = thread::spawn(move || then(session));
+        let outcome = watch.run(
+            &ctx,
+            &ledger,
+            &herdr,
+            "t1",
+            &schema,
+            &mut TurnState::queued("T-1"),
+        );
+        let took = started.elapsed();
+        person.join().unwrap();
+        (outcome, took)
+    }
+
+    /// The reason and the detail of a turn that ended with no result.
+    fn forced(outcome: Outcome) -> (Reason, String) {
+        match outcome {
+            Outcome::Forced(reason, detail) => (reason, detail),
+            Outcome::Result(object) => panic!("the turn ended with the result {object}"),
+        }
+    }
+
+    #[test]
+    fn an_approval_that_nobody_gives_ends_the_turn_before_its_time_limit() {
+        let (outcome, _) = after_a_prompt(|_| {});
+        assert_eq!(
+            forced(outcome),
+            (
+                Reason::Timeout,
+                "Claude waited 30 minutes for your approval in its pane".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn a_rejected_call_starts_the_limit_again_because_no_stop_follows_it() {
+        let (outcome, took) = after_a_prompt(|session| {
+            thread::sleep(SHORT / 2);
+            session.held_call();
+            session.message(
+                "user",
+                json!([{"type": "tool_result", "tool_use_id": "t-1", "is_error": true, "content": "The user doesn't want to proceed with this tool use."}]),
+            );
+            session.message(
+                "user",
+                json!([{"type": "text", "text": "[Request interrupted by user for tool use]"}]),
+            );
+        });
+        assert_eq!(
+            forced(outcome),
+            (
+                Reason::Timeout,
+                "Claude waited 30 minutes for your approval in its pane".to_string()
+            )
+        );
+        assert!(took >= SHORT + SHORT / 2, "{took:?}");
+    }
+
+    #[test]
+    fn an_approved_call_goes_on_to_the_result_of_the_turn() {
+        let (outcome, took) = after_a_prompt(|session| {
+            thread::sleep(SHORT / 2);
+            session.held_call();
+            thread::sleep(SHORT / 2);
+            session.message(
+                "user",
+                json!([{"type": "tool_result", "tool_use_id": "t-1", "content": "done"}]),
+            );
+            thread::sleep(SHORT / 2);
+            session.end_with_a_result();
+        });
+        assert!(matches!(outcome, Outcome::Result(_)));
+        assert!(took > SHORT, "{took:?}");
+    }
+
+    #[test]
+    fn a_subagent_that_goes_on_after_its_approval_holds_the_end() {
+        let (outcome, took) = after_a_prompt(|session| {
+            let file = session
+                .transcript
+                .with_extension("")
+                .join("subagents/agent-a1.jsonl");
+            for _ in 0..3 {
+                thread::sleep(SHORT / 2);
+                Session::add(&file, &json!({"type": "assistant", "isSidechain": true}));
+            }
+            session.end_with_a_result();
+        });
+        assert!(matches!(outcome, Outcome::Result(_)));
+        assert!(took > SHORT, "{took:?}");
+    }
+
+    #[test]
+    fn a_sleep_of_the_mac_never_ends_the_turn_and_gets_continue_when_the_mac_stays_awake() {
+        // One more sleep than the times that a failure of the API gets `continue`.
+        let sleeps = CONTINUES as usize + 1;
+        let (outcome, took) = watch_a_session(60, move |session| {
+            for typed in 1..=sleeps {
+                session.slept();
+                let until = Instant::now() + Duration::from_secs(15);
+                while session.typed().len() < typed && Instant::now() < until {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                assert_eq!(session.typed(), vec!["continue"; typed]);
+                session.hook("UserPromptSubmit", json!({"prompt": "continue"}));
+            }
+            session.end_with_a_result();
+        });
+        assert!(matches!(outcome, Outcome::Result(_)));
+        assert!(
+            took >= SHORT / 2 * u32::try_from(sleeps).unwrap(),
+            "{took:?}"
+        );
+    }
+
+    #[test]
+    fn a_session_that_works_again_after_a_sleep_gets_no_continue() {
+        let (outcome, _) = watch_a_session(60, |session| {
+            session.slept();
+            session.hook("UserPromptSubmit", json!({"prompt": "Go on."}));
+            thread::sleep(SHORT);
+            assert_eq!(session.typed(), Vec::<String>::new());
+            session.end_with_a_result();
+        });
+        assert!(matches!(outcome, Outcome::Result(_)));
+    }
+
+    /// A `Stop` while a background task still runs.
+    fn stop_with_a_task(session: &Session, message: &str) {
+        session.hook(
+            "Stop",
+            json!({"last_assistant_message": message, "background_tasks": [{"id": "b1", "type": "shell", "status": "running"}]}),
+        );
+    }
+
+    #[test]
+    fn a_background_task_that_does_not_end_gets_a_reminder_after_the_wait() {
+        let (outcome, _) = watch_a_session(30, |session| {
+            // More waits than reminders: a wait that ends in time uses none.
+            for _ in 0..=REMINDERS {
+                stop_with_a_task(&session, "The check runs, so I wait.");
+                thread::sleep(SHORT / 2);
+                session.hook(
+                    "UserPromptSubmit",
+                    json!({"prompt": "<task-notification>\n<task-id>b1</task-id>\n</task-notification>"}),
+                );
+            }
+            thread::sleep(SHORT);
+            assert_eq!(session.typed(), Vec::<String>::new());
+            stop_with_a_task(&session, "The server runs, and I am done.");
+            let typed = session.wait_typed();
+            assert_eq!(typed.len(), 1, "{typed:?}");
+            assert!(
+                typed[0].starts_with("Vision: your background task did not end in 15 minutes."),
+                "{typed:?}"
+            );
+            session.end_with_a_result();
+        });
+        assert!(matches!(outcome, Outcome::Result(_)));
+    }
+
+    #[test]
+    fn an_object_that_does_not_fit_gets_its_reminder_at_once_with_a_task_that_runs() {
+        let (outcome, _) = watch_a_session(30, |session| {
+            stop_with_a_task(&session, r#"{"summary": "Done."}"#);
+            let typed = session.wait_typed();
+            assert_eq!(typed.len(), 1, "{typed:?}");
+            assert!(typed[0].contains("does not fit the schema"), "{typed:?}");
+            session.end_with_a_result();
+        });
+        assert!(matches!(outcome, Outcome::Result(_)));
     }
 
     #[test]

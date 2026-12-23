@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use pipeline_support::{git, World, KEY};
 use serde_json::{json, Value};
+use vision::adapters::jira_github::jobs::{app_state_path, running_since};
 
 const LONG: Duration = Duration::from_secs(90);
 const WAITS: &str = "waits-for-slot";
@@ -803,4 +804,136 @@ fn a_ticket_whose_card_waits_gives_its_slot_and_takes_the_same_clone_back_for_it
         std::fs::canonicalize(&clone).unwrap()
     );
     assert_eq!(branch_of(&clone), "vision/DEMO-12");
+}
+
+/// A process of a test that ends with the test.
+struct Process(std::process::Child);
+
+impl Process {
+    /// `sleep` in a process group of its own, as the job app-start starts an app.
+    fn sleep() -> Process {
+        use std::os::unix::process::CommandExt;
+        let mut command = std::process::Command::new("sleep");
+        command.arg("600").process_group(0);
+        Process(command.spawn().unwrap())
+    }
+
+    fn pid(&self) -> i64 {
+        i64::from(self.0.id())
+    }
+
+    fn runs(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none()
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Writes the state file of the job app-start for the app `pid` of the env `env` in `clone`,
+/// with the start time `started`, as the job writes it. Gives its path.
+fn app_state(clone: &Path, env: &str, pid: i64, started: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = git(clone, &["rev-parse", "--absolute-git-dir"]);
+    let path = app_state_path(Path::new(folder.trim()), clone, env);
+    let state = json!({"clone": clone.display().to_string(), "env": env, "pid": pid,
+                       "started": started, "head": null, "log": null});
+    std::fs::write(&path, state.to_string()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    path
+}
+
+#[test]
+fn the_app_that_vision_started_in_a_clone_stops_when_the_clone_goes_to_another_ticket() {
+    let world = World::with_clones(1);
+    slot_adapter(&world);
+    let clone = world.clone().to_path_buf();
+    world.run(&["take", KEY]).expect_code(0);
+    world.tick_until("the verb of DEMO-12 waits", LONG, |w| {
+        waits_for_approval(w, KEY)
+    });
+
+    // The job app-start started the app of DEMO-12 in the clone. The person started another
+    // process, and a state file of an older app names its process id with another start time,
+    // as when the system gives an id again.
+    let mut app = Process::sleep();
+    let started = running_since(app.pid()).unwrap();
+    let ours = app_state(&clone, "local", app.pid(), &started);
+    let mut theirs = Process::sleep();
+    let old = app_state(&clone, "qa", theirs.pid(), "Mon Jan  1 00:00:00 2001");
+
+    // A stop and a continue of DEMO-12 keep the clone on its branch: its app runs on.
+    world.run(&["stop", KEY]).expect_code(0);
+    world.run(&["take", KEY]).expect_code(0);
+    world.tick_until("the verb of DEMO-12 waits again", LONG, |w| {
+        waits_for_approval(w, KEY)
+    });
+    assert!(
+        app.runs(),
+        "the app of the ticket that holds the clone runs on"
+    );
+    assert!(ours.exists());
+
+    // DEMO-12 only watches after its approval, so its slot goes to DEMO-13.
+    world.run(&["take", "DEMO-13"]).expect_code(0);
+    approve(&world, KEY);
+    world.tick_until("DEMO-13 holds the clone", LONG, |w| {
+        clone_of(w, "DEMO-13").is_some()
+    });
+    assert_eq!(branch_of(&clone), "vision/DEMO-13");
+    let gone = std::time::Instant::now() + Duration::from_secs(10);
+    while app.runs() && std::time::Instant::now() < gone {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !app.runs(),
+        "the app of DEMO-12 stops before DEMO-13 takes the clone"
+    );
+    assert!(!ours.exists(), "the state file of the stopped app goes");
+    assert!(theirs.runs(), "a process that Vision did not start runs on");
+    assert!(!old.exists(), "a state file whose app ended goes");
+    let log = world.log_text();
+    assert!(
+        log.contains(&format!(
+            "slots: stopped the app (process id {}) that Vision started in the clone {} on the branch vision/DEMO-12, before DEMO-13 takes the clone",
+            app.pid(),
+            clone.display()
+        )),
+        "{log}"
+    );
+    assert!(!log.contains(&format!("process id {})", theirs.pid())));
+
+    // DEMO-12 comes back from the background into the clone of DEMO-13: the app that Vision
+    // started for DEMO-13 stops too.
+    world.tick_until("the verb of DEMO-13 waits", LONG, |w| {
+        waits_for_approval(w, "DEMO-13")
+    });
+    let mut next = Process::sleep();
+    let started = running_since(next.pid()).unwrap();
+    let state = app_state(&clone, "local", next.pid(), &started);
+    world.world_cmd(&["status", world.root(), KEY, "Done"]);
+    approve(&world, "DEMO-13");
+    world.tick_until("DEMO-12 holds the clone again", LONG, |w| {
+        clone_of(w, KEY).is_some()
+    });
+    assert_eq!(branch_of(&clone), "vision/DEMO-12");
+    let gone = std::time::Instant::now() + Duration::from_secs(10);
+    while next.runs() && std::time::Instant::now() < gone {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !next.runs(),
+        "the app of DEMO-13 stops before DEMO-12 comes back"
+    );
+    assert!(!state.exists());
+    assert!(theirs.runs());
+    assert!(world.log_text().contains(&format!(
+        "slots: stopped the app (process id {}) that Vision started in the clone {} on the branch vision/DEMO-13, before DEMO-12 takes the clone",
+        next.pid(),
+        clone.display()
+    )));
 }

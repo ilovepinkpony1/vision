@@ -13,8 +13,8 @@ use serde_json::{json, Map, Value};
 
 use super::decide::{
     check_end_facts, ci_result, decide, findings_branch, gate_blocks, late_move, merge_message,
-    wait_target, AtLimit, Branch, Check, FactInputs, Facts, JobFact, KindFacts, LastTurn, List,
-    Merge, Next, OpFact, Refused,
+    repair_message, wait_target, AtLimit, Branch, Check, FactInputs, Facts, JobFact, KindFacts,
+    LastTurn, List, Merge, Next, OpFact, Refused,
 };
 use super::docs::{self, result_documents};
 use super::gates;
@@ -1279,6 +1279,7 @@ pub(crate) fn look(
     // The interrupts of the step, from the same answer: one that fires moves the ticket before
     // the watched value counts.
     let interrupt = Interrupt::first(wait, &facts);
+    let next_interrupt = Interrupt::second(wait, &facts);
     // The idle move of the step, from the same answer: only a tick with no other work moves
     // the ticket by it.
     let idle = Interrupt::first_idle(wait, &facts);
@@ -1292,6 +1293,7 @@ pub(crate) fn look(
         visit.watched = watched.clone();
         visit.at_limit = at_limit;
         visit.interrupt = interrupt;
+        visit.next_interrupt = next_interrupt;
         visit.idle = idle;
     }
     // The CI facts of each observe answer, whatever the step watches: a run that ended is one
@@ -1416,6 +1418,10 @@ fn select_one(
     if ticket.flags.iter().any(|f| f != WAITS_FOR_LIMIT) {
         return Ok(Vec::new());
     }
+    // A late correction of the person goes to the step that changes the work.
+    if super::rework::take_back(ctx, ledger, adapter, ticket, &step)? {
+        return Ok(Vec::new());
+    }
     // A ticket with no clone acts only where it needs no work tree. At each other step it waits
     // until the slots of the tick give it a clone (section 11.3).
     if !ticket.has_clone() && !super::slots::needs_no_slot(ctx, ledger, ticket, &step)? {
@@ -1478,7 +1484,8 @@ fn select_one(
                 })))
             }
             Next::Start { resume, message } => {
-                return enter_turn(ctx, ledger, ticket, &step, resume, message).and_then(one)
+                return enter_turn(ctx, ledger, adapter, ticket, &step, resume, message)
+                    .and_then(one)
             }
             Next::Resume {
                 session,
@@ -1531,25 +1538,33 @@ fn select_one(
                     ticket: ticket.key.clone(),
                     step: step.id.clone(),
                     job: job.job.clone(),
-                    args: Value::Object(job.args.clone()),
+                    args: lenient_args(ctx, &ticket.key, job.args.clone()),
                 })));
             }
             Next::Move { to, how } => {
+                // One ticket at a time repairs a red env. The others wait where they are, and
+                // the facts of the step decide again without the red value.
+                if super::repair::waits_for_other(
+                    ctx, ledger, adapter, ticket, &step, &to, &how, now,
+                )? {
+                    continue;
+                }
                 // A move by `on` adds its detail to the event, such as the two heads of a
                 // move by commits.
-                let mut detail = facts
+                let detail = facts
                     .branch
                     .as_ref()
                     .filter(|b| b.to == to && b.how == how)
                     .and_then(|b| b.detail.clone());
-                // A move by `moved` frees the failed operations of the ticket, as `vision
-                // retry --step` does: the work starts again, so its verbs can run again at the
-                // same commit, and a stale failure moves no later visit.
                 if let Some(moved) = facts.moved.as_ref().filter(|b| b.to == to && b.how == how) {
-                    let released = executor::release_failed(ledger, &ticket.key)?;
-                    let mut more = moved.detail.clone().unwrap_or_else(|| json!({}));
-                    more["released"] = json!(released);
-                    detail = Some(more);
+                    move_by_moved(ctx, ledger, adapter, ticket, &step, moved)?;
+                    return Ok(Vec::new());
+                }
+                if let (StepKind::Job(job), Some(detail)) = (&step.kind, &detail) {
+                    move_to_repair(
+                        ctx, ledger, adapter, ticket, &step, &job.job, &to, &how, detail,
+                    )?;
+                    return Ok(Vec::new());
                 }
                 move_to_with(
                     ctx,
@@ -1738,6 +1753,12 @@ pub(crate) fn last_turn_id(
 /// document of the ticket. A missing document gives an empty text: the job decides what that
 /// means, such as a proof with no plan.
 pub(crate) fn end_fact_args(ctx: &Ctx, key: &TicketKey, step: &Step, job: &str) -> Value {
+    lenient_args(ctx, key, step.expect_args_of(job))
+}
+
+/// The arguments of a job with each `{doc:NAME}` replaced, where a missing document gives an
+/// empty text.
+fn lenient_args(ctx: &Ctx, key: &TicketKey, args: Map<String, Value>) -> Value {
     let read = |name: &str| {
         Some(
             read_optional(&ctx.paths.ticket_doc(key, name))
@@ -1746,7 +1767,6 @@ pub(crate) fn end_fact_args(ctx: &Ctx, key: &TicketKey, step: &Step, job: &str) 
                 .unwrap_or_default(),
         )
     };
-    let args = step.expect_args_of(job);
     // The loader tested each `{doc:NAME}`, so the expansion cannot fail; the plain arguments
     // are the fallback.
     docs::expand_args(&args, &read).unwrap_or(Value::Object(args))
@@ -1962,12 +1982,99 @@ fn moved_of(
     let Some(to) = &step.moved else {
         return Ok(None);
     };
-    Ok(
-        failed_of(ctx, ledger, ticket, entries, |op| op.moved)?.map(|(label, detail)| Branch {
-            to: to.clone(),
-            how: format!("moved {label}"),
-            detail: Some(json!({"moved": label, "reason": detail})),
-        }),
+    Ok(failed_of(ctx, ledger, ticket, entries, |op| op.moved)?
+        .map(|(label, detail)| moved_branch(to, &label, &detail)))
+}
+
+/// The move to the step `to` of `moved`, by the entry `label` with its reason.
+fn moved_branch(to: &str, label: &str, reason: &str) -> Branch {
+    Branch {
+        to: to.to_string(),
+        how: format!("moved {label}"),
+        detail: Some(json!({"moved": label, "reason": reason})),
+    }
+}
+
+/// Moves the ticket by `moved` of its step. The move frees the failed operations of the
+/// ticket, as `vision retry --step` does: the work starts again, so its verbs can run again at
+/// the same commit, and a stale failure moves no later visit.
+pub(crate) fn move_by_moved(
+    ctx: &Ctx,
+    ledger: &Ledger,
+    adapter: &Adapter,
+    ticket: &mut Ticket,
+    step: &Step,
+    moved: &Branch,
+) -> Result<()> {
+    let released = executor::release_failed(ledger, &ticket.key)?;
+    let mut detail = moved.detail.clone().unwrap_or_else(|| json!({}));
+    detail["released"] = json!(released);
+    // A job step tests what a job of this step committed. It keeps the commit from before that
+    // work, so that a turn that repairs the work counts its commits too (see `move_to_repair`).
+    let base = ticket.visit().base;
+    move_with(
+        ctx,
+        ledger,
+        adapter,
+        ticket,
+        step,
+        &moved.to,
+        &moved.how,
+        Some(&detail),
+        |step, visit| {
+            if matches!(step.kind, StepKind::Job(_)) && base.is_some() {
+                visit.base = base;
+            }
+        },
+    )
+}
+
+/// The move by `fail` of a job step whose job did not pass: to the turn step whose agent repairs
+/// the work. The first turn gets the reason and the documents of the job. The `before` entries
+/// of that step do not run, because the work is in the clone, and a job such as a merge of the
+/// base refuses to do it again. The visit keeps the commit from before the work, so that the
+/// end fact `commits` holds when the repair needs no more commit.
+#[allow(clippy::too_many_arguments)]
+fn move_to_repair(
+    ctx: &Ctx,
+    ledger: &Ledger,
+    adapter: &Adapter,
+    ticket: &mut Ticket,
+    from: &Step,
+    job: &str,
+    to: &str,
+    how: &str,
+    detail: &Value,
+) -> Result<()> {
+    let base = ticket.visit().base;
+    let why = detail["reason"].as_str().unwrap_or("no reason is known");
+    let documents: Vec<String> = detail["documents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d.as_str().map(str::to_string))
+        .collect();
+    let message = repair_message(&from.id, job, why.trim_end_matches('.'), &documents);
+    move_with(
+        ctx,
+        ledger,
+        adapter,
+        ticket,
+        from,
+        to,
+        how,
+        Some(detail),
+        |step, visit| {
+            visit.base = base.or(visit.base.take());
+            visit.message = Some(message);
+            visit.extra = documents;
+            visit.before_done = step
+                .before
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| super::state::Visit::before_mark(index, &entry.label()))
+                .collect();
+        },
     )
 }
 
@@ -2186,13 +2293,39 @@ pub(crate) fn gather(
             } else {
                 Vec::new()
             };
+            let detail = format!(
+                "see the documents of the job {} in the ticket folder",
+                job.job
+            );
+            let fail = match &job.fail {
+                Some(to) if passed == Some(false) => {
+                    // The run that this step asked for says why, and it names its documents.
+                    let run = JobRun {
+                        ticket: key.clone(),
+                        step: step.id.clone(),
+                        job: job.job.clone(),
+                        args: lenient_args(ctx, key, job.args.clone()),
+                    };
+                    let mark = runs::head_mark(&run, &head);
+                    let (why, documents) = match runs::state(&ctx.paths, ledger, &mark)? {
+                        RunState::Ended(outcome) => (outcome.why(), outcome.documents),
+                        _ => (detail.clone(), Vec::new()),
+                    };
+                    let fact = format!("job:{}", job.job);
+                    Some(Branch {
+                        to: to.clone(),
+                        how: format!("fail {fact}"),
+                        detail: Some(json!({"fail": fact, "reason": why, "documents": documents})),
+                    })
+                }
+                _ => None,
+            };
+            branch = fail.clone();
             KindFacts::Job {
                 passed,
                 running,
-                detail: format!(
-                    "see the documents of the job {} in the ticket folder",
-                    job.job
-                ),
+                detail,
+                fail,
                 after,
             }
         }
@@ -2268,7 +2401,11 @@ pub(crate) fn gather(
         Some(name) => cap_value(ctx, name)?.map(|v| (name.clone(), v)),
         None => None,
     };
-    let cap_hit = super::decide::cap_exceeded(visit.n, cap.as_ref().map(|c| c.1), visit.skip_cap);
+    let cap_hit = super::decide::cap_exceeded(
+        super::decide::cap_count(visit.n, visit.cap_start),
+        cap.as_ref().map(|c| c.1),
+        visit.skip_cap,
+    );
     Ok(Facts {
         step: step.id.clone(),
         kind,
@@ -2289,6 +2426,7 @@ pub(crate) fn gather(
         rounds: step.rounds,
         extra_rounds: step.extra_rounds,
         n: visit.n,
+        cap_start: visit.cap_start,
         skip_cap: visit.skip_cap,
         open: if cap_hit {
             open_items(ctx, ledger, ticket, step)?
@@ -2451,6 +2589,7 @@ pub(crate) fn clear_limit(ctx: &Ctx, ledger: &Ledger, ticket: &mut Ticket) -> Re
 fn enter_turn(
     ctx: &Ctx,
     ledger: &Ledger,
+    adapter: &Adapter,
     ticket: &mut Ticket,
     step: &Step,
     resume: Option<String>,
@@ -2461,6 +2600,10 @@ fn enter_turn(
         Before::Done => {}
         Before::Wait => return Ok(None),
         Before::Flag(action) => return Ok(Some(action)),
+        Before::Moved(moved) => {
+            move_by_moved(ctx, ledger, adapter, ticket, step, &moved)?;
+            return Ok(None);
+        }
     }
     write_issue(ctx, ledger, ticket)?;
     Ok(Some(start_action(ticket, step, resume, message)))
@@ -2523,6 +2666,9 @@ pub(crate) enum Before {
     Wait,
     /// One failed: the action sets the flag.
     Flag(Action),
+    /// A job found that the work of the step is gone: the ticket goes to the step of `moved`,
+    /// and no turn starts.
+    Moved(Branch),
 }
 
 /// Runs each `before` entry of the step that is not done in this visit, in order.
@@ -2581,6 +2727,19 @@ pub(crate) fn run_before(
                             entry.name, step.id
                         ),
                     )));
+                }
+                if outcome.moved {
+                    return Ok(match &step.moved {
+                        Some(to) => Before::Moved(moved_branch(to, &label, &outcome.detail)),
+                        None => Before::Flag(flag_action(
+                            ticket,
+                            super::state::NEEDS_YOU,
+                            &format!(
+                                "the job {} before the step {} left no work for a turn: {}. The step has no moved, so the person decides where the ticket goes",
+                                entry.name, step.id, outcome.detail
+                            ),
+                        )),
+                    });
                 }
             }
             EntryKind::Verb => {
@@ -3097,13 +3256,47 @@ pub(crate) fn move_to_with(
     how: &str,
     extra: Option<&Value>,
 ) -> Result<()> {
+    move_with(
+        ctx,
+        ledger,
+        adapter,
+        ticket,
+        from,
+        to,
+        how,
+        extra,
+        |_, _| {},
+    )
+}
+
+/// [`move_to_with`] with a change of the new visit, such as the message of its first turn. The
+/// change goes into the transaction of the move.
+#[allow(clippy::too_many_arguments)]
+fn move_with(
+    ctx: &Ctx,
+    ledger: &Ledger,
+    adapter: &Adapter,
+    ticket: &mut Ticket,
+    from: &Step,
+    to: &str,
+    how: &str,
+    extra: Option<&Value>,
+    change: impl FnOnce(&Step, &mut super::state::Visit),
+) -> Result<()> {
     let Some(step) = adapter.step(to).cloned() else {
         bail!("the step {to} is not in the adapter");
     };
     let now = time::now_rfc3339();
     let turns = u32::try_from(ledger.step_turn_ids(ticket.key.as_str(), &step.id)?.len())?;
     let base = ticket.head();
-    let visit = ticket.counts.enter(&step, how, &now, turns, base, true);
+    if !step.cap_restart.is_empty() {
+        let spans = ledger.spans_of(Some(ticket.key.as_str()))?;
+        let visited = spans.iter().map(|s| s.state.as_str());
+        ticket.counts.restart_cap(&step, visited);
+    }
+    let mut visit = ticket.counts.enter(&step, how, &now, turns, base, true);
+    change(&step, &mut visit);
+    ticket.counts.visit = Some(visit.clone());
     ticket.row.state = Some(step.id.clone());
     in_tx(ledger, |ledger| {
         ledger.close_spans(ticket.key.as_str(), &now)?;
@@ -3129,8 +3322,14 @@ pub(crate) fn move_to_with(
         )?;
         Ok(())
     })?;
+    // A move counts as an entry, so a start at this entry is a start by this move.
+    let again = if visit.cap_start == Some(visit.n) {
+        ", the count of its cap starts again"
+    } else {
+        ""
+    };
     ctx.log(&format!(
-        "pipeline: {} moved from {} to {} ({how}, entry {})",
+        "pipeline: {} moved from {} to {} ({how}, entry {}{again})",
         ticket.key, from.id, step.id, visit.n
     ));
     Ok(())

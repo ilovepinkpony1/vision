@@ -86,7 +86,9 @@ fn the_adapter_loads_through_the_loader_of_the_core() {
             "rerequest",
             "ready-to-merge",
             "merge-base-review",
+            "push-base-review",
             "merge-base-ready",
+            "push-base-ready",
             "done"
         ]
     );
@@ -334,9 +336,9 @@ fn the_path_goes_through_ci_again_after_the_comments_and_each_loop_has_a_cap() {
     // A pull request that conflicts with its base, or whose branch lacks old work of its base
     // when Vision has no other work: Merger merges the base into the branch, the branch goes
     // out with a CI run, and the ticket goes back to the step that it came from.
-    for (wait, merge) in [
-        ("in-review", "merge-base-review"),
-        ("ready-to-merge", "merge-base-ready"),
+    for (wait, merge, push) in [
+        ("in-review", "merge-base-review", "push-base-review"),
+        ("ready-to-merge", "merge-base-ready", "push-base-ready"),
     ] {
         assert_eq!(step(wait).on["conflict"], merge);
         let StepKind::Wait(waits) = &step(wait).kind else {
@@ -365,6 +367,19 @@ fn the_path_goes_through_ci_again_after_the_comments_and_each_loop_has_a_cap() {
             "{merge}: the job base-merge ends a loop, not a cap"
         );
         assert_eq!(m.next.as_deref(), Some(wait));
+        // A merge that the job committed needs no turn: a job step runs the same end-fact job
+        // and the same verbs, and a failed job goes back to Merger.
+        assert_eq!(m.before[0].args["commit"], true);
+        assert_eq!(m.moved.as_deref(), Some(push));
+        let p = step(push);
+        let StepKind::Job(job) = &p.kind else {
+            panic!("{push} is a job step: {p:?}")
+        };
+        assert_eq!(m.expects.last(), Some(&Expect::Job(job.job.clone())));
+        assert_eq!(job.args, m.expect_args_of(&job.job));
+        assert_eq!(job.fail.as_deref(), Some(merge));
+        assert_eq!(p.after, m.after);
+        assert_eq!(p.next, m.next);
     }
 }
 

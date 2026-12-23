@@ -15,11 +15,11 @@ use super::machine::{dirty_lines, head_of, human_mark, in_tx, save, span, visit_
 use super::resume::{self, Checked, Head, Resumed, RESUMED};
 use super::slots::{self, NewTake};
 use super::state::{
-    flags_text, Counts, FlagReason, QueuedTake, SlotNote, Visit, NEEDS_YOU, PAUSED, RESUME,
-    STOPPED, WAITS_FOR_SLOT,
+    flags_text, Counts, FlagReason, QueuedTake, SlotNote, Visit, NEEDS_YOU, PAUSED, REMOVED,
+    RESUME, STOPPED, WAITS_FOR_SLOT,
 };
 use super::view::{plan_hash, SHORT_HASH};
-use crate::adapter::{self, Adapter, Step, StepKind};
+use crate::adapter::{self, Adapter, EntryKind, Step, StepKind};
 use crate::config::Config;
 use crate::ctx::Ctx;
 use crate::executor::{self, short, OpState, QueueTicket};
@@ -81,6 +81,9 @@ pub struct PickRow {
     pub reason: String,
     /// The step of a ticket that Vision already holds.
     pub taken: Option<String>,
+    /// The step of a ticket that the person removed from the list: a take continues it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removed: Option<String>,
     /// The branch of a ticket that is in progress outside Vision: a take starts it at the step
     /// where it is.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -96,6 +99,11 @@ impl PickRow {
     pub fn outside(&self) -> bool {
         !self.eligible && self.branch.is_some()
     }
+
+    /// True for a ticket that a take can start or continue.
+    pub fn starts(&self) -> bool {
+        self.eligible || self.outside() || self.removed.is_some()
+    }
 }
 
 /// The rows of `vision pick`: the queue of the tracker, with the step of each ticket that
@@ -104,11 +112,19 @@ pub fn pick_rows(ctx: &Ctx) -> Result<Vec<PickRow>> {
     ctx.require_setup()?;
     let ledger = ctx.ledger()?;
     let queue = executor::observe_queue(ctx)?;
-    let held = held_tickets(&ledger)?;
+    let (removed, held): (Vec<Ticket>, Vec<Ticket>) = super::machine::active_tickets(&ledger)?
+        .into_iter()
+        .partition(|t| t.counts.removed());
+    let held = held_steps(&held);
+    let removed: BTreeMap<String, String> = removed
+        .iter()
+        .map(|t| (t.key.to_string(), t.state().to_string()))
+        .collect();
     Ok(queue
         .into_iter()
         .map(|t| PickRow {
             taken: held.get(t.key.as_str()).cloned(),
+            removed: removed.get(t.key.as_str()).cloned(),
             key: t.key.to_string(),
             title: t.title,
             status: t.status,
@@ -135,6 +151,10 @@ pub fn pick(ctx: &Ctx, json: bool) -> Result<()> {
     for row in &rows {
         let take = match (&row.taken, row.eligible) {
             (Some(step), _) => format!("taken ({step})"),
+            _ if row.removed.is_some() => format!(
+                "yes, you removed it at the step {}",
+                row.removed.as_deref().unwrap_or_default()
+            ),
             (None, true) => "yes".into(),
             (None, false) if row.outside() => "yes, at the step where it is".into(),
             (None, false) => format!("no: {}", row.reason),
@@ -142,20 +162,16 @@ pub fn pick(ctx: &Ctx, json: bool) -> Result<()> {
         table.push([row.key.clone(), row.status.clone(), take, row.title.clone()]);
     }
     print!("{}", render_table(&table));
-    if rows
-        .iter()
-        .any(|r| (r.eligible || r.outside()) && r.taken.is_none())
-    {
+    if rows.iter().any(|r| r.starts() && r.taken.is_none()) {
         println!("\nStart one with `vision take KEY`.");
     }
     Ok(())
 }
 
-/// The tickets that Vision holds: a row with a step that is not finished, by key, with the
-/// step (and `stopped` when it is stopped).
-fn held_tickets(ledger: &Ledger) -> Result<BTreeMap<String, String>> {
+/// The step of each ticket by key, with `stopped` when it is stopped.
+fn held_steps(tickets: &[Ticket]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for ticket in super::machine::active_tickets(ledger)? {
+    for ticket in tickets {
         let step = if ticket.flags.iter().any(|f| f == STOPPED) {
             format!("{}, stopped", ticket.state())
         } else {
@@ -163,7 +179,7 @@ fn held_tickets(ledger: &Ledger) -> Result<BTreeMap<String, String>> {
         };
         out.insert(ticket.key.to_string(), step);
     }
-    Ok(out)
+    out
 }
 
 /// A table with aligned columns.
@@ -323,6 +339,7 @@ pub(super) fn start_take(
         .with_context(|| format!("could not fetch in the clone {clone_text}"))?;
     let base = &adapter.base;
     let branch = &new.branch;
+    super::slots::stop_app_of_other(ctx, clone, branch, key.as_str());
     if take.outside {
         let again = format!("vision take {key} --step {}", target.id);
         let remote = base_remote(clone, adapter).unwrap_or_else(|| "origin".to_string());
@@ -781,7 +798,14 @@ fn restart(
         None => None,
     };
     if target.id != step.id {
-        return move_ticket(ctx, ledger, ticket, &target, resumed.as_ref(), None);
+        return move_ticket(
+            ctx,
+            ledger,
+            ticket,
+            &target,
+            resumed.as_ref(),
+            Why::Person(None),
+        );
     }
     let now = time::now_rfc3339();
     // A flag needs-you that the test of the head of a continue set goes with the stop: this
@@ -1165,14 +1189,32 @@ pub fn approve_plan(ctx: &Ctx, key: &TicketKey, given: &str) -> Result<()> {
 
 /// `vision stop KEY`.
 pub fn stop(ctx: &Ctx, key: &TicketKey) -> Result<()> {
+    halt(ctx, key, false)
+}
+
+/// `vision remove KEY`: a stop that also takes the ticket off the list of Home. The branch, the
+/// pull request, and the ticket of the tracker stay, and `vision take KEY` brings it back.
+pub fn remove(ctx: &Ctx, key: &TicketKey) -> Result<()> {
+    halt(ctx, key, true)
+}
+
+/// Stops the ticket, and with `remove` marks the stop as a removal from the list. A ticket that
+/// is stopped already can still be removed.
+fn halt(ctx: &Ctx, key: &TicketKey, remove: bool) -> Result<()> {
     ctx.require_setup()?;
     let _lock = wait_for_lock(ctx)?;
     let ledger = ctx.ledger()?;
     let mut ticket = ticket_of(&ledger, key)?;
     if ticket.counts.finished.is_some() {
-        bail!("{key} is done, so there is nothing to stop");
+        let what = if remove { "remove" } else { "stop" };
+        bail!("{key} is done, so there is nothing to {what}");
     }
-    if ticket.flags.iter().any(|f| f == STOPPED) {
+    if remove && ticket.counts.removed() {
+        println!("{key} is already removed. Run `vision take {key}` to bring it back.");
+        return Ok(());
+    }
+    let was_stopped = ticket.flags.iter().any(|f| f == STOPPED);
+    if was_stopped && !remove {
         println!("{key} is already stopped. Run `vision take {key}` to start it again.");
         return Ok(());
     }
@@ -1198,13 +1240,20 @@ pub fn stop(ctx: &Ctx, key: &TicketKey) -> Result<()> {
     let queued = ticket.flags.iter().any(|f| f == WAITS_FOR_SLOT);
     ticket.flags.retain(|f| f != WAITS_FOR_SLOT);
     ticket.counts.reasons.remove(WAITS_FOR_SLOT);
-    ticket.flags.push(STOPPED.into());
+    if !was_stopped {
+        ticket.flags.push(STOPPED.into());
+    }
+    let (kind, reason) = if remove {
+        ("remove", "you removed it with vision remove")
+    } else {
+        ("stop", "you stopped it with vision stop")
+    };
     ticket.counts.reasons.insert(
         STOPPED.into(),
         FlagReason {
-            reason: "you stopped it with vision stop".into(),
+            reason: reason.into(),
             at: now.clone(),
-            by: None,
+            by: remove.then(|| REMOVED.to_string()),
         },
     );
     in_tx(&ledger, |ledger| {
@@ -1218,20 +1267,20 @@ pub fn stop(ctx: &Ctx, key: &TicketKey) -> Result<()> {
         ledger.add_human(&HumanRow {
             at: now.clone(),
             ticket: Some(key.to_string()),
-            kind: "stop".into(),
+            kind: kind.into(),
             object: key.to_string(),
             value: Some(ticket.state().to_string()),
             reason: None,
             seconds,
         })?;
         ledger.add_event(
-            &Event::now("user", "stop")
+            &Event::now("user", kind)
                 .ticket(key.as_str())
                 .detail(json!({"step": ticket.state(), "killed": killed, "jobs": jobs})),
         )?;
         Ok(())
     })?;
-    ctx.log(&format!("stop: {key} at the step {}", ticket.state()));
+    ctx.log(&format!("{kind}: {key} at the step {}", ticket.state()));
     let place = match ticket.row.clone.as_deref().filter(|c| !c.trim().is_empty()) {
         Some(clone) => {
             format!(" The branch stays in the clone {clone}, which other tickets can use now.")
@@ -1240,7 +1289,8 @@ pub fn stop(ctx: &Ctx, key: &TicketKey) -> Result<()> {
         None => " It holds no slot.".to_string(),
     };
     println!(
-        "Stopped {key} at the step {}.{}{place} Run `vision take {key}` to start it again.",
+        "{} {key} at the step {}.{}{place} Run `vision take {key}` to {}.",
+        if remove { "Removed" } else { "Stopped" },
         ticket.state(),
         match (killed.is_empty(), jobs.is_empty()) {
             (true, true) => String::new(),
@@ -1251,6 +1301,11 @@ pub fn stop(ctx: &Ctx, key: &TicketKey) -> Result<()> {
                 killed.join(", "),
                 jobs.join(", ")
             ),
+        },
+        if remove {
+            "bring it back"
+        } else {
+            "start it again"
         }
     );
     Ok(())
@@ -1341,7 +1396,7 @@ fn refuse_end(
 
 /// The refusals of a retry and of a move: an operation that the reconcile step of the tick
 /// must settle first, a turn that runs, and cards that wait for an answer.
-fn refuse_busy(ctx: &Ctx, ledger: &Ledger, key: &TicketKey) -> Result<()> {
+pub(super) fn refuse_busy(ctx: &Ctx, ledger: &Ledger, key: &TicketKey) -> Result<()> {
     for op in executor::operations_of(ledger, key)? {
         if matches!(op.state, OpState::Uncertain | OpState::Executing) {
             bail!(
@@ -1369,7 +1424,8 @@ fn refuse_busy(ctx: &Ctx, ledger: &Ledger, key: &TicketKey) -> Result<()> {
 /// `vision retry KEY [--step STEP]`. With a STEP that is not the current step, the ticket moves
 /// to that step (see [`move_ticket`]). A STEP that is the current step is a plain retry. A
 /// paused ticket that the person continues with a STEP runs the `[[resume]]` rules first: the
-/// head of the pull request, and the event `resumed`. A plain retry runs no rule.
+/// head of the pull request, and the event `resumed`. A plain retry runs no rule. With no STEP,
+/// a ticket at the stop line of a check step moves to the step of its `stop_retry`.
 pub fn retry(ctx: &Ctx, key: &TicketKey, to: Option<&str>, new_branch: bool) -> Result<()> {
     ctx.require_setup()?;
     let _lock = wait_for_lock(ctx)?;
@@ -1389,29 +1445,74 @@ pub fn retry_after_repair(
     key: &TicketKey,
     why: &str,
 ) -> Result<String> {
-    retry_with(ctx, ledger, key, None, false, Some(why))
+    retry_with(ctx, ledger, key, None, false, Some(TickRetry::Repair(why)))
 }
 
-/// The work of [`retry`], in a pass that holds the lock. `repaired` is the finding of the
-/// Mechanic for its retry, and `None` for a retry of the person. Gives the text for the person.
+/// The retry of a login stop (section 11.10), in a pass that holds the lock of the tick: the step
+/// starts again, as after `vision retry KEY`, because the Claude turn `proof` started after the
+/// stop and ended with a result. The tick records the retry with the external id `mark`, so that
+/// the stop gets no second retry, and the person gets no row. Gives the text of the retry.
+pub fn retry_after_login(
+    ctx: &Ctx,
+    ledger: &Ledger,
+    key: &TicketKey,
+    proof: &str,
+    mark: &str,
+) -> Result<String> {
+    retry_with(
+        ctx,
+        ledger,
+        key,
+        None,
+        false,
+        Some(TickRetry::Login { proof, mark }),
+    )
+}
+
+/// What made the tick start a step again, in the place of the person.
+#[derive(Clone, Copy, Debug)]
+enum TickRetry<'a> {
+    /// The repair jobs of the Mechanic passed: what the Mechanic found.
+    Repair(&'a str),
+    /// The Claude login works again: the turn that proved it, and the external id of the event
+    /// `retry`, which marks the stop as handled.
+    Login { proof: &'a str, mark: &'a str },
+}
+
+impl TickRetry<'_> {
+    /// The mark `by` of the event `retry`.
+    fn by(self) -> &'static str {
+        match self {
+            TickRetry::Repair(_) => crate::mechanic::MECHANIC,
+            TickRetry::Login { .. } => crate::login::LOGIN,
+        }
+    }
+}
+
+/// The work of [`retry`], in a pass that holds the lock. `by_tick` is what made the tick retry,
+/// and `None` for a retry of the person. Gives the text for the person.
 fn retry_with(
     ctx: &Ctx,
     ledger: &Ledger,
     key: &TicketKey,
     to: Option<&str>,
     new_branch: bool,
-    repaired: Option<&str>,
+    by_tick: Option<TickRetry>,
 ) -> Result<String> {
     let config = ctx.config()?;
     // Who started the step again, and what the Mechanic found, for the message of the next turn.
-    let (who, found) = match repaired {
-        Some(why) => {
+    let (who, found) = match by_tick {
+        Some(TickRetry::Repair(why)) => {
             let why = why.trim().trim_end_matches('.');
             (
                 "Vision's Mechanic repaired the tools of the machine",
                 format!(" What the Mechanic found: {why}."),
             )
         }
+        Some(TickRetry::Login { .. }) => (
+            "The Claude login works again, so Vision started the step again",
+            String::new(),
+        ),
         None => ("The person ran `vision retry`", String::new()),
     };
     let adapter = adapter::load_with(config, &ctx.paths)?;
@@ -1464,8 +1565,23 @@ fn retry_with(
         }
         None => None,
     };
+    // At a stop line, the same document gives the same stop, so the retry of the person goes to
+    // the step of `stop_retry`. The tick never decides that in the place of the person.
+    let target = match target {
+        None if by_tick.is_none() => super::ask::stop_retry(ctx, &ticket, &step)?
+            .map(|to| known_step(&adapter, to))
+            .transpose()?,
+        target => target,
+    };
     if let Some(target) = target.filter(|t| t.id != step.id) {
-        let text = move_ticket(ctx, ledger, ticket, &target, resumed.as_ref(), None)?;
+        let text = move_ticket(
+            ctx,
+            ledger,
+            ticket,
+            &target,
+            resumed.as_ref(),
+            Why::Person(None),
+        )?;
         return Ok(text);
     }
     let released = executor::release_failed(ledger, key)?;
@@ -1512,6 +1628,16 @@ fn retry_with(
     // that the end fact `commits` counts the commits of that turn. The new turn resumes its
     // session.
     let stopped = last.filter(|t| t.status.as_deref() == Some("failed") && t.end_fact.is_none());
+    // Such a retry runs the `before` jobs with `again_on_retry` again. If one of them fails, the
+    // visit of that retry has no turn, and the next retry goes on with the same stopped session.
+    let no_turn_yet = stopped.is_none()
+        && !paused
+        && visit.step == step.id
+        && visit.how == "retry"
+        && visit.resume.is_some()
+        && visit.message.as_deref() != Some(BY_HAND)
+        && matches!(&step.kind, StepKind::Turn(turn) if turn.team.is_empty())
+        && visit_rows.is_empty();
     let now = time::now_rfc3339();
     let mut new_visit = None;
     if !held {
@@ -1522,6 +1648,7 @@ fn retry_with(
         // so that the end fact `commits` still counts them: a job that failed on its environment
         // must not ask the next turn for one more commit. A turn that stopped keeps it too.
         let keeps_base = stopped.is_some()
+            || no_turn_yet
             || last_end
                 .as_deref()
                 .is_some_and(|e| e.starts_with("failed:job:"));
@@ -1538,9 +1665,35 @@ fn retry_with(
             .counts
             .enter(&step, "retry", &now, turns, base, false);
         next.team_held = team_held.clone();
-        if stopped.is_some() {
+        // A browser or an app that a job of `before` started can be gone, because the ticket
+        // waited. So a job with `again_on_retry` runs again.
+        let mut again: Vec<String> = Vec::new();
+        if stopped.is_some() || no_turn_yet {
             next.before_done = visit.before_done.clone();
+            for (index, entry) in step.before.iter().enumerate() {
+                let job = match entry.kind {
+                    EntryKind::Job => adapter.jobs.get(&entry.name),
+                    EntryKind::Verb => None,
+                };
+                let Some(job) = job.filter(|j| j.again_on_retry) else {
+                    continue;
+                };
+                let mark = Visit::before_mark(index, &entry.label());
+                next.before_done.retain(|done| *done != mark);
+                again.push(match &job.doc {
+                    Some(doc) => format!("{} (.vision/{doc})", job.name),
+                    None => job.name.clone(),
+                });
+            }
         }
+        let again = if again.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " These jobs run again before this turn: {}. What they started for your last turn can be gone, so read their documents again and do not use the old values.",
+                again.join(", ")
+            )
+        };
         // Each turn row has the session id of its plan, also when the session never started,
         // such as in a pane that waited at a dialog. Such a session has nothing to resume, so
         // the new turn then starts a new session. A turn of the visit started the session when
@@ -1569,9 +1722,13 @@ fn retry_with(
                 }
                 next.message = Some(BY_HAND.to_string());
                 next.resume = session;
+            } else if no_turn_yet {
+                // The message says why the session stopped, and which jobs run again.
+                next.message = visit.message.clone().map(|m| format!("{m}{found}"));
+                next.resume = visit.resume.clone();
             } else if let (Some(session), Some(reason)) = (&session, &cleared.reason) {
                 next.message = Some(format!(
-                    "Your last turn of this step stopped with no result: {reason}. {who}, and this turn resumes your session. Your work of that turn is in the clone. Read the state of the clone first, then finish the step.{found}"
+                    "Your last turn of this step stopped with no result: {reason}. {who}, and this turn resumes your session. Your work of that turn is in the clone. Read the state of the clone first, then finish the step.{again}{found}"
                 ));
                 next.resume = Some(session.clone());
             } else if let Some(reason) = &cleared.reason {
@@ -1612,8 +1769,9 @@ fn retry_with(
                 ))?;
             }
             None => {
-                // A retry of the Mechanic is no action of the person: the tick records it.
-                if repaired.is_none() {
+                // A retry of the Mechanic or of a login stop is no action of the person: the
+                // tick records it.
+                if by_tick.is_none() {
                     ledger.add_human(&HumanRow {
                         at: now.clone(),
                         ticket: Some(key.to_string()),
@@ -1628,15 +1786,16 @@ fn retry_with(
                     "step": step.id, "cleared": cleared.flags, "released": released,
                     "new_visit": new_visit.as_ref().map(|v| v.seq),
                 });
-                if repaired.is_some() {
-                    detail["by"] = json!(crate::mechanic::MECHANIC);
+                if let Some(by) = by_tick {
+                    detail["by"] = json!(by.by());
                 }
-                let actor = if repaired.is_some() { "tick" } else { "user" };
-                ledger.add_event(
-                    &Event::now(actor, "retry")
-                        .ticket(key.as_str())
-                        .detail(detail),
-                )?;
+                let actor = if by_tick.is_some() { "tick" } else { "user" };
+                let mut event = Event::now(actor, "retry").ticket(key.as_str());
+                if let Some(TickRetry::Login { proof, mark }) = by_tick {
+                    detail["proof"] = json!(proof);
+                    event = event.external_id(mark);
+                }
+                ledger.add_event(&event.detail(detail))?;
             }
         }
         Ok(())
@@ -1644,10 +1803,10 @@ fn retry_with(
     ctx.log(&format!(
         "retry: {key} at the step {}{}",
         step.id,
-        if repaired.is_some() {
-            ", after a repair of the Mechanic"
-        } else {
-            ""
+        match by_tick {
+            Some(TickRetry::Repair(_)) => ", after a repair of the Mechanic",
+            Some(TickRetry::Login { .. }) => ", after the Claude login worked again",
+            None => "",
         }
     ));
     let mut text = format!("{key} goes on at the step {}", step.id);
@@ -1792,7 +1951,7 @@ fn new_branch_move(
         ticket,
         target,
         None,
-        Some(&note),
+        Why::Person(Some(&note)),
     )?);
     Ok(text)
 }
@@ -1801,6 +1960,46 @@ fn new_branch_move(
 fn moved_message(from: &str) -> String {
     format!(
         "The person moved the ticket to this step from the step {from} with `vision retry --step`. Read the state of the clone first (git status, git log, and the files that changed), then do the step."
+    )
+}
+
+/// Why a ticket moves to a step that is not its current step.
+#[derive(Clone, Copy, Debug)]
+enum Why<'a> {
+    /// The person moved it, with a note for the next turn.
+    Person(Option<&'a str>),
+    /// The person changed an answer that Vision gave alone: the cards, and what is right now.
+    Correction {
+        cards: &'a [String],
+        texts: &'a [&'a str],
+    },
+}
+
+/// The message of the first turn after a late correction.
+fn corrected_message(from: &str, texts: &[&str]) -> String {
+    format!(
+        "The person changed an answer that Vision gave alone, so the ticket came back to this step from the step {from}. {} Read the state of the clone first (git status, git log, and the files that changed) and answers.md. Change the work so that it fits the right answer, then do the step.",
+        texts.join(" ")
+    )
+}
+
+/// The move of a ticket back to the step `to` after a late correction (section 11.3), in a pass
+/// that holds the lock of the tick.
+pub(super) fn move_for_correction(
+    ctx: &Ctx,
+    ledger: &Ledger,
+    ticket: Ticket,
+    to: &Step,
+    cards: &[String],
+    texts: &[&str],
+) -> Result<String> {
+    move_ticket(
+        ctx,
+        ledger,
+        ticket,
+        to,
+        None,
+        Why::Correction { cards, texts },
     )
 }
 
@@ -1818,7 +2017,7 @@ fn move_ticket(
     mut ticket: Ticket,
     target: &Step,
     resumed: Option<&Resumed>,
-    note: Option<&str>,
+    why: Why<'_>,
 ) -> Result<String> {
     let key = ticket.key.clone();
     let from = ticket.state().to_string();
@@ -1829,11 +2028,11 @@ fn move_ticket(
     let head = ticket.clone_dir().ok().and_then(|c| head_of(&c).ok());
     let mut visit = ticket.counts.enter(target, MOVE, &now, turns, head, false);
     if matches!(target.kind, StepKind::Turn(_)) {
-        let mut message = moved_message(&from);
-        if let Some(note) = note {
-            message.push(' ');
-            message.push_str(note);
-        }
+        let message = match why {
+            Why::Person(None) => moved_message(&from),
+            Why::Person(Some(note)) => format!("{} {note}", moved_message(&from)),
+            Why::Correction { texts, .. } => corrected_message(&from, texts),
+        };
         visit.message = Some(message);
         ticket.counts.visit = Some(visit.clone());
     }
@@ -1865,19 +2064,30 @@ fn move_ticket(
                 ))?;
             }
             None => {
-                ledger.add_human(&HumanRow {
-                    at: now.clone(),
-                    ticket: Some(key.to_string()),
-                    kind: MOVE.into(),
-                    object: key.to_string(),
-                    value: Some(target.id.clone()),
-                    reason: cleared.reason.clone(),
-                    seconds: cleared.seconds,
-                })?;
-                ledger.add_event(&Event::now("user", MOVE).ticket(key.as_str()).detail(json!({
+                let mut detail = json!({
                     "from": from, "to": target.id, "cleared": cleared.flags, "released": released,
                     "n": visit.n, "seq": visit.seq,
-                })))?;
+                });
+                // The person gave the correction, which has its own row. The tick does the move.
+                let actor = match why {
+                    Why::Correction { cards, .. } => {
+                        detail["corrected"] = json!(cards);
+                        "tick"
+                    }
+                    Why::Person(_) => {
+                        ledger.add_human(&HumanRow {
+                            at: now.clone(),
+                            ticket: Some(key.to_string()),
+                            kind: MOVE.into(),
+                            object: key.to_string(),
+                            value: Some(target.id.clone()),
+                            reason: cleared.reason.clone(),
+                            seconds: cleared.seconds,
+                        })?;
+                        "user"
+                    }
+                };
+                ledger.add_event(&Event::now(actor, MOVE).ticket(key.as_str()).detail(detail))?;
             }
         }
         Ok(())
@@ -2018,10 +2228,15 @@ pub fn event_entry(e: &EventRow) -> Option<LogEntry> {
                 .map_or_else(|| "-".to_string(), slots::ordinal)
         ),
         MOVE => format!(
-            "{} moved the ticket from {} to {}",
+            "{} moved the ticket from {} to {}{}",
             e.actor,
             field("from"),
-            field("to")
+            field("to"),
+            if detail.get("corrected").is_some() {
+                " after your correction"
+            } else {
+                ""
+            }
         ),
         RESUMED => format!("{} {}", e.actor, resume::resumed_words(&detail)),
         "told" => format!(

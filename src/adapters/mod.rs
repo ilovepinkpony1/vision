@@ -57,6 +57,13 @@ pub fn job_settings(builtin: &str, job: &str) -> Option<&'static JobSettings> {
     }
 }
 
+/// Stops each app that the job app-start of a built-in adapter started in `clone`, before the
+/// clone goes to another ticket. Gives the process id of each app that it stopped. An app that
+/// the person started runs on.
+pub fn stop_apps(clone: &std::path::Path) -> Vec<i64> {
+    jira_github::jobs::stop_apps(clone)
+}
+
 /// `vision adapter-script NAME SCRIPT`: runs one call of a built-in adapter. Gives the exit
 /// code: 0 done, 1 a failure, 2 a refusal.
 pub fn run_script(name: &str, script: &str) -> u8 {

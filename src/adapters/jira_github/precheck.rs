@@ -26,6 +26,11 @@
 //! - The parts that passed: the call has `passed`, the checks of this job that passed at this
 //!   commit in an earlier run. The specs or jest with such a command do not run again. The lint
 //!   always runs.
+//! - The scope: `args.scope` of the call. `branch`, the default, gives the specs and jest each
+//!   changed file. `merge`, for a step that merges the base into the branch, gives them only the
+//!   changed files of the newest merge commit after the base: each file that differs from each
+//!   parent of the merge, and each file that a commit after the merge changed. The lint and the
+//!   migrations still check the whole branch. CI tests the rest after the push.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -34,7 +39,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
-use super::core::{clean, fail, short, splitlines, Config, Error, Res};
+use super::core::{args_of, clean, fail, short, splitlines, Config, Error, Res};
 use super::git::Git;
 use super::jobs::{
     canaries_of, last_lines, need_commits, real_path, strip_ansi, tail_chars, with_worktree, Glob,
@@ -136,6 +141,32 @@ impl Default for Precheck {
             cap: 600,
             cap_per_file: 15,
             cap_max: 1800,
+        }
+    }
+}
+
+/// The files that the specs and jest check: `args.scope` of the call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Scope {
+    /// Each changed file of the branch.
+    #[default]
+    Branch,
+    /// Only the changed files of the newest merge commit after the base, for a step that merges
+    /// the base into the branch (see [`merge_files`]).
+    Merge,
+}
+
+impl Scope {
+    /// The scope of the arguments of a call. No `scope` is the whole branch.
+    pub fn of(args: &Map<String, Value>) -> Res<Scope> {
+        match args.get("scope") {
+            None | Some(Value::Null) => Ok(Scope::Branch),
+            Some(Value::String(text)) if text == "branch" => Ok(Scope::Branch),
+            Some(Value::String(text)) if text == "merge" => Ok(Scope::Merge),
+            Some(other) => fail(format!(
+                "the precheck takes args.scope = \"merge\" or \"branch\" (the default), not {}",
+                clean(&other.to_string(), 60)
+            )),
         }
     }
 }
@@ -751,6 +782,51 @@ fn status_lines(clone: &Path) -> Res<BTreeSet<String>> {
         .collect())
 }
 
+/// The newest merge commit on the first-parent line of `head` after `base`, and its files: each
+/// file that differs from each parent of the merge, and each file that a commit after the merge
+/// changed, deleted files left out. A file that only one side of the merge changed holds the
+/// work of that side, which its own runs tested. `None` when no merge commit is there.
+fn merge_files(clone: &Path, base: &str, head: &str) -> Res<Option<(String, BTreeSet<String>)>> {
+    let range = format!("{base}..{head}");
+    let merge = Git::new(
+        &["rev-list", "--first-parent", "--merges", "-n", "1", &range],
+        Some(clone),
+    )
+    .text()?;
+    if merge.is_empty() {
+        return Ok(None);
+    }
+    let names = |from: &str, to: &str| -> Res<BTreeSet<String>> {
+        Ok(git_list(
+            clone,
+            &[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "--diff-filter=d",
+                "-z",
+                from,
+                to,
+            ],
+        )?
+        .into_iter()
+        .collect())
+    };
+    // The first word of the line is the merge, and each next word one of its parents.
+    let line = Git::new(&["rev-list", "--parents", "-n", "1", &merge], Some(clone)).text()?;
+    let mut files: Option<BTreeSet<String>> = None;
+    for parent in line.split_whitespace().skip(1) {
+        let differ = names(parent, &merge)?;
+        files = Some(match files {
+            None => differ,
+            Some(before) => before.intersection(&differ).cloned().collect(),
+        });
+    }
+    let mut files = files.unwrap_or_default();
+    files.extend(names(&merge, head)?);
+    Ok(Some((merge, files)))
+}
+
 /// Runs the precheck at the head of the ticket (see the module text).
 pub fn precheck(config: &Config, call: &Map<String, Value>) -> Res<Value> {
     let what = "the precheck";
@@ -770,6 +846,7 @@ pub fn precheck(config: &Config, call: &Map<String, Value>) -> Res<Value> {
             ))
         }
     };
+    let scope = Scope::of(&args_of(call))?;
     // The parts that passed at this commit in an earlier run of the job, by their kind and their
     // command: the executor gives them as `passed`. The specs and jest do not run again then.
     // The command names the files of the part, so a part with different files runs. The lint
@@ -841,27 +918,60 @@ pub fn precheck(config: &Config, call: &Map<String, Value>) -> Res<Value> {
     .stdout_text();
     let lines = changed_lines(&diff);
     let clones = clone_names(&clone);
-    let filtered = |globs: &[String]| -> Vec<String> {
+    // The files of the specs and jest: each changed file, or in the scope merge only the changed
+    // files of the merge. The lint and the migrations check each changed file.
+    let mut scope_note = None;
+    let (tested, of_what) = match scope {
+        Scope::Branch => (changed.clone(), "changed file"),
+        Scope::Merge => match merge_files(&clone, &base, &head)? {
+            Some((merge, files)) => {
+                let tested: Vec<String> = changed
+                    .iter()
+                    .filter(|p| files.contains(*p))
+                    .cloned()
+                    .collect();
+                scope_note = Some(format!(
+                    "The scope is the merge {}: the specs and jest check {} of the {} changed file(s), the files of the merge. These are each file that differs from each parent of the merge, and each file that a commit after the merge changed. The lint and the migrations check the whole branch. CI tests the rest after the push.",
+                    short(&merge),
+                    tested.len(),
+                    changed.len()
+                ));
+                (tested, "file of the merge")
+            }
+            None => {
+                scope_note = Some(format!(
+                    "The scope is merge, but no merge commit is on the branch after the base {}, so the specs and jest check each changed file.",
+                    short(&base)
+                ));
+                (changed.clone(), "changed file")
+            }
+        },
+    };
+    let filtered = |files: &[String], globs: &[String]| -> Vec<String> {
         if globs.is_empty() {
-            return changed.clone();
+            return files.to_vec();
         }
         let globs: Vec<Glob> = globs.iter().map(|g| Glob::new(g)).collect();
-        changed
+        files
             .iter()
             .filter(|p| globs.iter().any(|g| g.matches(p)))
             .cloned()
             .collect()
     };
-    let lint_files: Vec<Vec<String>> = pre.lint.iter().map(|l| filtered(&l.globs)).collect();
+    let lint_files: Vec<Vec<String>> = pre
+        .lint
+        .iter()
+        .map(|l| filtered(&changed, &l.globs))
+        .collect();
     let jest_files = pre
         .jest
         .as_ref()
-        .map(|j| filtered(&j.globs))
+        .map(|j| filtered(&tested, &j.globs))
         .unwrap_or_default();
     let exists = |p: &str| clone.join(p).is_file();
     let mut spec_files: Vec<String> = Vec::new();
     if pre.specs.is_some() {
-        for path in &changed {
+        for path in &tested {
             if let Some(spec) = spec_of(path, pre.specs_map, &exists) {
                 if exists(&spec) && !spec_files.contains(&spec) {
                     spec_files.push(spec);
@@ -877,6 +987,7 @@ pub fn precheck(config: &Config, call: &Map<String, Value>) -> Res<Value> {
         .collect();
     let total = pre.cap_for(checked.len());
     let mut report = Report::default();
+    report.notes.extend(scope_note);
     report.notes.push(format!(
         "The cap of the lint, the specs, and jest: {} = cap {} + cap_per_file {} x {} checked file(s), at most cap_max {}. The second run of the red specs, the red specs on the base, and the migrations are bounded by cap alone.",
         shown(total),
@@ -979,9 +1090,9 @@ pub fn precheck(config: &Config, call: &Map<String, Value>) -> Res<Value> {
     if let Some(specs) = &pre.specs {
         let command = fill(specs, &spec_files, &base, "");
         if spec_files.is_empty() {
-            report
-                .ran
-                .push("- specs: not run, because no changed file has a spec file".into());
+            report.ran.push(format!(
+                "- specs: not run, because no {of_what} has a spec file"
+            ));
         } else if passed_before("precheck-specs", &command) {
             report.ran.push(not_again("specs", &command));
         } else if hung || left().is_zero() {
@@ -1018,7 +1129,7 @@ pub fn precheck(config: &Config, call: &Map<String, Value>) -> Res<Value> {
         let command = fill(&jest.run, &jest_files, &base, "");
         if jest_files.is_empty() {
             report.ran.push(format!(
-                "- jest: `{}`: not run, because no changed file matches its globs",
+                "- jest: `{}`: not run, because no {of_what} matches its globs",
                 clean(&jest.run, 300)
             ));
         } else if passed_before("precheck-jest", &command) {
@@ -1458,6 +1569,18 @@ lint = [{ globs = ["*.rb"] }]
             err[0].contains("cap_max (10m) is below cap (20m)"),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn the_scope_is_the_whole_branch_unless_a_step_asks_for_the_merge() {
+        let of = |args: Value| Scope::of(args.as_object().unwrap()).ok();
+        assert_eq!(of(json!({})), Some(Scope::Branch));
+        assert_eq!(of(json!({"scope": null})), Some(Scope::Branch));
+        assert_eq!(of(json!({"scope": "branch"})), Some(Scope::Branch));
+        assert_eq!(of(json!({"scope": "merge"})), Some(Scope::Merge));
+        for bad in [json!("merged"), json!(""), json!(true), json!(["merge"])] {
+            assert_eq!(of(json!({ "scope": bad })), None, "{bad}");
+        }
     }
 
     #[test]

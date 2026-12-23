@@ -12,13 +12,16 @@
 //!   continues it at its step with a plain retry, which runs no rule.
 //! - A proposal of the Curator: Enter opens its review in the terminal.
 //! - A notice of a gate: Enter marks it read.
+//! - An answer that Vision gave alone: Enter keeps it, the letter of a different choice takes
+//!   that choice, and `A` makes the offered rule of a repeated choice.
 
 use super::super::chain::Owner;
 use super::super::model::{App, Card, OpenCard, Run, StopCard, Tone};
-use super::super::msg::{Effect, Key};
+use super::super::msg::{Action, Effect, Key};
 use super::super::needs::{FlagItem, NeedItem};
 use super::super::recipes;
 use super::{chain, notice, resume};
+use crate::questions::taken::{other_choice, TakenView};
 
 pub fn on_key(app: &mut App, item: &NeedItem, key: Key, fx: &mut Vec<Effect>) {
     let id = app.seq + 1;
@@ -71,11 +74,26 @@ pub fn on_key(app: &mut App, item: &NeedItem, key: Key, fx: &mut Vec<Effect>) {
         }
         (NeedItem::Proposal(proposal), Key::Enter) => Some(recipes::review(id, proposal)),
         (NeedItem::Notice(notice), Key::Enter) => Some(recipes::read_notice(id, notice)),
+        (NeedItem::Taken(taken), key) => look(taken, key).map(|act| recipes::look(id, taken, act)),
         _ => None,
     };
     if let Some(chain) = started {
         app.seq = id;
         chain::start(app, chain);
+    }
+}
+
+/// What a key does with an answer that Vision gave alone.
+fn look(item: &TakenView, key: Key) -> Option<Action> {
+    let id = item.id.clone();
+    match key {
+        Key::Enter => Some(Action::KeepAnswer { id }),
+        Key::Char('A') if item.always.is_some() => Some(Action::AlwaysAnswer { id }),
+        Key::Char(c) => other_choice(item, c).map(|choice| Action::ChangeAnswer {
+            id,
+            text: choice.label.clone(),
+        }),
+        _ => None,
     }
 }
 

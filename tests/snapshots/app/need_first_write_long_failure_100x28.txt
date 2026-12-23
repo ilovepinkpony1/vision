@@ -5,10 +5,10 @@
     │                                                                    ▼ 18 more · ↑↓ scroll │
    I│  ✗ move tracker.describe from shadow to ask                                              │
  ╭──│  · run the writes of the step refine of DEMO-12 again                                    │──╮
- │ ▸│  · a pass asks for tracker.describe again                                                │m │
+ │ ▸│  · a pass asks for tracker.describe again                                                │  │
  │  │  · check that the same write waits: tracker.describe at 1a2b3c4d5e6f                     │  │
  │  │  · approve tracker.describe at 1a2b3c4d5e6f                                              │  │
- │  │                                                                                          │m │
+ │  │                                                                                          │  │
  │  │  It did not work:                                                                        │  │
  ╰──│  line 1 of a long error that the command wrote line 2 of a long error that the command   │──╯
     │  wrote line 3 of a long error that the command wrote line 4 of a long error that the     │

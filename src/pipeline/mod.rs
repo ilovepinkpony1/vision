@@ -25,8 +25,10 @@ mod idle;
 pub mod kind;
 mod machine;
 pub mod refusals;
+mod repair;
 mod request;
 pub mod resume;
+mod rework;
 pub mod rounds;
 pub mod slots;
 pub mod state;
@@ -47,7 +49,8 @@ pub use commands::{
     LogEntry, Measures, PlanView, Report, BY_HAND,
 };
 pub use machine::{crash_point, CRASH_CODE, CRASH_ENV};
-pub use view::{drop_stopped, plan_hash, stopped_keys, TicketView, SHORT_HASH};
+pub(crate) use view::web_pages;
+pub use view::{drop_stopped, plan_hash, stopped_keys, unread_notices, TicketView, SHORT_HASH};
 
 /// `vision pick`, `take`, `plan`, `approve-plan`, `log`, `diff`, `stop`, `retry`, `report`, and
 /// `kind`.
@@ -60,6 +63,7 @@ pub fn run(ctx: &Ctx, command: PipelineCommand) -> Result<()> {
         PipelineCommand::Log { key, json } => commands::log(ctx, &key, json),
         PipelineCommand::Diff { key, json } => commands::diff(ctx, &key, json),
         PipelineCommand::Stop { key } => commands::stop(ctx, &key),
+        PipelineCommand::Remove { key } => commands::remove(ctx, &key),
         PipelineCommand::Retry {
             key,
             step,

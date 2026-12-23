@@ -878,7 +878,7 @@ mod tests {
             ticket: "DEMO-12".into(),
             step: "build".into(),
             agent: "builder".into(),
-            model: Some("claude-opus-5-5".into()),
+            model: Some("claude-opus-5-6".into()),
             started: Some("2026-11-16T14:30:00Z".into()),
             ended: Some("2026-11-16T14:41:12Z".into()),
             outcome: "held".into(),

@@ -120,7 +120,7 @@ stop_line = "Decision: drop"
 when = ["bug"]
 next = "plan-ready"
 fail = "investigate"
-cap = 2                       # the entries of this step: the third one needs the person
+cap = 2                       # the entries of this step: a third one whose check fails needs the person
 
 [[step]]
 id = "plan-ready"

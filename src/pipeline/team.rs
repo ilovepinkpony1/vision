@@ -8,12 +8,12 @@
 use ::time::OffsetDateTime;
 use anyhow::Result;
 
-use super::decide::{cap_exceeded, cap_text, decide, ops_next, List, Next};
+use super::decide::{cap_count, cap_exceeded, cap_text, decide, ops_next, List, Next};
 use super::kind::words_hold;
 use super::machine::{
-    agent_turns, cap_value, clear_limit, fall_back, flag_action, gather, move_to, op_facts,
-    open_items, request_action, run_before, serve, start_action, sync_head, write_issue, Before,
-    Ticket,
+    agent_turns, cap_value, clear_limit, fall_back, flag_action, gather, move_by_moved, move_to,
+    op_facts, open_items, request_action, run_before, serve, start_action, sync_head, write_issue,
+    Before, Ticket,
 };
 use super::state::NEEDS_YOU;
 use crate::adapter::when::Holds;
@@ -74,12 +74,13 @@ pub(crate) fn select(
     if fresh {
         if let Some(name) = &step.cap {
             if let Some(value) = cap_value(ctx, name)? {
-                if cap_exceeded(visit.n, Some(value), visit.skip_cap) {
+                let count = cap_count(visit.n, visit.cap_start);
+                if cap_exceeded(count, Some(value), visit.skip_cap) {
                     let open = open_items(ctx, ledger, ticket, step)?;
                     return Ok(vec![flag_action(
                         ticket,
                         NEEDS_YOU,
-                        &cap_text(&step.id, name, value, visit.n, &open),
+                        &cap_text(&step.id, name, value, visit.n, visit.cap_start, &open),
                     )]);
                 }
             }
@@ -171,6 +172,10 @@ pub(crate) fn select(
             Before::Done => {}
             Before::Wait => return Ok(Vec::new()),
             Before::Flag(action) => return Ok(vec![action]),
+            Before::Moved(moved) => {
+                move_by_moved(ctx, ledger, adapter, ticket, step, &moved)?;
+                return Ok(Vec::new());
+            }
         }
         write_issue(ctx, ledger, ticket)?;
     }

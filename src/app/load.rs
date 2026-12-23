@@ -67,9 +67,13 @@ pub fn local(paths: &Paths, wall: OffsetDateTime) -> Result<Local, String> {
     read().map_err(|e| format!("{e:#}"))
 }
 
-/// True for a ticket that Home shows in progress: it has a step and its end step did not run.
+/// True for a ticket that Home shows in progress: it has a step, its end step did not run, and
+/// the person did not remove it from the list.
 pub fn in_progress(row: &TicketRow) -> bool {
-    !row.state.as_deref().is_none_or(str::is_empty) && Counts::of(row).finished.is_none()
+    let counts = Counts::of(row);
+    !row.state.as_deref().is_none_or(str::is_empty)
+        && counts.finished.is_none()
+        && !counts.removed()
 }
 
 /// The local data from a context and a connection that the caller keeps, with the needs of the
@@ -116,7 +120,7 @@ fn read_local(
             needs_you: ticket
                 .needs
                 .keys()
-                .any(|k| k != crate::pipeline::view::NOTICE)
+                .any(|k| k != crate::pipeline::view::NOTICE && k != crate::pipeline::view::TAKEN)
                 || flags.iter().any(|f| f == NEEDS_YOU || f == PAUSED),
             taken: row.taken.clone(),
             view: ticket,

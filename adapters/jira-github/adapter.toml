@@ -46,6 +46,16 @@
 #                          comments of that kind of that login never wait, and its reviews and
 #                          inline comments still do. An entry splits at its last `:`, because a
 #                          login can hold `[`, `]`, and `-`. Another kind is an error.
+#   review_verdicts        The review bots whose review body starts with a verdict: a table from
+#                          a login to the words of a verdict that blocks the merge, a text or a
+#                          list of texts, such as { "review-bot[bot]" = ["before merging"] }.
+#                          Default {}. The verdict is the first line of the body with text, after
+#                          a bold lead such as **Re-review 9be04f2 → 4c1d2e3:**. A review of such
+#                          a bot that only comments asks for changes when its verdict holds one
+#                          of the words, in any case. A newer review whose verdict holds none
+#                          ends that request, but it keeps an approval. Only the newest review
+#                          body of the bot can wait, and only while its verdict blocks. For
+#                          these bodies the key wins over the kind review of ignore_logins.
 #   bot_logins             The logins of bots for review.resolve and review.minimize. A login
 #                          that ends with [bot] is always a bot. Default []. Name a review bot
 #                          here when its login has no [bot] at the end. These two verbs touch
@@ -129,7 +139,9 @@
 #   second_review_timeout  Seconds for it. Default 1100.
 #   log_tail_kb            The kilobytes that ci-log keeps of the end of each failed job log.
 #                          Default 64.
-#   http_timeout           Seconds for one HTTP call. Default 30.
+#   http_timeout           Seconds for one attempt of an HTTP call. Default 30. A GET or a GraphQL
+#                          query that gets no complete answer gets a second attempt. A write
+#                          never does.
 #
 # The secrets of [secrets] in config.toml. The executor gives them to the calls observe and act,
 # and to the jobs ci-log and comments. A child process that runs code of the project never gets
@@ -175,7 +187,12 @@
 #   ready-to-merge: merged -> done, changes or comments -> comments (a late round takes the
 #              same path), conflict -> merge-base-ready
 #   merge-base-review, merge-base-ready: Merger merges the base branch into the branch.
-#              git.push, then ci.run -> back to in-review or ready-to-merge
+#              git.push, then ci.run -> back to in-review or ready-to-merge. A merge with no
+#              conflict and no file that both sides changed starts no turn: -> push-base-review
+#              or push-base-ready
+#   push-base-review, push-base-ready: job steps, with no turn: the proof runs on the merge that
+#              the job base-merge committed. It holds: git.push, then ci.run -> back to
+#              in-review or ready-to-merge. It fails -> Merger in the merge step
 #
 # Nothing leaves the machine before the review and the local QA hold: the commits of build,
 # review, and fix-qa stay in the clone until open-pr. The steps after open-pr push their own
@@ -192,7 +209,10 @@
 # another reviewer: the ticket goes on, and a new comment or review of the person sends it back
 # to comments. in-review and ready-to-merge send conflict to
 # a merge step. Its job base-merge fetches the base branch into the base ref, such as
-# origin/main, and starts the merge of its tip into the branch in the clone, with no commit. The
+# origin/main, and starts the merge of its tip into the branch in the clone, with no commit.
+# With args = { commit = true }, the job commits a merge with no conflict and no file that both
+# sides changed, and it says moved: then `moved` of the merge step sends the ticket to a job
+# step, and no turn starts. For each other merge, the
 # job writes base-merge.md with each file with a conflict. Merger resolves the conflicts and
 # commits the merge in the clone. Then the proof runs, git.push pushes the branch, ci.run starts
 # CI at the new head, and the ticket goes back to the step that it came from. The cap merge
@@ -375,6 +395,9 @@
 # two branches that share more than one merge base. Then the merge waits in the folder too, and
 # deploy-conflict.md lists no file: Merger makes sure that the merge is right, and deploy.merge
 # commits it as git made it.
+# A branch that moved costs no second turn when the conflict stays the same: deploy.merge keeps
+# the resolved merge, and the next deploy puts its resolution into the merge at the new tip and
+# pushes it. A conflict that changed goes to Merger again.
 # With no `conflict`, such a failure sets the flag needs-you, and the merge waits in its folder
 # for the person.
 #
@@ -383,14 +406,22 @@
 # verb removes its work folder, so a retry of the verb cannot help. The step of `moved` starts
 # the work again at the new tip. The move frees the failed operations of the ticket, as
 # `vision retry --step` does, and its event names the verb and the reason. With no `moved`,
-# such a failure sets the flag needs-you.
+# such a failure sets the flag needs-you. A job of `before` can say `moved` too, when the work of
+# the step is gone, such as env-fix at a tip whose run is green or still runs with no failed job,
+# or base-merge when it committed the merge. Then no turn starts.
+#
+# `fail` of a job step names the turn step where the ticket goes when the job did not pass. The
+# turn gets the reason and the documents of the job. The `before` entries of that step do not
+# run, because the work is in the clone already. With no `fail`, such a job sets the flag
+# needs-you.
 #
 # The push of a deploy starts a run of ci_workflow at the tip of the env branch, and an env that
 # deploys only a green tip never takes a red one. `envs.staging.ci` is the state of that run
 # while the branch holds the head. An interrupt on it in deployed-staging, such as
 # interrupt = { "envs.staging.ci" = { red = "ci-staging-rerun" }, "review.state" = { ... } },
 # starts the repair. `ci.rerun` with args.env runs the failed jobs of the run at the tip of the
-# env branch, and the job `ci-log` with args.env reads the log of that run:
+# env branch, and the job `ci-log` with args.env reads the log of that run. Only one ticket at a
+# time goes through these steps for one env, and the others stay in deployed-staging:
 #
 #   [[step]]                      # the run at the tip is red: its failed jobs run once more
 #   id = "ci-staging-rerun"
@@ -410,7 +441,9 @@
 #   reads = ["env-fix.md", "ci-log.txt"]
 #   expects = ["clean", "doc:ci-fix.md"]
 #   cap = "ci_fix"
+#   cap_restart = ["qa-staging"]  # a red run after a QA on the env is a new deploy: count again
 #   next = "fixed-staging"
+#   moved = "deployed-staging"    # the run at the tip is green, or it runs with no failed job: no turn
 #
 #   [[step]]                      # the fix of code that only the env branch has goes there
 #   id = "fixed-staging"
@@ -418,6 +451,7 @@
 #   doc = "ci-fix.md"
 #   line = "Fixed in: staging"
 #   stop_line = "Fixed in: none"  # a cause outside the code: the person decides
+#   stop_retry = "deployed-staging" # a plain retry goes there: the CI of the tip decides
 #   next = "push-fix-staging"
 #   fail = "fixed-staging-branch"
 #
@@ -661,25 +695,45 @@ id = "merge-base-review"
 kind = "turn"
 agent = "merger"
 turn = "worker"
-before = ["job:base-merge"]
+before = [{ job = "base-merge", args = { commit = true } }]
 reads = ["base-merge.md", "approved-plan.md"]
 expects = ["commits", "clean", "doc:merge.md", { job = "proof", args = { plan = "{doc:approved-plan.md}" } }]
 after = ["git.push", "ci.run"]
 # No cap: each entry merges a newer tip of the base, and the job base-merge fails when the
 # branch holds the tip already, so a merge never repeats.
 next = "in-review"
+moved = "push-base-review"    # the job committed the merge: no conflict, and no file of both sides
+
+[[step]]                      # no turn: the proof of the merge that the job committed, and the push
+id = "push-base-review"
+kind = "job"
+job = "proof"
+args = { plan = "{doc:approved-plan.md}" }
+after = ["git.push", "ci.run"]
+next = "in-review"
+fail = "merge-base-review"    # Merger repairs the merge
 
 [[step]]                      # the same merge for a pull request that waits for its merge
 id = "merge-base-ready"
 kind = "turn"
 agent = "merger"
 turn = "worker"
-before = ["job:base-merge"]
+before = [{ job = "base-merge", args = { commit = true } }]
 reads = ["base-merge.md", "approved-plan.md"]
 expects = ["commits", "clean", "doc:merge.md", { job = "proof", args = { plan = "{doc:approved-plan.md}" } }]
 after = ["git.push", "ci.run"]
 # No cap, as merge-base-review.
 next = "ready-to-merge"
+moved = "push-base-ready"     # as merge-base-review
+
+[[step]]                      # as push-base-review
+id = "push-base-ready"
+kind = "job"
+job = "proof"
+args = { plan = "{doc:approved-plan.md}" }
+after = ["git.push", "ci.run"]
+next = "ready-to-merge"
+fail = "merge-base-ready"     # Merger repairs the merge
 
 [[step]]
 id = "done"
@@ -828,6 +882,7 @@ about = "The end of the log of each failed job of a CI run as ci-log-<run>.txt. 
 #   secrets = true                       # optional: each secret of [secrets], by its name
 #   timeout = 600                        # seconds. The default is 300.
 #   about = "..."                        # optional: a turn can ask for the job (see below)
+#   again_on_retry = true                # optional: the job runs again on a retry (see below)
 #
 # The command runs with `sh -c` in the clone of the ticket, or in the adapter folder when the
 # ticket has no clone. It gets VISION_KEY, VISION_CLONE, VISION_BRANCH, VISION_HEAD, and
@@ -849,6 +904,12 @@ about = "The end of the log of each failed job of a CI run as ci-log-<run>.txt. 
 # At the time limit, the executor stops the command. A step names the job as any other job:
 # before = ["job:regression"], or "job:regression" in expects. A command with the name of a job
 # above, such as proof, replaces that job.
+#
+# When a turn stops with no result, such as at an expired login, a retry goes on with its visit,
+# and the jobs of before that passed do not run again. Set again_on_retry = true for a job that
+# starts something that can stop while the ticket waits, such as a browser or an app. Each job
+# of this file can have the key. Never set it for a job that changes the clone, such as
+# base-merge.
 
 # The job precheck runs the lint, the specs, and the migrations of the project on this machine
 # before a push, so that a failure shows here and not in CI. A step names it in expects before
@@ -902,6 +963,13 @@ about = "The end of the log of each failed job of a CI run as ci-log-<run>.txt. 
 # does not run again: only a part that failed, or that the cap stopped, runs. The lint always
 # runs, because its result is also a result of the changed lines.
 #
+# A step that merges the base into the branch can name the job with the scope merge:
+# expects = [..., { job = "precheck", args = { scope = "merge" } }]. The specs and jest then check
+# only the files of the newest merge commit after the base. These are each changed file that
+# differs from each parent of the merge, and each changed file of a commit after the merge. The
+# lint and the migrations still check the whole branch, and CI tests the rest after the push.
+# With no merge commit after the base, the job checks each changed file and says so.
+#
 # The job writes precheck.md: what ran, the offenses on changed lines, the red specs and which
 # are not ours or not stable, the migrations, the cap, and what did not finish. A turn whose end
 # fact the job failed gets precheck.md in its facts file.
@@ -909,8 +977,11 @@ about = "The end of the log of each failed job of a CI run as ci-log-<run>.txt. 
 [jobs.proof]
 timeout = 3600
 
+# The app can stop while a ticket waits for the person, such as when another ticket gets the clone.
+# If the app still answers at the same head, the job starts nothing.
 [jobs.app-start]
 timeout = 300
+again_on_retry = true
 
 [jobs.second-review]
 timeout = 1200
@@ -924,7 +995,8 @@ timeout = 300
 secrets = true
 
 # base-merge fetches the base branch with FORGE_TOKEN and starts its merge in the clone. It runs
-# git only, with no hook of the project.
+# git only, with no hook of the project. args = { commit = true } of a merge step lets it commit
+# a merge with no conflict and no file that both sides changed.
 [jobs.base-merge]
 timeout = 900
 secrets = true

@@ -299,6 +299,13 @@ pub enum PipelineCommand {
         key: TicketKey,
     },
 
+    /// Stop a ticket and remove it from the list. Its branch and its pull request stay
+    #[command(display_order = 20)]
+    Remove {
+        /// The ticket key, such as DEMO-12
+        key: TicketKey,
+    },
+
     /// Start the step of a ticket again, or move the ticket to another step
     #[command(display_order = 21)]
     Retry {
@@ -347,6 +354,7 @@ impl PipelineCommand {
             PipelineCommand::Log { .. } => "log",
             PipelineCommand::Diff { .. } => "diff",
             PipelineCommand::Stop { .. } => "stop",
+            PipelineCommand::Remove { .. } => "remove",
             PipelineCommand::Retry { .. } => "retry",
             PipelineCommand::Report { .. } => "report",
             PipelineCommand::Kind { .. } => "kind",
@@ -445,6 +453,12 @@ pub enum QuestionsCommand {
         /// Print JSON instead of a table
         #[arg(long)]
         json: bool,
+        /// Keep the answer to the card ID, such as Q-0012, so that it no longer waits for a look
+        #[arg(long, value_name = "ID", conflicts_with_all = ["days", "json"])]
+        ok: Option<String>,
+        /// Keep the answer to the card ID, and make the rule that the Judge offers for it
+        #[arg(long, value_name = "ID", conflicts_with_all = ["days", "json", "ok"])]
+        always: Option<String>,
     },
 
     /// Replace an answer of the Judge with the right answer
@@ -1029,6 +1043,7 @@ mod tests {
             &["tell", "DEMO-12", "use the old export"],
             &["diff", "DEMO-12"],
             &["stop", "DEMO-12"],
+            &["remove", "DEMO-12"],
             &["retry", "DEMO-12"],
             &["retry", "DEMO-12", "--step", "in-review"],
             &["needs"],

@@ -1,0 +1,28 @@
+ ‹  ›  ◆ VISION                                   engine ● on   5h ━━━━━━ 31%  7d ━━━━━━ 71%  14:30
+────────────────────────────────────────────────────────────────────────────────────────────────────
+
+    needs you   DEMO-12 at build · builder asks: Must the export keep t…   U unblock all  n needs
+    ╭─ DEMO-12 · 1 of 2 · Vision answered Q-0002 ──────────────────────────────────────────────╮
+   I│                                                                                          │
+ ╭──│  Must the export keep the order of the columns?                                          │──╮
+ │ ▸│                                                                                          │  │
+ │  │  ✓ a  Keep the order: the file has the columns of the table, in the same order           │  │
+ │  │    b  Sort by name: the file sorts the columns by their names                            │  │
+ │  │                                                                                          │  │
+ │  │  Your past choice: D-0004.                                                               │  │
+ ╰──│  The code of the table sets the order.                                                   │──╯
+    │                                                                                          │
+    │  Always do this?                                                                         │
+    │  When a file shows a table, make sure that it keeps the order of the columns.            │
+    │                                                                                          │
+    │  The ticket goes on in the meantime. If you change the answer before the merge, Vision   │
+    │  changes the work.                                                                       │
+    │                                                                                          │
+    │  enter keep it    b take that choice    A always do this    C discuss with Claude        │
+    │  esc later                                                                               │
+    │                                                                                          │
+  TH╰────────────────────────────────────────────────────────────────────────── U unblock all ─╯
+
+
+ ↑↓ move   enter open   x remove   tab tabs   n needs   m models   s stats   p pause   q quit
+

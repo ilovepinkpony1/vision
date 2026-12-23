@@ -3,7 +3,7 @@
 
    In progress 1    To take 2    Ready to merge 0       1 ticket · Vision moves it while this window is open
  ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────╮
- │ ▸ DEMO-3      Rename the setting of the weekly email                                       $2.50   5h 0m │
+ │ ▸ DEMO-3      Rename the setting of the weekly email                                                     │
  │              ●━●━●━●━◉─○─○─○─○─○─○─○─○  review · stopped · Enter continues it                           │
  ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 
@@ -28,5 +28,5 @@
   THIS WEEK   $23.84 spent    2 tickets finished    11 of 14 questions answered without you
 
 
- ↑↓ move   enter open or start   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
+ ↑↓ move   enter open   x remove   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
 

@@ -71,6 +71,7 @@ mod tests {
             eligible: true,
             reason: String::new(),
             taken: None,
+            removed: None,
             branch: None,
             pr: None,
         }

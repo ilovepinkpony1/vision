@@ -31,10 +31,10 @@ fn rfc(seconds: i64) -> String {
 pub fn team() -> Vec<Member> {
     [
         ("scout", "claude-fable-5-2", "high"),
-        ("builder", "claude-opus-5-5", "xhigh"),
-        ("reviewer", "claude-opus-5-5", "max"),
-        ("tester", "claude-opus-5-5", "high"),
-        ("shepherd", "claude-opus-5-5", "high"),
+        ("builder", "claude-opus-5-6", "xhigh"),
+        ("reviewer", "claude-opus-5-6", "max"),
+        ("tester", "claude-opus-5-6", "high"),
+        ("shepherd", "claude-opus-5-6", "high"),
         ("judge", "claude-fable-5-2", "high"),
         ("curator", "claude-fable-5-2", "high"),
     ]
@@ -150,7 +150,7 @@ pub fn timeline() -> Vec<LogEntry> {
             "started",
             "builder",
             Some(plan),
-            json!({"step": "plan", "model": "claude-opus-5-5", "effort": "xhigh"}),
+            json!({"step": "plan", "model": "claude-opus-5-6", "effort": "xhigh"}),
         ),
         entry(
             330,
@@ -190,7 +190,7 @@ pub fn timeline() -> Vec<LogEntry> {
             "started",
             "builder",
             Some(TURN),
-            json!({"step": "build", "model": "claude-opus-5-5", "effort": "xhigh"}),
+            json!({"step": "build", "model": "claude-opus-5-6", "effort": "xhigh"}),
         ),
     ]
 }
@@ -254,7 +254,7 @@ pub fn events() -> Vec<(i64, StreamEvent)> {
             tools: Vec::new(),
             permission_mode: None,
             mcp_servers: Vec::new(),
-            model: Some("claude-opus-5-5".into()),
+            model: Some("claude-opus-5-6".into()),
         }),
         (1445, tool("Read", json!({"file_path": "src/report/export.py"}))),
         (1452, tool("Grep", json!({"pattern": "def export_month", "path": "src"}))),

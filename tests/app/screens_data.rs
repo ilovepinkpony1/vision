@@ -144,7 +144,7 @@ fn the_model_table_shows_a_pin_and_a_reset_of_the_commands() {
             "model",
             "set",
             "scout",
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             "--effort",
             "max",
         ])
@@ -154,7 +154,7 @@ fn the_model_table_shows_a_pin_and_a_reset_of_the_commands() {
     assert!(scout.since.is_some());
     assert_eq!(
         (scout.model.as_str(), scout.effort.as_str()),
-        ("claude-opus-5-5", "max")
+        ("claude-opus-5-6", "max")
     );
     assert_eq!(scout.default_model, "claude-fable-5-2");
 
@@ -232,4 +232,57 @@ fn a_notice_of_the_ledger_loads_as_its_card_and_never_marks_the_ticket() {
         .expect_code(0);
     let items = vision::app::load_needs::needs(&paths).unwrap();
     assert!(!items.iter().any(|i| matches!(i, NeedItem::Notice(_))));
+}
+
+#[test]
+fn a_recommended_answer_loads_as_its_card_and_never_marks_the_ticket() {
+    use vision::app::needs::NeedItem;
+
+    let world = World::new();
+    simple_scenarios(&world);
+    world.run(&["take", KEY]).expect_code(0);
+    world.tick_to("plan-ready");
+    let hash = {
+        let plan = world.run(&["plan", KEY]);
+        super::pipeline_support::plan_hash_of(&plan.stdout)
+    };
+    let turn = world.ledger().step_turn_ids(KEY, "plan").unwrap()[0].clone();
+    let card = r#"{"text": "Floats?", "recommended": 0, "options": [{"label": "No", "means": "Only integers."}, {"label": "Yes", "means": "Floats too."}]}"#;
+    let answer = r#"{"choice": 0, "text": "No", "by": "judge", "why": "R", "when": ""}"#;
+    world
+        .ledger()
+        .conn()
+        .execute(
+            "INSERT INTO questions (id, ticket, turn, card, state, outcome, basis, proposal, answer, created, answered)
+             VALUES ('Q-0001', ?1, ?2, ?3, 'answered', 'answer', 'recommendation', '{}', ?4, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [KEY, &turn, card, answer],
+        )
+        .unwrap();
+    let paths = world.ctx().paths;
+    let items = vision::app::load_needs::needs(&paths).unwrap();
+    let Some(NeedItem::Taken(taken)) = items.last() else {
+        panic!("the answer comes after the plan: {items:?}");
+    };
+    assert_eq!(items.len(), 2, "{items:?}");
+    assert_eq!((taken.id.as_str(), taken.choice), ("Q-0001", Some(1)));
+    assert!(taken.recommended);
+
+    // After the approval, only the answer waits, and it does not mark the ticket.
+    world.run(&["approve-plan", KEY, &hash]).expect_code(0);
+    let row = || {
+        let local = vision::app::load::local(&paths, OffsetDateTime::now_utc()).unwrap();
+        local
+            .tickets
+            .into_iter()
+            .find(|t| t.view.key == KEY)
+            .unwrap()
+    };
+    let held = row();
+    assert_eq!(held.view.needs.get("answer"), Some(&1));
+    assert!(!held.needs_you, "{:?}", held.view.needs);
+    assert!(!held.view.now.contains("needs you"), "{}", held.view.now);
+
+    world.run(&["answers", "--ok", "Q-0001"]).expect_code(0);
+    assert_eq!(row().view.needs.get("answer"), None);
+    assert!(vision::app::load_needs::needs(&paths).unwrap().is_empty());
 }

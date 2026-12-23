@@ -108,6 +108,7 @@ pub fn card_place(card: &Card) -> String {
         }
         Card::Error { title, .. } => format!("error {title}"),
         Card::Stop(c) => format!("stop {} {}", c.key, c.step),
+        Card::Remove(c) => format!("remove {} {}", c.key, c.step),
         Card::Retry(c) => format!("retry {} {}", c.key, c.step),
         Card::Open(c) => format!("open {}", c.key),
         Card::Opened(c) => format!("opened {}", c.key),

@@ -11,8 +11,9 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
-use super::card::{index_of_letter, letter};
+use super::card::{first_sentence, index_of_letter, letter};
 use super::commands::{answer_card, answered_line, mark_needless, PersonAnswer};
+use super::taken::{self, Look, TakenView};
 use super::{needless_text, Agents, Question, Reply};
 use crate::cli::Needless;
 use crate::ctx::Ctx;
@@ -126,7 +127,9 @@ impl Keys for TerminalKeys {
             match byte[0] {
                 b'\r' | b'\n' => return Ok(Key::Enter),
                 3 | 4 => return Ok(Key::Quit),
-                b if b.is_ascii_lowercase() || b == b'-' => return Ok(Key::Char(char::from(b))),
+                b if b.is_ascii_lowercase() || matches!(b, b'-' | b'?' | b'+') => {
+                    return Ok(Key::Char(char::from(b)))
+                }
                 // Escape sequences, capitals, and other bytes do nothing.
                 _ => continue,
             }
@@ -233,6 +236,8 @@ struct NeedsView {
     cards: Vec<CardView>,
     others: Vec<OtherView>,
     notices: Vec<NoticeView>,
+    /// The answers that Vision gave alone, and the offers of a rule, until the person looks.
+    taken: Vec<TakenView>,
 }
 
 /// The command that marks a notice as read.
@@ -273,6 +278,7 @@ pub(crate) fn command_for(need: &Need) -> String {
         NeedKind::Flag => format!("vision log {ticket}, then vision retry {ticket}"),
         NeedKind::Proposal => format!("vision memory review --proposal {}", need.id),
         NeedKind::Notice => read_command(&need.id),
+        NeedKind::Taken => super::taken::command(&need.id),
     }
 }
 
@@ -284,6 +290,7 @@ fn kind_name(kind: NeedKind) -> &'static str {
         NeedKind::Flag => "flag",
         NeedKind::Proposal => "proposal",
         NeedKind::Notice => "notice",
+        NeedKind::Taken => "answer",
     }
 }
 
@@ -295,6 +302,20 @@ fn card_command(question: &Question) -> String {
             question.row.id
         ),
     }
+}
+
+/// The choices of a card, as data.
+pub(super) fn choice_views(card: &super::Card) -> Vec<ChoiceView> {
+    card.options
+        .iter()
+        .enumerate()
+        .map(|(i, o)| ChoiceView {
+            n: i + 1,
+            letter: letter(i),
+            label: o.label.trim().to_string(),
+            means: o.means.trim().to_string(),
+        })
+        .collect()
 }
 
 fn card_view(question: &Question) -> CardView {
@@ -309,17 +330,7 @@ fn card_view(question: &Question) -> CardView {
         question: card.text.trim().to_string(),
         context: card.context.trim().to_string(),
         example: card.example.trim().to_string(),
-        choices: card
-            .options
-            .iter()
-            .enumerate()
-            .map(|(i, o)| ChoiceView {
-                n: i + 1,
-                letter: letter(i),
-                label: o.label.trim().to_string(),
-                means: o.means.trim().to_string(),
-            })
-            .collect(),
+        choices: choice_views(card),
         recommended: card.recommended_index().map(|i| i + 1),
         why: card.why.trim().to_string(),
         evidence: card.evidence.trim().to_string(),
@@ -353,7 +364,8 @@ pub fn needs_command(ctx: &Ctx, json: bool) -> Result<()> {
     }
     let cards = waiting_cards(&ledger)?;
     let others = others(ctx, &ledger)?;
-    let notices = ledger.unread_notices()?;
+    let notices = pipeline::unread_notices(&ledger)?;
+    let taken = taken::taken_views(&ledger)?;
     if json {
         let view = NeedsView {
             cards: cards.iter().map(card_view).collect(),
@@ -368,11 +380,12 @@ pub fn needs_command(ctx: &Ctx, json: bool) -> Result<()> {
                 })
                 .collect(),
             notices: notices.iter().map(NoticeView::of).collect(),
+            taken,
         };
         println!("{}", serde_json::to_string_pretty(&view)?);
         return Ok(());
     }
-    print!("{}", list_text(&cards, &others, &notices));
+    print!("{}", list_text(&cards, &others, &notices, &taken));
     Ok(())
 }
 
@@ -467,9 +480,103 @@ fn notices_text(notices: &[NoticeRow]) -> String {
     out
 }
 
+/// The lines of the answers that wait for a look, each with its commands.
+fn taken_text(taken: &[TakenView]) -> String {
+    if taken.is_empty() {
+        return String::new();
+    }
+    let mut out = match taken.len() {
+        1 => "\n1 answer waits for your look. The ticket goes on in the meantime:\n".to_string(),
+        n => format!("\n{n} answers wait for your look. The tickets go on in the meantime:\n"),
+    };
+    for item in taken {
+        out.push_str(&format!(
+            "  {}  {}  {}\n    {}: {}\n    {}\n",
+            item.id,
+            item.ticket,
+            short(&item.question, 160),
+            if item.alone {
+                "Vision took"
+            } else {
+                "You took"
+            },
+            short(&item.answer, 80),
+            item.origin()
+        ));
+        if let Some(rule) = &item.always {
+            out.push_str(&format!(
+                "    Always do this? {rule}\n    run: vision answers --always {}\n",
+                item.id
+            ));
+        }
+        out.push_str(&format!("    run: {}\n", item.command));
+    }
+    out
+}
+
+/// The pass over the answers that wait for a look, one key for each. Gives false when the
+/// person left.
+fn look(
+    ctx: &Ctx,
+    ledger: &Ledger,
+    memory: &Memory,
+    keys: &mut dyn Keys,
+    out: &mut dyn Write,
+) -> Result<bool> {
+    let items = taken::taken_views(ledger)?;
+    if items.is_empty() {
+        return Ok(true);
+    }
+    writeln!(
+        out,
+        "\n{} answer(s) wait for your look. The tickets go on in the meantime.",
+        items.len()
+    )?;
+    for (n, item) in items.iter().enumerate() {
+        write!(out, "{}", taken::item_text(item, n + 1, items.len()))?;
+        let act = loop {
+            write!(out, "> ")?;
+            out.flush()?;
+            match keys.key()? {
+                Key::Quit | Key::Char('q') => {
+                    writeln!(out, "q")?;
+                    return Ok(false);
+                }
+                Key::Enter => break Some(Look::Keep),
+                Key::Char('s') => break None,
+                Key::Char('+') if item.always.is_some() => break Some(Look::Always),
+                Key::Char(c) => match taken::other_choice(item, c) {
+                    Some(choice) => break Some(Look::Change(Reply::Choice(choice.n - 1))),
+                    None => {
+                        writeln!(out)?;
+                        writeln!(
+                            out,
+                            "Press Enter, the letter of a different choice, s, or q."
+                        )?;
+                    }
+                },
+            }
+        };
+        writeln!(out)?;
+        let Some(act) = act else {
+            continue;
+        };
+        match taken::apply(ctx, ledger, memory, &item.id, &act) {
+            Ok(line) => writeln!(out, "{line}")?,
+            Err(e) => writeln!(out, "Not saved: {e:#}")?,
+        }
+    }
+    Ok(true)
+}
+
 /// The list of `vision needs` without a terminal.
-fn list_text(cards: &[Question], others: &[Need], notices: &[NoticeRow]) -> String {
-    if cards.is_empty() && others.is_empty() && notices.is_empty() {
+fn list_text(
+    cards: &[Question],
+    others: &[Need],
+    notices: &[NoticeRow],
+    taken: &[TakenView],
+) -> String {
+    if cards.is_empty() && others.is_empty() && notices.is_empty() && taken.is_empty() {
         return "Nothing waits for you.\n".into();
     }
     let mut out = String::new();
@@ -493,7 +600,7 @@ fn list_text(cards: &[Question], others: &[Need], notices: &[NoticeRow]) -> Stri
                     "  {}) {}: {}\n",
                     i + 1,
                     o.label.trim(),
-                    o.means.trim()
+                    first_sentence(&o.means)
                 ));
             }
             if let Some(p) = q.proposal() {
@@ -514,19 +621,84 @@ fn list_text(cards: &[Question], others: &[Need], notices: &[NoticeRow]) -> Stri
             ));
         }
     }
-    let notices = notices_text(notices);
+    let rest = format!("{}{}", taken_text(taken), notices_text(notices));
     out.push_str(if out.is_empty() {
-        notices.trim_start_matches('\n')
+        rest.trim_start_matches('\n')
     } else {
-        &notices
+        &rest
     });
     out
 }
 
-/// The text of one card in the view.
-fn card_text(question: &Question, n: usize, of: usize) -> String {
+/// The short text of one card in the view: the question, what each choice changes in one
+/// sentence, and the choice that Enter takes. `?` shows [`card_text`].
+fn short_text(question: &Question, n: usize, of: usize) -> String {
     let card = &question.card;
-    let mut out = format!(
+    let mark = |i: usize| letter(i).map_or_else(|| format!("{}.", i + 1), |l| format!("{l})"));
+    let mut out = head_text(question, n, of);
+    out.push('\n');
+    let proposal = question.proposal();
+    let proposed = proposal.as_ref().and_then(|p| p.choice(card));
+    for (i, o) in card.options.iter().enumerate() {
+        let note = match (proposed == Some(i), card.recommended_index() == Some(i)) {
+            (true, true) => "  <- the Judge and the agent",
+            (true, false) => "  <- the Judge",
+            (false, true) => "  <- recommended",
+            (false, false) => "",
+        };
+        out.push_str(&format!(
+            "  {} {}: {}{note}\n",
+            mark(i),
+            o.label.trim(),
+            first_sentence(&o.means)
+        ));
+    }
+    if let (Some(p), None) = (&proposal, proposed) {
+        out.push_str(&format!("\nThe Judge proposes {}\n", p.text(card)));
+    }
+    let why = match &proposal {
+        Some(_) => question
+            .view
+            .judge
+            .as_ref()
+            .map_or("", |e| e.reason.as_str()),
+        None if card.recommended_index().is_some() => card.why.as_str(),
+        None => "",
+    };
+    if !why.trim().is_empty() {
+        out.push_str(&format!("\nWhy: {}\n", first_sentence(why)));
+    }
+    let enter = match enter_reply(question) {
+        Some(Reply::Choice(i)) => format!("Enter takes {} ", mark(i)),
+        Some(Reply::Text(_)) => "Enter accepts the proposal".to_string(),
+        None => String::new(),
+    };
+    let enter = match enter.trim() {
+        "" => String::new(),
+        text => format!("{text}, "),
+    };
+    let keys = format!(
+        "{enter}a letter picks a choice, ? shows the details, t types an answer, - marks it as needless, s skips, q leaves"
+    );
+    let mut chars = keys.chars();
+    let keys: String = chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default();
+    out.push_str(&format!("\n{keys}.\n"));
+    out
+}
+
+/// The answer that Enter takes: the proposal of the Judge, else the recommended choice.
+fn enter_reply(question: &Question) -> Option<Reply> {
+    question
+        .proposal()
+        .or_else(|| question.card.recommended_index().map(Reply::Choice))
+}
+
+/// The first lines of a card: its id, its ticket, who asks, and the question.
+fn head_text(question: &Question, n: usize, of: usize) -> String {
+    format!(
         "\n{}  {}  {} asks{}  ({n} of {of})\n\n{}\n",
         question.row.id,
         question.row.ticket,
@@ -536,8 +708,14 @@ fn card_text(question: &Question, n: usize, of: usize) -> String {
         } else {
             format!(" in the step {}", question.step)
         },
-        card.text.trim()
-    );
+        question.card.text.trim()
+    )
+}
+
+/// The whole text of one card in the view.
+fn card_text(question: &Question, n: usize, of: usize) -> String {
+    let card = &question.card;
+    let mut out = head_text(question, n, of);
     if !card.context.trim().is_empty() {
         out.push_str(&format!("\nWhy it is asked: {}\n", card.context.trim()));
     }
@@ -591,13 +769,6 @@ fn card_text(question: &Question, n: usize, of: usize) -> String {
             }
         }
     }
-    let keys =
-        "a letter picks a choice, t types an answer, - marks it as needless, s skips, q leaves";
-    if question.proposal().is_some() {
-        out.push_str(&format!("\nEnter accepts the proposal, {keys}.\n"));
-    } else {
-        out.push_str(&format!("\nKeys: {keys}.\n"));
-    }
     out
 }
 
@@ -609,7 +780,12 @@ enum Act {
     Leave,
 }
 
-fn read_act(question: &Question, keys: &mut dyn Keys, out: &mut dyn Write) -> Result<Act> {
+fn read_act(
+    question: &Question,
+    (n, of): (usize, usize),
+    keys: &mut dyn Keys,
+    out: &mut dyn Write,
+) -> Result<Act> {
     loop {
         write!(out, "> ")?;
         out.flush()?;
@@ -619,16 +795,27 @@ fn read_act(question: &Question, keys: &mut dyn Keys, out: &mut dyn Write) -> Re
                 writeln!(out, "q")?;
                 return Ok(Act::Leave);
             }
-            Key::Enter => match question.proposal() {
-                Some(p) => {
-                    writeln!(out, "the proposal of the Judge")?;
-                    return Ok(Act::Reply(p));
+            Key::Enter => match enter_reply(question) {
+                Some(reply) => {
+                    let from = match question.proposal() {
+                        Some(_) => "the proposal of the Judge",
+                        None => "the recommended choice",
+                    };
+                    writeln!(out, "{from}: {}", reply.text(&question.card))?;
+                    return Ok(Act::Reply(reply));
                 }
                 None => {
                     writeln!(out)?;
-                    writeln!(out, "There is no proposal. Press a letter, t, -, s, or q.")?;
+                    writeln!(
+                        out,
+                        "The card recommends no choice. Press a letter, ?, t, -, s, or q."
+                    )?;
                 }
             },
+            Key::Char('?') => {
+                writeln!(out, "?")?;
+                write!(out, "{}", card_text(question, n, of))?;
+            }
             Key::Char('s') => {
                 writeln!(out, "s")?;
                 return Ok(Act::Skip);
@@ -709,9 +896,9 @@ pub(crate) fn review(
             _ => continue,
         };
         ledger.set_question_shown(&question.row.id, &crate::util::time::now_rfc3339())?;
-        write!(out, "{}", card_text(&question, n + 1, of))?;
+        write!(out, "{}", short_text(&question, n + 1, of))?;
         let shown = Instant::now();
-        let act = read_act(&question, keys, out)?;
+        let act = read_act(&question, (n + 1, of), keys, out)?;
         let seconds = i64::try_from(shown.elapsed().as_secs()).ok();
         let result = match act {
             Act::Leave => {
@@ -750,6 +937,9 @@ pub(crate) fn review(
             if left { ", and you left the rest" } else { "" }
         )?;
     }
+    if !left {
+        look(ctx, ledger, memory, keys, out)?;
+    }
     let others = others(ctx, ledger).context("could not read the other needs")?;
     if !others.is_empty() {
         writeln!(out, "\nOther things wait for you:")?;
@@ -764,9 +954,7 @@ pub(crate) fn review(
             )?;
         }
     }
-    let notices = ledger
-        .unread_notices()
-        .context("could not read the notices")?;
+    let notices = pipeline::unread_notices(ledger).context("could not read the notices")?;
     write!(out, "{}", notices_text(&notices))?;
     out.flush()?;
     Ok(())
@@ -848,19 +1036,20 @@ mod tests {
     #[test]
     fn the_view_takes_each_kind_of_answer_one_key_at_a_time() {
         let (_dir, ctx, ledger, memory) = setup();
-        let script = "\nBecause.\n\nx\nb\n\nAlways.\n-\nt\nt\nUse JSON\n\n\ns\nq\n";
+        let script = "?\n\nBecause.\n\nx\nb\n\nAlways.\n-\nt\nt\nUse JSON\n\n\ns\nq\n";
         let mut keys = LineKeys::new(script.as_bytes());
         let mut out = Vec::new();
         review(&ctx, &ledger, &memory, &mut keys, &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         for part in [
             "Q-0001  DEMO-12  builder asks in the step plan  (1 of 6)\n\nQuestion 1?\n",
+            "  a) CSV: plain  <- the Judge and the agent\n  b) XLSX: sheet\n\nWhy: P-001 fits.\n",
+            "  a) CSV: plain  <- recommended\n  b) XLSX: sheet\n\nWhy: Finance imports CSV.\n",
+            "Enter takes a), a letter picks a choice, ? shows the details",
+            // `?` shows the whole card.
             "Why it is asked: The export button.\nExample: The March report.\n",
-            "  a) CSV: plain\n  b) XLSX: sheet\n",
             "The agent recommends a) CSV: Finance imports CSV.\nEvidence: src/export.rs:12\n",
             "The Judge proposes a) CSV: P-001 fits.\nIts sources: P-001\n",
-            "Enter accepts the proposal, a letter picks a choice",
-            "The Judge sent it to you: rule 1: the topic `money` is in judge.always_ask",
             "No choice has the letter x.",
             "Saved the answer to Q-0001 as D-0001.",
             "Marked Q-0003 as needless.",
@@ -904,23 +1093,160 @@ mod tests {
     }
 
     #[test]
-    fn enter_with_no_proposal_does_nothing_and_the_end_of_input_leaves() {
+    fn enter_takes_the_recommended_choice_and_a_card_with_none_needs_a_letter() {
         let (_dir, ctx, ledger, memory) = setup();
         ledger
             .conn()
-            .execute_batch("UPDATE questions SET state = 'needless' WHERE id <> 'Q-0002'")
+            .execute_batch(
+                "UPDATE questions SET state = 'needless' WHERE id NOT IN ('Q-0002', 'Q-0003');
+                 UPDATE questions SET card = json_remove(card, '$.recommended') WHERE id = 'Q-0003'",
+            )
             .unwrap();
-        let mut keys = LineKeys::new("\n".as_bytes());
+        let mut keys = LineKeys::new("\n\n\n\n".as_bytes());
         let mut out = Vec::new();
         review(&ctx, &ledger, &memory, &mut keys, &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("There is no proposal."), "{text}");
-        assert!(!text.contains("Enter accepts the proposal"), "{text}");
+        assert!(text.contains("the recommended choice: CSV"), "{text}");
+        assert!(text.contains("The card recommends no choice."), "{text}");
         assert!(
-            text.contains("0 answered, 0 skipped, and you left the rest."),
+            text.contains("1 answered, 0 skipped, and you left the rest."),
             "{text}"
         );
-        assert_eq!(ledger.question("Q-0002").unwrap().unwrap().state, "asked");
+        assert_eq!(
+            ledger.question("Q-0002").unwrap().unwrap().state,
+            "answered"
+        );
+        assert_eq!(ledger.question("Q-0003").unwrap().unwrap().state, "asked");
+    }
+
+    /// Makes the card `id` an answer that Vision gave alone.
+    fn taken(ledger: &Ledger, id: &str, basis: &str, always: Option<&str>) {
+        let view = json!({"judge": {"card": id, "outcome": "answer", "choice": 0, "basis": "decision",
+            "sources": ["D-0001"], "sure": true, "reason": "It fits.", "always": always}, "rule": null});
+        let answer =
+            json!({"choice": 0, "text": "CSV", "by": "judge", "why": "It fits.", "when": ""});
+        ledger
+            .conn()
+            .execute(
+                "UPDATE questions SET state = 'answered', outcome = 'answer', basis = ?2, proposal = ?3,
+                     sources = ?4, answer = ?5, answered = '2026-11-10T11:00:00Z' WHERE id = ?1",
+                rusqlite::params![
+                    id,
+                    basis,
+                    view.to_string(),
+                    if basis == "recommendation" { "[]" } else { r#"["D-0001"]"# },
+                    answer.to_string()
+                ],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn an_answer_that_vision_gave_alone_waits_until_the_person_keeps_or_changes_it() {
+        let (_dir, ctx, ledger, memory) = setup();
+        memory
+            .add_decision(&crate::memory::NewDecision::answer(
+                Writer::Person("user".into()),
+                "CSV or XLSX?",
+                "CSV",
+            ))
+            .unwrap();
+        ledger
+            .conn()
+            .execute_batch("UPDATE questions SET state = 'needless'")
+            .unwrap();
+        taken(&ledger, "Q-0001", "recommendation", None);
+        taken(&ledger, "Q-0002", "recommendation", None);
+        taken(
+            &ledger,
+            "Q-0003",
+            "decision",
+            Some("When a report is exported, make sure that it is CSV, because Finance imports it"),
+        );
+        taken(&ledger, "Q-0004", "decision", None);
+        let views = taken::taken_views(&ledger).unwrap();
+        assert_eq!(views.len(), 4);
+        assert!(views[0].recommended && views[0].always.is_none());
+        assert_eq!(views[3].origin(), "Your past choice: D-0001.");
+        // None of them blocks its ticket.
+        let needs = taken::needs(&ledger).unwrap();
+        assert!(needs
+            .iter()
+            .all(|n| n.kind == NeedKind::Taken && !n.kind.blocks()));
+
+        // Enter keeps Q-0001, b changes Q-0002, + makes the rule of Q-0003, s skips Q-0004.
+        let mut keys = LineKeys::new("\n+\na\nb\n+\ns\n".as_bytes());
+        let mut out = Vec::new();
+        review(&ctx, &ledger, &memory, &mut keys, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        for part in [
+            "No past choice of yours fits, so Vision took the recommended choice.",
+            "  a) CSV: plain  <- taken",
+            "Kept the answer to Q-0001.",
+            "Press Enter, the letter of a different choice, s, or q.",
+            "Changed the answer to Q-0002 to \"XLSX\" as D-0002.",
+            "Always do this? When a report is exported",
+            "Made the rule P-002: When a report is exported, make sure that it is CSV.",
+        ] {
+            assert!(text.contains(part), "{part:?} in {text}");
+        }
+        let left: Vec<String> = taken::taken_views(&ledger)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(left, ["Q-0004"]);
+        let rule = std::fs::read_to_string(ctx.paths.principles_dir().join("P-002.md")).unwrap();
+        for line in [
+            "agent: builder",
+            "status: active",
+            "by: user",
+            "evidence: [D-0001]",
+        ] {
+            assert!(rule.contains(line), "{line:?} in {rule}");
+        }
+        let changed: Answer = serde_json::from_str(
+            ledger
+                .question("Q-0002")
+                .unwrap()
+                .unwrap()
+                .answer
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            (changed.text.as_str(), changed.by.as_str()),
+            ("XLSX", "user")
+        );
+    }
+
+    #[test]
+    fn a_repeated_choice_of_the_person_offers_its_rule_and_a_different_choice_does_not() {
+        let (_dir, ctx, ledger, memory) = setup();
+        ledger
+            .conn()
+            .execute_batch(
+                "UPDATE questions SET state = 'proposed', outcome = 'propose', sources = '[\"D-0001\"]',
+                 proposal = json_object('judge', json_object('card', id, 'outcome', 'propose', 'choice', 1,
+                     'basis', 'decision', 'sources', json_array('D-0001'), 'sure', json('false'),
+                     'reason', 'R', 'always', 'When X, make sure that Y'), 'rule', null)",
+            )
+            .unwrap();
+        for (id, choice) in [("Q-0001", 1), ("Q-0002", 0)] {
+            let given = PersonAnswer {
+                reply: Reply::Choice(choice),
+                why: String::new(),
+                when: String::new(),
+                seconds: None,
+            };
+            answer_card(&ctx, &ledger, &memory, id, &given).unwrap();
+        }
+        let views = taken::taken_views(&ledger).unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].id, "Q-0001");
+        assert!(!views[0].alone);
+        assert_eq!(views[0].always.as_deref(), Some("When X, make sure that Y"));
     }
 
     #[test]

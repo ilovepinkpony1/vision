@@ -10,7 +10,8 @@
 //! app shows it only while the flag has that step and that reason. A reason that got no valid
 //! explanation in [`MAX_FAILURES`] runs gets no further run, and the app shows the rule alone.
 //!
-//! Only one run is open at a time. A problem goes to the log and never fails the tick.
+//! Only one run is open at a time. The same agent also writes the text of the page of a question,
+//! in turns of a different step ([`crate::page`]), and those turns never hold back a run. A problem goes to the log and never fails the tick.
 
 use std::path::Path;
 
@@ -206,9 +207,9 @@ pub fn tick(pass: &mut Pass) {
 
 /// The tickets that wait for an explanation, the longest stopped first: each ticket in progress
 /// with the flag `needs-you` that a rule set, whose step and reason have no explanation and did
-/// not fail [`MAX_FAILURES`] times. A stopped ticket, a paused one, and the first write of a
-/// verb need none: the person stopped the first two, and the card of a first write shows the
-/// write.
+/// not fail [`MAX_FAILURES`] times. A stopped ticket, a paused one, the first write of a verb,
+/// and a login stop need none: the person stopped the first two, the card of a first write shows
+/// the write, and a login stop clears by itself.
 fn waiting(ctx: &Ctx, ledger: &Ledger) -> Result<Vec<Item>> {
     let mut out = Vec::new();
     for row in ledger.tickets()? {
@@ -244,6 +245,11 @@ fn waiting(ctx: &Ctx, ledger: &Ledger) -> Result<Vec<Item>> {
         if facts.first_write.is_some() {
             continue;
         }
+        // A login stop clears by itself when a Claude turn works again (section 11.10), and a
+        // turn of the Explainer fails the same way while the login is out.
+        if crate::login::stop_of(ctx, ledger, &row)?.is_some() {
+            continue;
+        }
         out.push(Item {
             key,
             title: row.title.clone(),
@@ -262,7 +268,8 @@ fn waiting(ctx: &Ctx, ledger: &Ledger) -> Result<Vec<Item>> {
 /// Starts an Explainer turn for the tickets that wait for an explanation, unless a run is open
 /// or none waits. Gives the turn. A refusal of the budget is a [`Refusal`] in the error.
 pub fn start(ctx: &Ctx, ledger: &Ledger, now: OffsetDateTime) -> Result<Option<String>> {
-    if !open_runs(ledger, EVENTS)?.is_empty() || ledger.running_turns_of_agent(EXPLAINER)? > 0 {
+    if !open_runs(ledger, EVENTS)?.is_empty() || ledger.running_turns_of_step(EXPLAINER, STEP)? > 0
+    {
         return Ok(None);
     }
     let items = waiting(ctx, ledger)?;
@@ -310,7 +317,7 @@ pub fn start(ctx: &Ctx, ledger: &Ledger, now: OffsetDateTime) -> Result<Option<S
         .collect();
     let run_dir = dir.display().to_string();
     let launched = questions::launch_claimed(ctx, ledger, &request, |ledger, launched| {
-        if ledger.running_turns_of_agent(EXPLAINER)? > 1 {
+        if ledger.running_turns_of_step(EXPLAINER, STEP)? > 1 {
             bail!("a different Explainer turn started meanwhile");
         }
         if !open_runs(ledger, EVENTS)?.is_empty() {
@@ -383,6 +390,8 @@ fn retry_text(step: &str, facts: &StateFacts) -> String {
         )
     } else if facts.held {
         format!("The turn of the step {step} already gave a result that held. Retry runs the writes of the step again. No agent starts.")
+    } else if let Some(to) = &facts.retry_to {
+        format!("Retry moves the ticket from the step {step} to the step {to}.")
     } else if let Some(doc) = &facts.check {
         format!("Retry reads {doc} again. No agent starts, so the same stop comes back unless {doc} changed.")
     } else if let Some(agent) = &facts.agent {
@@ -393,7 +402,7 @@ fn retry_text(step: &str, facts: &StateFacts) -> String {
 }
 
 /// The documents of the folder of a ticket: each file, by name, but the hidden ones.
-fn documents(dir: &Path) -> Vec<String> {
+pub(crate) fn documents(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -673,6 +682,14 @@ mod tests {
             ..StateFacts::default()
         };
         assert!(retry_text("fixed-void", &check).contains("unless ci-fix.md changed"));
+        let moves = StateFacts {
+            retry_to: Some("deployed-void".into()),
+            ..check
+        };
+        assert_eq!(
+            retry_text("fixed-void", &moves),
+            "Retry moves the ticket from the step fixed-void to the step deployed-void."
+        );
         let turn = StateFacts {
             agent: Some("builder".into()),
             ..StateFacts::default()

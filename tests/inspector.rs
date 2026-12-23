@@ -8,7 +8,7 @@ mod session_support;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use pipeline_support::{ends_with, World};
+use pipeline_support::{ends_with, simple_scenarios, World, KEY};
 use serde_json::{json, Value};
 use session_support::{herdr_and_command, option, runs, wait_for_file};
 use vision::ledger::Event;
@@ -267,6 +267,37 @@ fn a_run_makes_a_task_of_each_proposal_and_the_person_decides_each_one() {
         .run(&["task", "reopen", "V-1", "the stop came back"])
         .expect_code(0);
     assert_eq!(states(&world)[0].1, "approved");
+}
+
+#[test]
+fn a_removed_ticket_leaves_the_blocked_list_and_its_stop_stays() {
+    let world = World::with_clones(1);
+    simple_scenarios(&world);
+    world.edit_config(|doc| doc["budget"]["reader"] = toml_edit::value(0));
+    world.run(&["take", KEY]).expect_code(0);
+    world.tick_until("the flag needs-you", LONG, |w| {
+        w.flags().iter().any(|f| f == "needs-you")
+    });
+    let digest = || {
+        let now = vision::util::time::now();
+        vision::inspector::digest::build(&world.ctx(), &world.ledger(), now, None).unwrap()
+    };
+    let blocked = |digest: &Value| -> Vec<String> {
+        let list = digest["blocked_now"].as_array().unwrap();
+        list.iter()
+            .map(|t| t["ticket"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(blocked(&digest()), [KEY]);
+    world.run(&["stop", KEY]).expect_code(0);
+    assert_eq!(blocked(&digest()), [KEY]);
+
+    // The removal keeps the flags on the ticket, but nothing of it waits for the person.
+    world.run(&["remove", KEY]).expect_code(0);
+    assert_eq!(world.flags(), ["needs-you", "stopped"]);
+    let after = digest();
+    assert_eq!(blocked(&after), Vec::<String>::new());
+    assert_eq!(after["stops"][0]["tickets"], json!([KEY]));
 }
 
 #[test]

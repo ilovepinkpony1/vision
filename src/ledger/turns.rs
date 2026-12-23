@@ -111,7 +111,10 @@ pub struct TurnEnd {
     pub reason: String,
     pub ended: String,
     pub session: Option<String>,
+    /// What this turn added to the cost of its session.
     pub cost_usd: Option<f64>,
+    /// The cost of the whole session at the end of this turn, or `None` for a turn on Codex.
+    pub session_cost_usd: Option<f64>,
     pub input: i64,
     pub cache_creation: i64,
     pub cache_read: i64,
@@ -223,6 +226,18 @@ impl Ledger {
         Ok(self.conn().query_row(&sql, [ticket], turn_row).optional()?)
     }
 
+    /// The turns of any ticket that started after `after` and ended with the reason `result`,
+    /// oldest first. A login stop goes on after such a turn on Claude (section 11.10).
+    pub fn result_turns_started_after(&self, after: &str) -> Result<Vec<TurnRow>> {
+        let sql = format!(
+            "SELECT {TURN_COLUMNS} FROM turns WHERE started > ?1 AND reason = 'result'
+             ORDER BY started, id"
+        );
+        let mut stmt = self.conn().prepare(&sql)?;
+        let rows = stmt.query_map([after], turn_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The first turn that resumes `session` and started at or after `after`, other than `not`.
     pub fn next_turn_of_session(
         &self,
@@ -257,7 +272,7 @@ impl Ledger {
             "UPDATE turns SET status = ?2, reason = ?3, ended = ?4, session = coalesce(?5, session),
                  cost_usd = ?6, input = ?7, cache_creation = ?8, cache_read = ?9, output = ?10,
                  denials = ?11, five_hour = ?12, five_hour_resets = ?13, seven_day = ?14,
-                 seven_day_resets = ?15
+                 seven_day_resets = ?15, session_cost_usd = ?16
              WHERE id = ?1",
             params![
                 id,
@@ -274,10 +289,27 @@ impl Ledger {
                 part(&end.five_hour),
                 resets(&end.five_hour),
                 part(&end.seven_day),
-                resets(&end.seven_day)
+                resets(&end.seven_day),
+                end.session_cost_usd
             ],
         )?;
         Ok(())
+    }
+
+    /// The cost of the whole session `session` at the end of its newest turn that knows it,
+    /// other than `not`. A total of 0 does not count: the status line of a resume that never
+    /// worked gives it, and the next resume gives the whole total again.
+    pub fn session_cost(&self, session: &str, not: &str) -> Result<Option<f64>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT session_cost_usd FROM turns
+                 WHERE session = ?1 AND id <> ?2 AND session_cost_usd > 0
+                 ORDER BY started DESC, id DESC LIMIT 1",
+                params![session, not],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// Changes the status of a turn row.
@@ -525,6 +557,7 @@ mod tests {
             ended: "2026-11-16T14:31:00Z".into(),
             session: Some("s-2".into()),
             cost_usd: Some(0.25),
+            session_cost_usd: Some(1.25),
             input: 1,
             cache_creation: 2,
             cache_read: 3,
@@ -550,6 +583,8 @@ mod tests {
         );
         assert_eq!(row.seven_day, None);
         assert_eq!(ledger.spent_on_ticket("DEMO-12").unwrap(), 0.25);
+        assert_eq!(ledger.session_cost("s-2", "t2").unwrap(), Some(1.25));
+        assert_eq!(ledger.session_cost("s-2", "t1").unwrap(), None);
         assert_eq!(ledger.spent_since("2026-11-17T00:00:00Z").unwrap(), 0.0);
     }
 

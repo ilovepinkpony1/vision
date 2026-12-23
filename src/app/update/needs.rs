@@ -12,7 +12,7 @@
 //! `C` opens the own Claude Code session of the person about the ticket of the item, in a new
 //! tab of Herdr.app (`vision discuss KEY --herdr`), and the card stays. `U` opens one session
 //! about each ticket that waits, to unblock them (`vision unblock --herdr`), and the card stays
-//! too.
+//! too. `B` on a question form opens the page of its questions in the browser ([`crate::page`]).
 //!
 //! The items load in a thread. Each load has a number, and only the result of the last load
 //! counts, so that a load that started before an action never brings back what the action
@@ -404,6 +404,7 @@ pub fn on_key(app: &mut App, key: Key, fx: &mut Vec<Effect>) {
         }
         // A session of the person changes nothing, so it opens also while a chain runs.
         Key::Char(DISCUSS) => discuss(app, fx),
+        Key::Char(PAGE) => open_page(app, fx),
         Key::Char(UNBLOCK) => start_unblock(app, fx),
         _ if runs => {}
         _ => item_key(app, key, fx),
@@ -413,6 +414,33 @@ pub fn on_key(app: &mut App, key: Key, fx: &mut Vec<Effect>) {
 /// The key that opens the own Claude Code session of the person about the ticket of the item.
 /// A capital letter, because a small letter chooses a choice of a question.
 pub const DISCUSS: char = 'C';
+
+/// The key that opens the page of the questions in the browser: a capital letter, as [`DISCUSS`].
+pub const PAGE: char = 'B';
+
+/// `B` on a question form: the page with the ticket, how it works now, and one example with each
+/// choice opens in the browser. The card stays, because the answer goes to the card.
+fn open_page(app: &mut App, fx: &mut Vec<Effect>) {
+    let Some(key) = card(app)
+        .and_then(|c| c.set())
+        .map(|set| set.ticket.clone())
+    else {
+        return;
+    };
+    notice(
+        app,
+        format!("The page of {key} opens in your browser."),
+        Tone::Info,
+    );
+    fx.push(Effect::OpenPage(key));
+}
+
+/// The page opened, so the notice of the key already said it, or an error says why it did not.
+pub fn page_opened(app: &mut App, key: &str, result: Result<(), String>) {
+    if let Err(e) = result {
+        super::engine::show_error(app, &format!("The page of {key}"), &e);
+    }
+}
 
 /// `C`: `vision discuss KEY --herdr` for the ticket of the item.
 fn discuss(app: &mut App, fx: &mut Vec<Effect>) {

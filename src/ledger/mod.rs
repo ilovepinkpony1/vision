@@ -521,6 +521,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn migration_10_keeps_the_cost_of_each_old_turn_as_the_total_of_its_session() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for migration in MIGRATIONS.iter().filter(|m| m.version <= 9) {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 9).unwrap();
+        conn.execute_batch(
+            "INSERT INTO turns (id, ticket, session, started, status, cost_usd) VALUES
+                 ('T1', 'DEMO-1', 's-1', '2026-11-16T14:30:00Z', 'done', 1.5),
+                 ('T2', 'DEMO-1', 's-1', '2026-11-16T15:30:00Z', 'done', 4.0),
+                 ('T3', 'DEMO-1', 's-1', '2026-11-16T16:30:00Z', 'running', NULL);",
+        )
+        .unwrap();
+        assert_eq!(migrate(&mut conn).unwrap(), Some(9));
+        let ledger = Ledger {
+            conn,
+            migrated_from: Some(9),
+        };
+        assert_eq!(ledger.session_cost("s-1", "T3").unwrap(), Some(4.0));
+        assert_eq!(ledger.spent_on_ticket("DEMO-1").unwrap(), 5.5);
+    }
+
     /// The steps of the query plan of `sql`, with each parameter NULL.
     fn plan(ledger: &Ledger, sql: &str) -> Vec<String> {
         let mut stmt = ledger

@@ -184,7 +184,9 @@ pub fn filter_of(origin: Origin<'_>) -> Filter {
             {
                 Filter::Steps
             }
-            "questions-invalid" | "flag" | "flag-cleared" | "notice" => Filter::Problems,
+            "questions-invalid" | "flag" | "flag-cleared" | "notice" | crate::login::EVENT => {
+                Filter::Problems
+            }
             "end-fact" if entry.detail.get("held").and_then(Value::as_bool) != Some(true) => {
                 Filter::Problems
             }

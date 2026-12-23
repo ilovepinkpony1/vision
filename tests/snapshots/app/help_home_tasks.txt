@@ -9,7 +9,8 @@
  │   V-8    Name the│  4            Vision tasks: what the Inspector proposes to change  │s for you     45m │
  │   V-2    Cut log.│  i            in that tab: the Inspector reviews Vision now        │            1d 1h │
  │   V-3    Ask for │  n            answer what waits for you                            │cted        2d 0h │
- ╰──────────────────│  R            retry each ticket that stopped for the same reason   │──────────────────╯
+ ╰──────────────────│  x            remove a ticket in progress from the list            │──────────────────╯
+                    │  R            retry each ticket that stopped for the same reason   │
                     │  U            a Claude session to unblock each ticket that waits   │
                     │  m            the model of each agent                              │
                     │  s            the stats                                            │
@@ -24,9 +25,8 @@
                     │  ‹  ›         back and forward; a name at the top goes there       │
                     │  shift drag   selects text; some terminals use Option              │
                     │                                                                    │
-                    │  esc closes this list                                              │
-  THIS WEEK   $23.84│                                                                    │u
+  THIS WEEK   $23.84│  esc closes this list                                              │u
+                    │                                                                    │
                     ╰────────────────────────────────────────────────────────────────────╯
-
  ↑↓ move   enter open   i inspect now   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
 

@@ -131,7 +131,7 @@ pub fn on_queue(app: &mut App, result: Result<Vec<PickRow>, String>, fx: &mut Ve
             // A ticket that is in progress outside Vision can start too: at its step.
             let ready = rows
                 .iter()
-                .filter(|r| (r.eligible || r.outside()) && r.taken.is_none())
+                .filter(|r| r.starts() && r.taken.is_none())
                 .count();
             let text = match (rows.len(), ready) {
                 (0, _) => "the queue is empty".to_string(),

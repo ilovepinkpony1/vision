@@ -15,7 +15,7 @@ use crate::fixtures::{
 use crate::jira_github_support::world::{install, World};
 use crate::jira_github_support::{
     all_secrets, assert_no_secret_in_files, git, git_output, header_hash, read_calls, secret,
-    secret_forms, secrets_without, AdapterTest, Outcome, Reply, Repos, BRANCH, KEY,
+    secret_forms, secrets_without, AdapterTest, Cut, Outcome, Reply, Repos, BRANCH, KEY,
 };
 
 fn issue_path() -> String {
@@ -2049,6 +2049,36 @@ impl Conflict {
         std::fs::write(self.folder().join("app.py"), text).unwrap();
     }
 
+    /// Another ticket lands on staging with `files`, from a clone of its own. Gives the new tip.
+    fn lands_on_staging(&self, files: &[(&str, &str)]) -> String {
+        let team = self.t.path("team");
+        let remote = self.repos.remote.display().to_string();
+        let work = team.display().to_string();
+        git(
+            &["clone", "--quiet", "-b", "staging", &remote, &work],
+            &self.repos.clone,
+        );
+        for (name, text) in files {
+            std::fs::write(team.join(name), text).unwrap();
+        }
+        git(&["add", "-A"], &team);
+        git(&["commit", "--quiet", "-m", "another ticket"], &team);
+        git(&["push", "--quiet", "origin", "staging"], &team);
+        git(&["rev-parse", "HEAD"], &team)
+    }
+
+    /// The refs of the resolved merges that wait for a new tip.
+    fn resolved_refs(&self) -> String {
+        git(
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/vision/resolved",
+            ],
+            &self.repos.clone,
+        )
+    }
+
     /// Commits the merge in the merge folder by hand, as a person can.
     fn commit_by_hand(&self) {
         git(&["add", "app.py"], &self.folder());
@@ -2245,6 +2275,103 @@ fn deploy_merge_refuses_no_merge_a_marker_a_change_with_no_conflict_and_a_branch
         Some(other.as_str())
     );
     assert!(!c.folder().exists(), "a merge of an old tip goes away");
+}
+
+#[test]
+fn deploy_reuses_the_resolved_merge_after_the_branch_moved_and_pushes_it_with_no_turn() {
+    let c = Conflict::new();
+    assert_eq!(c.call("deploy").json["conflict"], json!(true));
+    c.resolve(BOTH);
+    let first = c.lands_on_staging(&[("other.md", "Another ticket.\n")]);
+    let lost = c.call("deploy.merge");
+    assert_eq!(lost.json["moved"], json!(true), "{lost:?}");
+    // The new tip changes no file with a conflict, so the conflict is the same one: deploy
+    // takes the resolution and pushes the merge.
+    let result = c.call("deploy");
+    assert_eq!(result.state(), "confirmed", "{result:?}");
+    assert!(
+        has(&result, "with the resolution of the merge"),
+        "{result:?}"
+    );
+    let merge = c.repos.remote_head("staging").unwrap();
+    assert_eq!(
+        git(
+            &["rev-list", "--parents", "-n", "1", &merge],
+            &c.repos.remote
+        ),
+        format!("{merge} {first} {}", c.repos.head)
+    );
+    assert_eq!(
+        git(&["show", &format!("{merge}:app.py")], &c.repos.remote),
+        BOTH.trim_end()
+    );
+    assert_eq!(
+        git(&["ls-tree", "--name-only", &merge], &c.repos.remote),
+        "app.py\nnotes.md\nother.md"
+    );
+    // Nothing stays: no merge folder, no ref of the resolution, and no rerere cache, which
+    // turns rerere on for each git call in each clone that shares the git folder.
+    assert!(!c.folder().exists());
+    assert_eq!(c.resolved_refs(), "");
+    assert!(!c.repos.clone.join(".git/rr-cache").exists());
+    assert_no_secret_in_files(&[&c.repos.clone, &c.repos.remote, &c.t.home, &c.t.scratch]);
+}
+
+#[test]
+fn deploy_reuses_a_resolution_that_deletes_the_file() {
+    let c = Conflict::new();
+    assert_eq!(c.call("deploy").json["conflict"], json!(true));
+    std::fs::remove_file(c.folder().join("app.py")).unwrap();
+    c.lands_on_staging(&[("other.md", "Another ticket.\n")]);
+    assert_eq!(c.call("deploy.merge").json["moved"], json!(true));
+    let result = c.call("deploy");
+    assert_eq!(result.state(), "confirmed", "{result:?}");
+    let merge = c.repos.remote_head("staging").unwrap();
+    assert_eq!(
+        git(&["ls-tree", "--name-only", &merge], &c.repos.remote),
+        "notes.md\nother.md"
+    );
+}
+
+#[test]
+fn deploy_gives_a_conflict_that_changed_to_the_agent_again() {
+    let c = Conflict::new();
+    assert_eq!(c.call("deploy").json["conflict"], json!(true));
+    c.resolve(BOTH);
+    // The other ticket changes app.py itself, so the old resolution does not hold its work.
+    let tip = c.lands_on_staging(&[(
+        "app.py",
+        "def add(a, b):\n    return a + b\n\n\ndef mul(a, b):\n    return b * a\n",
+    )]);
+    assert_eq!(c.call("deploy.merge").json["moved"], json!(true));
+    let result = c.call("deploy");
+    assert_eq!(result.json["conflict"], json!(true), "{result:?}");
+    assert!(std::fs::read_to_string(c.folder().join("app.py"))
+        .unwrap()
+        .contains("<<<<<<< "));
+    assert_eq!(
+        c.repos.remote_head("staging").as_deref(),
+        Some(tip.as_str())
+    );
+}
+
+#[test]
+fn deploy_does_not_reuse_a_merge_by_hand_that_changed_a_file_with_no_conflict() {
+    let c = Conflict::new();
+    assert_eq!(c.call("deploy").json["conflict"], json!(true));
+    c.resolve(BOTH);
+    // The conflict files alone would lose this change of the person.
+    std::fs::write(c.folder().join("notes.md"), "Notes by hand.\n").unwrap();
+    git(&["add", "notes.md"], &c.folder());
+    c.commit_by_hand();
+    let tip = c.lands_on_staging(&[("other.md", "Another ticket.\n")]);
+    assert_eq!(c.call("deploy.merge").json["moved"], json!(true));
+    let result = c.call("deploy");
+    assert_eq!(result.json["conflict"], json!(true), "{result:?}");
+    assert_eq!(
+        c.repos.remote_head("staging").as_deref(),
+        Some(tip.as_str())
+    );
 }
 
 #[test]
@@ -2600,6 +2727,148 @@ fn env_fix_makes_the_fix_folder_at_the_tip_of_the_env_branch_and_says_what_to_do
     );
     let list = git(&["worktree", "list", "--porcelain"], &f.repos.clone);
     assert_eq!(list.matches("worktree ").count(), 2, "{list}");
+}
+
+#[test]
+fn env_fix_with_a_green_run_at_the_tip_answers_moved_and_leaves_no_fix_folder() {
+    let f = StagingFix::new();
+    // The red run at the tip gives the folder and the documents of a fix.
+    let result = f.job(json!([]));
+    assert_eq!(result.code, 0, "{result:?}");
+    assert_eq!(result.json["ok"], true);
+    assert_eq!(result.json.get("moved"), None, "{result:?}");
+    assert!(f.folder().is_dir());
+    // The run at the tip is green now, such as after one more try, so nothing is left to fix.
+    f._world.lock().runs = vec![Run::new(41).sha(&f.tip).conclusion(Some("success")).json()];
+    let result = f.job(json!([]));
+    assert_eq!(result.code, 0, "{result:?}");
+    assert_eq!(result.json["ok"], true, "{result:?}");
+    assert_eq!(result.json["moved"], true, "{result:?}");
+    assert_eq!(result.json.get("documents"), None, "{result:?}");
+    let detail = result.json["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("the run 41 at the tip") && detail.contains("of staging is green"),
+        "{detail}"
+    );
+    assert!(!f.folder().exists());
+    let list = git(&["worktree", "list", "--porcelain"], &f.repos.clone);
+    assert_eq!(list.matches("worktree ").count(), 1, "{list}");
+}
+
+#[test]
+fn env_fix_with_no_ended_run_and_no_failed_job_at_the_tip_answers_moved() {
+    let f = StagingFix::new();
+    // Another push moved the tip, and its run 42 has one good job and one job with no end yet.
+    f.t.server.json_route(
+        "GET",
+        &format!("{REPO_PATH}/actions/runs/42/jobs"),
+        json!({"total_count": 2, "jobs": [
+            {"id": 6, "name": "lint", "conclusion": "success", "steps": []},
+            {"id": 7, "name": "test", "conclusion": null, "steps": []},
+        ]}),
+        200,
+    );
+    let run = |status: &str| {
+        Run::new(42)
+            .sha(&f.tip)
+            .status(status)
+            .conclusion(None)
+            .json()
+    };
+    for (runs, part) in [
+        (
+            vec![run("queued")],
+            "of staging still runs with no failed job",
+        ),
+        (
+            vec![run("in_progress")],
+            "of staging still runs with no failed job",
+        ),
+        // GitHub did not list the run of the push yet.
+        (vec![], "of staging has no run of ci.yml yet"),
+    ] {
+        f._world.lock().runs = runs;
+        let result = f.job(json!([]));
+        assert_eq!(result.code, 0, "{result:?}");
+        assert_eq!(result.json["ok"], true, "{result:?}");
+        assert_eq!(result.json["moved"], true, "{result:?}");
+        assert_eq!(result.json.get("documents"), None, "{result:?}");
+        let detail = result.json["detail"].as_str().unwrap();
+        assert!(detail.contains(part), "{detail}");
+        assert!(!f.folder().exists());
+    }
+}
+
+#[test]
+fn env_fix_with_a_failed_job_in_a_run_that_still_runs_makes_the_fix_folder() {
+    let f = StagingFix::new();
+    // The job 5 of the run 41 failed already, so its log says what to fix.
+    f._world.lock().runs = vec![Run::new(41)
+        .sha(&f.tip)
+        .status("in_progress")
+        .conclusion(None)
+        .json()];
+    let result = f.job(json!([]));
+    assert_eq!(result.code, 0, "{result:?}");
+    assert_eq!(result.json.get("moved"), None, "{result:?}");
+    let log = result.json["documents"][1]["content"].as_str().unwrap();
+    assert!(log.contains("FAILED test_mul.py::test_mul"), "{log}");
+    assert!(f.folder().is_dir());
+}
+
+#[test]
+fn env_fix_in_one_clone_keeps_the_fix_folder_of_another_clone_of_the_repository() {
+    // Two clones can share one git folder: the second is a worktree of the first. git takes a
+    // relative path as the end of the path of any worktree of the repository, so a relative
+    // `.vision/fix/staging` in the first clone named the folder of the second one.
+    let f = StagingFix::new();
+    let other = f.t.path("other-clone");
+    let other_text = other.display().to_string();
+    git(
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            &other_text,
+            "HEAD",
+        ],
+        &f.repos.clone,
+    );
+    let job = |clone: &std::path::Path| {
+        f.t.job("env-fix")
+            .args(json!({"env": "staging"}))
+            .config(f.config())
+            .field("clone", json!(clone.display().to_string()))
+            .field("head", json!(f.repos.head))
+            .field("base_ref", json!("main"))
+            .field("table", json!({"links": [], "timeout": 900}))
+            .secrets(all_secrets())
+            .run()
+    };
+    let result = job(&other);
+    assert_eq!(result.code, 0, "{result:?}");
+    let theirs = other.join(".vision/fix/staging");
+    std::fs::write(theirs.join("test_mul.py"), GREEN_TEST).unwrap();
+    let result = job(&f.repos.clone);
+    assert_eq!(result.code, 0, "{result:?}");
+    // Each clone keeps its own folder, and the edit of the other one stays.
+    assert_eq!(
+        std::fs::read_to_string(theirs.join("test_mul.py")).unwrap(),
+        GREEN_TEST
+    );
+    assert_eq!(git(&["rev-parse", "HEAD"], &f.folder()), f.tip);
+    let list = git(&["worktree", "list", "--porcelain"], &f.repos.clone);
+    assert_eq!(list.matches("worktree ").count(), 4, "{list}");
+    // A second run in the first clone changes only its own folder.
+    let result = job(&f.repos.clone);
+    assert_eq!(result.code, 0, "{result:?}");
+    assert_eq!(
+        std::fs::read_to_string(theirs.join("test_mul.py")).unwrap(),
+        GREEN_TEST
+    );
+    let list = git(&["worktree", "list", "--porcelain"], &f.repos.clone);
+    assert_eq!(list.matches("worktree ").count(), 4, "{list}");
 }
 
 #[test]
@@ -3541,6 +3810,74 @@ fn minimize_the_reconcile_only_reads_and_a_bot_needs_its_name() {
         "{result:?}"
     );
     assert!(!world.lock().unwrap().minimized.contains_key("PRRC_30"));
+}
+
+#[test]
+fn minimize_a_query_with_no_answer_runs_once_more() {
+    // The first query asks which comments are hidden. One late answer to it failed the verb
+    // before its first write, and the ticket waited for the person.
+    let (t, world) = settle_test();
+    let late = Reply::json(200, json!({})).delayed(std::time::Duration::from_millis(2500));
+    t.server.once("POST", "/graphql", late);
+    let result = t
+        .act("review.minimize")
+        .args(json!({ "verdicts": settle_verdicts() }))
+        .field("pr", json!(7))
+        .config(t.config(json!({"bot_logins": ["Checker"], "http_timeout": 2})))
+        .run();
+    assert_eq!(result.state(), "confirmed", "{result:?}");
+    assert_eq!(mutations(&world).len(), 4, "each write runs one time");
+}
+
+#[test]
+fn a_write_with_no_answer_never_runs_again() {
+    // The server can have done the write, so only the reconcile finds out.
+    let faults = [
+        Reply::json(503, json!({"message": "Server Error"})),
+        Reply::json(200, json!({})).cut(Cut::Answer),
+        Reply::json(200, json!({"a": 1})).cut(Cut::Body),
+    ];
+    for fault in faults {
+        // A mutation of GraphQL.
+        let (t, world) = settle_test();
+        let broken = fault.clone();
+        t.server.route("POST", "/graphql", move |record| {
+            let query = record.body["query"].as_str().unwrap();
+            if query.starts_with("mutation") {
+                return broken.clone();
+            }
+            world.lock().unwrap().handle(record, "forge").unwrap()
+        });
+        let result = settle_call(&t, "review.minimize", false);
+        assert_ne!(result.state(), "confirmed", "{fault:?}: {result:?}");
+        let writes = t.server.calls(Some("POST"), Some("/graphql"));
+        let writes = writes
+            .iter()
+            .filter(|r| r.body["query"].as_str().unwrap().starts_with("mutation"));
+        assert_eq!(writes.count(), 1, "{fault:?}");
+
+        // A POST of REST.
+        let (t, _w, verdicts) = reply_test();
+        let path = format!("{REPO_PATH}/pulls/7/comments/10/replies");
+        t.server.once("POST", &path, fault.clone());
+        let result = t
+            .act("review.reply")
+            .args(json!({ "verdicts": verdicts }))
+            .field("pr", json!(7))
+            .run();
+        assert_ne!(result.state(), "confirmed", "{fault:?}: {result:?}");
+        assert_eq!(t.server.count("POST", &path), 1, "{fault:?}");
+
+        // A PUT.
+        let (t, _d) = describe_test();
+        t.server.once("PUT", &issue_path(), fault.clone());
+        let result = t
+            .act("tracker.describe")
+            .args(json!({"text": NEW, "seen": issue_json("The old text")}))
+            .run();
+        assert_ne!(result.state(), "confirmed", "{fault:?}: {result:?}");
+        assert_eq!(t.server.count("PUT", &issue_path()), 1, "{fault:?}");
+    }
 }
 
 #[test]

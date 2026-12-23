@@ -3,7 +3,7 @@
  PATH                      │ NOW                                                    │ TICKET
  ✓ refine          4m $0.21│   ▀▀▀▀▀▀▀  builder works                               │ cost              $1.03
  ✓ plan            9m $0.88│   ▀▀▀▀▀▀▀  step build · turn 3 of this ticket          │ time                38m
- ✓ plan-ready      2m      │   ▀▀▀▀▀▀▀  claude-opus-5-5 · xhigh                     │ turns                 3
+ ✓ plan-ready      2m      │   ▀▀▀▀▀▀▀  claude-opus-5-6 · xhigh                     │ turns                 3
  ⠸ build               6:00│   ▀▀▀▀▀▀▀  ⠸ 6:00 · 5 tool calls                       │ commits    none to push
  ○ review                  │                                                        │
  ○ open-pr                 │ ACTIVITY ───────────────────────────────────────────── │ QUESTIONS
@@ -20,7 +20,7 @@
  ● builder   opus│  enter stop    esc cancel                                                │
  · reviewer  opus│                                                                          │━━━━━━       31%
  · tester    opus╰──────────────────────────────────────────────────────────────────────────╯ts at 18:00
- · shepherd  opus-5-5 high │                add a CSV writer and keep the order of  │ 7d ━━━━━━━━━━       71%
+ · shepherd  opus-5-6 high │                add a CSV writer and keep the order of  │ 7d ━━━━━━━━━━       71%
  · judge     fable-5-2 high│                the columns that the plan names.        │
  · curator   fable-5-2 high│ 14:25:03 says  3 tests pass. I add a test for an empty │ ENGINE
                            │                month next.                             │ ● on   last pass 2s ago

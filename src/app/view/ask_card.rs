@@ -2,10 +2,12 @@
 //! step, in one card. The head names who asks and the page, such as "Question 2 of 3", and a
 //! row under it shows each question with its mark: a draft, a proposal of the Judge, or open.
 //!
-//! A question page shows the question; the draft of the person; the proposal of the Judge, with
-//! its reason and its sources; why the agent asks; the example; each choice with its letter, its
-//! label, and what it means; the recommended choice with its reason; the evidence; and why the
-//! Judge was not sure. The foot holds the keys, the line of an answer in the words of the
+//! A question page shows the short form of the card: the question; the draft of the person; the
+//! proposal of the Judge with its reason; each choice with its letter, its label, and the first
+//! sentence of what it means; and the recommended choice with the first sentence of its reason.
+//! With `D`, the page also shows the sources of the Judge; why the agent asks; the example; the
+//! whole text of each choice and of the reason; the evidence; and why the Judge was not sure.
+//! The foot holds the keys, the line of an answer in the words of the
 //! person, the line of the reason, or the question of a needless card.
 //!
 //! The review page lists each question in two lines, with its draft and its reason, and marks
@@ -16,7 +18,7 @@
 
 use super::canvas::{ink, Ink};
 use super::cards::Rows;
-use super::need_card::{Parts, DISCUSS, TEXT};
+use super::need_card::{Parts, DISCUSS, PAGE, TEXT};
 use super::theme::{agent_color, T};
 use crate::app::chain::{End, Owner};
 use crate::app::hits::{Act, AGAIN};
@@ -26,6 +28,7 @@ use crate::app::msg::Key;
 use crate::app::needs::{enter_reply, Draft, Input, Mark, NeedsCard, QuestionSet, Reply, Target};
 use crate::app::recipes::needless_words;
 use crate::app::text::{count, cut, width, wrap};
+use crate::questions::card::first_sentence;
 use crate::questions::CardView;
 
 /// The column of a value after its name, such as the text after "Why it asks".
@@ -125,18 +128,18 @@ fn question(app: &App, card: &NeedsCard, set: &QuestionSet, i: usize) -> Parts {
         if !p.reason.is_empty() {
             named(body, "", &p.reason, ink(judge));
         }
-        if !p.sources.is_empty() {
+        if card.details && !p.sources.is_empty() {
             named(body, "Its sources", &p.sources.join(", "), ink(T.fg));
         }
         body.blank();
     }
-    if !view.context.is_empty() {
+    if card.details && !view.context.is_empty() {
         named(body, "Why it asks", &view.context, ink(T.fg));
     }
-    if !view.example.is_empty() {
+    if card.details && !view.example.is_empty() {
         named(body, "Example", &view.example, ink(T.fg));
     }
-    if !view.context.is_empty() || !view.example.is_empty() {
+    if card.details && (!view.context.is_empty() || !view.example.is_empty()) {
         body.blank();
     }
     choices(&mut parts, card, view, draft);
@@ -150,14 +153,15 @@ fn question(app: &App, card: &NeedsCard, set: &QuestionSet, i: usize) -> Parts {
         let text = if view.why.is_empty() {
             format!("{letter}{}", rec.label)
         } else {
-            format!("{letter}{}: {}", rec.label, view.why)
+            let why = short_of(&view.why, card.details);
+            format!("{letter}{}: {why}", rec.label)
         };
         named(body, "Recommended", &text, ink(T.fg));
     }
-    if !view.evidence.is_empty() {
+    if card.details && !view.evidence.is_empty() {
         named(body, "Evidence", &view.evidence, ink(T.dim));
     }
-    if view.proposal.is_none() {
+    if card.details && view.proposal.is_none() {
         let reason = match &view.judge_reason {
             Some(reason) => format!("was not sure: {reason}"),
             None => "was not sure, so the question came to you.".to_string(),
@@ -192,6 +196,15 @@ fn reply_words(view: &CardView, reply: &Reply) -> String {
             })
             .unwrap_or_default(),
         Reply::Text(text) => text.clone(),
+    }
+}
+
+/// The whole text with the details, else its first sentence.
+fn short_of(text: &str, details: bool) -> &str {
+    if details {
+        text.trim()
+    } else {
+        first_sentence(text)
     }
 }
 
@@ -247,7 +260,7 @@ fn choices(parts: &mut Parts, card: &NeedsCard, view: &CardView, draft: Option<&
     for (i, choice) in view.choices.iter().enumerate() {
         let selected = marked == Some(i);
         let letter = choice.letter.map(String::from).unwrap_or_default();
-        let lines = wrap(&choice.means, means_w);
+        let lines = wrap(short_of(&choice.means, card.details), means_w);
         let mut row = vec![
             (
                 3,
@@ -335,6 +348,7 @@ fn foot(
             if let Some(enter) = enter {
                 keys.push(("enter", enter));
             }
+            keys.push(("D", if card.details { "less" } else { "details" }));
             keys.push((words, "your words"));
             keys.push((needless, "needless"));
             keys.push(("←→", "the pages"));
@@ -342,6 +356,7 @@ fn foot(
                 keys.push((numbers, "a question"));
             }
             keys.push((review, "review"));
+            keys.push(PAGE);
             keys.push(DISCUSS);
             keys.push(("esc", "later"));
             rows.keys(&keys);
@@ -510,6 +525,7 @@ fn review(app: &App, card: &NeedsCard, set: &QuestionSet) -> Parts {
             ("enter", "open the question"),
             ("↑↓", "choose"),
             ("←→", "the pages"),
+            PAGE,
             DISCUSS,
             ("esc", "later"),
         ],

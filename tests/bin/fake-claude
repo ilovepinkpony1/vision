@@ -224,7 +224,12 @@ def main():
     if not opts["print"]:
         print(f"fake-claude interactive resume={opts.get('--resume')} cwd={os.getcwd()}")
         return 0
-    session = opts.get("--resume") or opts.get("--session-id") or "fake-session"
+    # As Claude Code does: with --fork-session, the copy of the resumed session gets the id of
+    # --session-id.
+    if "--fork-session" in sys.argv[1:] and opts.get("--session-id"):
+        session = opts["--session-id"]
+    else:
+        session = opts.get("--resume") or opts.get("--session-id") or "fake-session"
     tools = [t for t in opts.get("--tools", "").split(",") if t]
     if opts.get("--json-schema"):
         # The real Claude Code adds this tool by itself when a turn has a result schema.

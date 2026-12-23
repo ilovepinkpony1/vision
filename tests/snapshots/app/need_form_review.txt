@@ -5,10 +5,10 @@
 
    In progress 2    To take 2    Ready to merge 0
  ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────╮
- │ ▸ DEMO╭─ DEMO-12 · builder asks at the step build · your 3 answers ──────────────────────────────╮   38m │
+ │ ▸ DEMO╭─ DEMO-12 · builder asks at the step build · your 3 answers ──────────────────────────────╮       │
  │      │                                                                                          │       │
  │       │  1 ✓ draft   2 · open   3 ✓ draft    review                                              │       │
- │   DEMO│                                                                                          │2h 10m │
+ │   DEMO│                                                                                          │       │
  │     │  These answers go to builder when you send them. Nothing went to Vision yet.             │       │
  ╰───────│                                                                                          │───────╯
          │  1  Must the export keep the order of the columns?                                       │
@@ -20,7 +20,7 @@
          │                                                                                          │
          │  1 question has no draft yet: 2. The send needs a draft for each question.               │
          │  s send the 3 answers    enter open the question    ↑↓ choose    ←→ the pages            │
-         │  C discuss with Claude    esc later                                                      │
+         │  B in the browser    C discuss with Claude    esc later                                  │
          │                                                                                          │
          ╰────────────────────────────────────────────────────────────────────────── U unblock all ─╯
 
@@ -28,5 +28,5 @@
   THIS WEEK   $23.84 spent    2 tickets finished    11 of 14 questions answered without you
 
 
- ↑↓ move   enter open or start   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
+ ↑↓ move   enter open   x remove   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
 

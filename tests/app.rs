@@ -45,6 +45,8 @@ mod needs_e2e;
 mod now;
 #[path = "app/picture.rs"]
 mod picture;
+#[path = "app/remove.rs"]
+mod remove;
 #[path = "app/retry_all.rs"]
 mod retry_all;
 #[path = "app/screens.rs"]

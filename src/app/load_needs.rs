@@ -2,8 +2,8 @@
 //! functions of today that return data: the needs of the snapshot, the cards of `vision needs
 //! --json` with the drafts of their forms, the plan of `vision plan`, the operations that wait
 //! for `vision approve`, the operations that the mode shadow or hold kept from running, the
-//! status rows, the open proposals of the Curator, and the notices that wait. The read of a
-//! check of a chain is here too. None of them changes the state.
+//! status rows, the open proposals of the Curator, the notices that wait, and the answers that
+//! wait for a look. The read of a check of a chain is here too. None of them changes the state.
 //!
 //! The cards of one asking id become one item: the form of a set of questions. Each flag names
 //! the other flags with the same reason, before the card keeps only the items of its ticket.
@@ -43,6 +43,7 @@ fn read_needs(paths: &Paths) -> anyhow::Result<Vec<NeedItem>> {
     let waiting = executor::waiting(&ledger)?;
     let proposals = crate::curator::open_proposals(&ctx, &ledger)?;
     let notices = ledger.unread_notices()?;
+    let taken = crate::questions::taken_views(&ledger)?;
     let views = status_rows(&ctx, &ledger, &needs)?;
     let mut items: Vec<NeedItem> = Vec::new();
     for need in &needs {
@@ -117,6 +118,11 @@ fn read_needs(paths: &Paths) -> anyhow::Result<Vec<NeedItem>> {
             NeedKind::Notice => {
                 if let Some(notice) = notices.iter().find(|n| n.name() == need.id) {
                     push(&mut items, NeedItem::Notice(notice.clone()));
+                }
+            }
+            NeedKind::Taken => {
+                if let Some(item) = taken.iter().find(|t| t.id == need.id) {
+                    push(&mut items, NeedItem::Taken(item.clone()));
                 }
             }
             NeedKind::Proposal => {
@@ -240,6 +246,7 @@ fn flag_item(
         held: facts.held,
         act: facts.act,
         check: facts.check.clone(),
+        retry_to: facts.retry_to.clone(),
         writes_only: facts.writes_only(),
         stopped: view.flags.iter().any(|f| f.flag == STOPPED),
         same: Vec::new(),

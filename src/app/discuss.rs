@@ -27,6 +27,7 @@ use crate::ledger::turns::TurnRow;
 use crate::paths::{tilde_display, TicketKey};
 use crate::pipeline::commands::{timeline, LogEntry};
 use crate::pipeline::TicketView;
+use crate::questions::TakenView;
 use crate::turn::pane::{self, shell_quote, PanePlan};
 use crate::util::fs::atomic_write;
 use crate::util::time;
@@ -261,6 +262,7 @@ pub(super) fn item_text(out: &mut String, item: &NeedItem) {
         NeedItem::Flag(flag) => flag_text(out, flag),
         NeedItem::Paused(flag) => paused_text(out, flag),
         NeedItem::Notice(notice) => notice_text(out, notice),
+        NeedItem::Taken(taken) => taken_text(out, taken),
         NeedItem::Proposal(_) => {}
     }
 }
@@ -426,6 +428,8 @@ fn flag_text(out: &mut String, item: &FlagItem) {
         )
     } else if item.held {
         format!("`vision retry {key}` runs the writes of the step {step} again. The turn of the step already gave a result that held.")
+    } else if let Some(to) = &item.retry_to {
+        format!("`vision retry {key}` moves the ticket to the step {to}.")
     } else if let Some(doc) = &item.check {
         format!("`vision retry {key}` reads {doc} again. The step runs no turn, so the same flag comes back unless {doc} changed.")
     } else {
@@ -442,6 +446,33 @@ fn paused_text(out: &mut String, item: &FlagItem) {
         out,
         "The person took over the session of {}, so no new turn starts. `vision retry {key} --step {step}` continues the ticket, and the next turn resumes the session that the person worked in.\n",
         item.agent.as_deref().unwrap_or("the agent")
+    );
+}
+
+fn taken_text(out: &mut String, item: &TakenView) {
+    let who = if item.alone { "Vision" } else { "The person" };
+    let _ = writeln!(
+        out,
+        "### The answer to {}: {who} took \"{}\"\n",
+        item.id,
+        item.answer.trim()
+    );
+    let _ = writeln!(out, "{}\n", item.question);
+    for choice in &item.choices {
+        let _ = writeln!(out, "{}. {}: {}", choice.n, choice.label, choice.means);
+    }
+    let _ = writeln!(out, "\n{} {}\n", item.origin(), item.reason);
+    if let Some(rule) = &item.always {
+        let _ = writeln!(
+            out,
+            "`vision answers --always {}` makes this a rule: {rule}\n",
+            item.id
+        );
+    }
+    let _ = writeln!(
+        out,
+        "The ticket goes on in the meantime. `vision answers --ok {0}` keeps the answer, and `vision correct {0} \"RIGHT ANSWER\"` changes it.\n",
+        item.id
     );
 }
 

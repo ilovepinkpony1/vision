@@ -440,6 +440,7 @@ fn the_event_lines_read_each_event_once_and_give_the_same_timeline() {
                 ended: now.clone(),
                 session: None,
                 cost_usd: Some(0.25),
+                session_cost_usd: Some(0.25),
                 input: 1,
                 cache_creation: 0,
                 cache_read: 0,
@@ -640,7 +641,7 @@ fn a_role_file_of_the_adapter_that_goes_away_shows_at_the_next_look() {
     let paths = world.ctx().paths;
     // The private adapter defines an agent, with its role file in the adapter folder.
     world.write_adapter(|text| {
-        format!("{text}\n[agents.lane]\nmodel = \"claude-sonnet-5-5\"\neffort = \"high\"\n")
+        format!("{text}\n[agents.lane]\nmodel = \"claude-sonnet-5-6\"\neffort = \"high\"\n")
     });
     let role = paths.home().join("adapters/demo/roles/lane.md");
     std::fs::create_dir_all(role.parent().unwrap()).unwrap();

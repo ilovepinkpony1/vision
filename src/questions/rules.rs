@@ -14,6 +14,11 @@
 //!    basis `none` has no basis at all, so it becomes `propose` too.
 //! 4. An `answer` or a `propose` must name a valid choice or a text. If not, it becomes `ask`.
 //!
+//! 6. With `judge.take_recommended`, the outcome `recommend` takes the recommended choice of
+//!    the agent, and so does a `propose` of that same choice. A `propose` of a different choice
+//!    goes to the person, because the agent and the Judge disagree. Without the key, or with no
+//!    valid recommended choice, `recommend` becomes `ask`.
+//!
 //! Rule 5 (no outcome in `caps.judge_minutes`) is about time, so the tick applies it.
 
 use std::fmt;
@@ -32,6 +37,9 @@ pub const REFUSED_REVIEW: &str = "refused-review";
 #[serde(rename_all = "lowercase")]
 pub enum Outcome {
     Answer,
+    /// Only from the Judge, never from [`rule`]: no past choice fits, and nothing speaks against
+    /// the choice that the agent recommends.
+    Recommend,
     Propose,
     Ask,
 }
@@ -40,15 +48,21 @@ impl Outcome {
     pub fn as_str(self) -> &'static str {
         match self {
             Outcome::Answer => "answer",
+            Outcome::Recommend => "recommend",
             Outcome::Propose => "propose",
             Outcome::Ask => "ask",
         }
     }
 
     pub fn parse(text: &str) -> Option<Outcome> {
-        [Outcome::Answer, Outcome::Propose, Outcome::Ask]
-            .into_iter()
-            .find(|o| o.as_str() == text)
+        [
+            Outcome::Answer,
+            Outcome::Recommend,
+            Outcome::Propose,
+            Outcome::Ask,
+        ]
+        .into_iter()
+        .find(|o| o.as_str() == text)
     }
 }
 
@@ -98,7 +112,14 @@ pub struct Entry {
     pub topics: Vec<String>,
     #[serde(default)]
     pub reason: String,
+    /// The rule that the person can make of a repeated choice, such as "When X, make sure that
+    /// Y." The sources name the earlier decisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub always: Option<String>,
 }
+
+/// The basis that the row keeps for an answer that is only the recommended choice of the agent.
+pub const RECOMMENDATION: &str = "recommendation";
 
 impl Entry {
     /// The answer that the entry names: a choice of the card, else a text. A choice outside
@@ -125,6 +146,18 @@ pub struct Ruling {
     pub outcome: Outcome,
     /// `None` when the outcome is the one that the Judge gave.
     pub reason: Option<String>,
+    /// The index of the recommended choice that rule 6 took.
+    pub taken: Option<usize>,
+}
+
+impl Ruling {
+    /// The answer that the ruling gives: the recommended choice of rule 6, else the entry's.
+    pub fn reply(&self, entry: Option<&Entry>, card: &Card) -> Option<Reply> {
+        match self.taken {
+            Some(i) => Some(Reply::Choice(i)),
+            None => entry.and_then(|e| e.reply(card)),
+        }
+    }
 }
 
 /// The text of the rule for a card that has no entry.
@@ -141,6 +174,7 @@ pub fn rule(
         return Ruling {
             outcome: Outcome::Ask,
             reason: Some(NO_ENTRY.into()),
+            taken: None,
         };
     };
 
@@ -156,6 +190,7 @@ pub fn rule(
         return Ruling {
             outcome: Outcome::Ask,
             reason,
+            taken: None,
         };
     }
     let sensitive = card.topics.iter().chain(entry.topics.iter()).find(|topic| {
@@ -172,6 +207,7 @@ pub fn rule(
         return Ruling {
             outcome: Outcome::Ask,
             reason,
+            taken: None,
         };
     }
 
@@ -216,6 +252,27 @@ pub fn rule(
         }
     }
 
+    // Rule 6, for the outcome `recommend`. Rule 4 needs no choice of the Judge for it.
+    let recommended = card.recommended_index().filter(|_| judge.take_recommended);
+    if outcome == Outcome::Recommend {
+        let reason = match recommended {
+            Some(_) => None,
+            None if judge.take_recommended => {
+                Some("rule 6: the card has no valid recommended choice".to_string())
+            }
+            None => Some("rule 6: judge.take_recommended is false".to_string()),
+        };
+        return Ruling {
+            outcome: if recommended.is_some() {
+                Outcome::Answer
+            } else {
+                Outcome::Ask
+            },
+            reason,
+            taken: recommended,
+        };
+    }
+
     // Rule 4.
     if matches!(outcome, Outcome::Answer | Outcome::Propose) && entry.reply(card).is_none() {
         let what = if outcome == Outcome::Answer {
@@ -229,9 +286,22 @@ pub fn rule(
         outcome = Outcome::Ask;
     }
 
+    // Rule 6, for a proposal.
+    let mut taken = None;
+    if outcome == Outcome::Propose {
+        let proposed = entry.reply(card).and_then(|r| r.choice(card));
+        if recommended.is_some() && proposed == recommended {
+            taken = recommended;
+            outcome = Outcome::Answer;
+            reasons
+                .push("rule 6: the proposal is the recommended choice, so Vision takes it".into());
+        }
+    }
+
     Ruling {
         outcome,
         reason: (!reasons.is_empty()).then(|| reasons.join("; ")),
+        taken,
     }
 }
 
@@ -270,6 +340,7 @@ mod tests {
             sure,
             topics: Vec::new(),
             reason: "D-0001 covers it.".into(),
+            always: None,
         }
     }
 
@@ -322,7 +393,8 @@ mod tests {
             run(&card(&[]), Some(&propose), &judge()),
             Ruling {
                 outcome: Outcome::Propose,
-                reason: None
+                reason: None,
+                taken: None
             }
         );
         let mut ask = entry(Outcome::Ask, Basis::None, &[], false);
@@ -331,7 +403,8 @@ mod tests {
             run(&card(&[]), Some(&ask), &judge()),
             Ruling {
                 outcome: Outcome::Ask,
-                reason: None
+                reason: None,
+                taken: None
             }
         );
     }
@@ -359,9 +432,9 @@ mod tests {
     #[test]
     fn rule_1_a_topic_of_the_card_or_of_the_answer_makes_it_ask() {
         let e = entry(Outcome::Answer, Basis::Decision, &["D-0001"], true);
-        let ruling = run(&card(&["Money"]), Some(&e), &judge());
+        let ruling = run(&card(&["Production"]), Some(&e), &judge());
         assert_eq!(ruling.outcome, Outcome::Ask);
-        assert!(reason_of(&ruling).starts_with("rule 1: the topic `Money`"));
+        assert!(reason_of(&ruling).starts_with("rule 1: the topic `Production`"));
 
         let mut e = entry(Outcome::Propose, Basis::Inference, &[], false);
         e.topics = vec![" deploy ".into()];
@@ -370,7 +443,7 @@ mod tests {
         assert!(reason_of(&ruling).contains("`deploy`"));
 
         let mut ask = entry(Outcome::Ask, Basis::None, &[], false);
-        ask.topics = vec!["security".into()];
+        ask.topics = vec!["delete".into()];
         assert_eq!(run(&card(&[]), Some(&ask), &judge()).reason, None);
 
         let custom = Judge {
@@ -478,7 +551,7 @@ mod tests {
         let mut unsure = entry(Outcome::Answer, Basis::Inference, &[], false);
         unsure.topics = vec!["credentials".into()];
         for (c, e) in [
-            (card(&["security"]), no_source_no_choice.clone()),
+            (card(&["production"]), no_source_no_choice.clone()),
             (card(&[]), unsure),
         ] {
             let ruling = run(&c, Some(&e), &judge());
@@ -544,5 +617,69 @@ mod tests {
         assert!(e.sources.is_empty());
         assert_eq!(Outcome::parse("ask"), Some(Outcome::Ask));
         assert_eq!(Outcome::parse("maybe"), None);
+    }
+
+    /// A card that recommends CSV.
+    fn recommending(topics: &[&str]) -> Card {
+        Card {
+            recommended: Some(0),
+            ..card(topics)
+        }
+    }
+
+    #[test]
+    fn rule_6_a_recommendation_takes_the_recommended_choice() {
+        let mut e = entry(Outcome::Recommend, Basis::None, &[], false);
+        e.choice = None;
+        let c = recommending(&[]);
+        let ruling = run(&c, Some(&e), &judge());
+        assert_eq!(ruling.outcome, Outcome::Answer);
+        assert_eq!(ruling.reason, None);
+        assert_eq!(ruling.reply(Some(&e), &c), Some(Reply::Choice(0)));
+
+        let ruling = run(&card(&[]), Some(&e), &judge());
+        assert_eq!(ruling.outcome, Outcome::Ask, "no recommended choice");
+        assert!(reason_of(&ruling).starts_with("rule 6"), "{ruling:?}");
+        let off = Judge {
+            take_recommended: false,
+            ..judge()
+        };
+        assert_eq!(run(&c, Some(&e), &off).outcome, Outcome::Ask);
+    }
+
+    #[test]
+    fn rule_6_a_proposal_of_the_recommended_choice_needs_no_person() {
+        let c = recommending(&[]);
+        let same = entry(Outcome::Propose, Basis::Inference, &[], false);
+        let ruling = run(&c, Some(&same), &judge());
+        assert_eq!((ruling.outcome, ruling.taken), (Outcome::Answer, Some(0)));
+
+        let mut other = same.clone();
+        other.choice = Some(1);
+        let ruling = run(&c, Some(&other), &judge());
+        assert_eq!((ruling.outcome, ruling.taken), (Outcome::Propose, None));
+        let off = Judge {
+            take_recommended: false,
+            ..judge()
+        };
+        assert_eq!(run(&c, Some(&same), &off).outcome, Outcome::Propose);
+    }
+
+    #[test]
+    fn rule_1_wins_over_rule_6() {
+        let e = entry(Outcome::Recommend, Basis::None, &[], false);
+        for topic in [
+            "production",
+            "deploy",
+            "delete",
+            "irreversible",
+            "credentials",
+            "external-fact",
+            REFUSED_REVIEW,
+        ] {
+            let ruling = run(&recommending(&[topic]), Some(&e), &judge());
+            assert_eq!(ruling.outcome, Outcome::Ask, "{topic}");
+            assert_eq!(ruling.taken, None, "{topic}");
+        }
     }
 }

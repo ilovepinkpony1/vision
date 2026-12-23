@@ -1222,6 +1222,7 @@ pub(crate) fn bring_back(
     };
     let on = git::run(clone, &["symbolic-ref", "--quiet", "--short", "HEAD"]).unwrap_or_default();
     if on != branch {
+        stop_app_of_other(ctx, clone, &branch, key.as_str());
         git::run(clone, &["switch", "--quiet", &branch]).map_err(|e| {
             switch_error(
                 e,
@@ -1263,6 +1264,24 @@ pub(crate) fn bring_back(
         ticket.state()
     ));
     Ok(())
+}
+
+/// Stops the app that the job app-start started in `clone` when the clone goes to the branch of
+/// another ticket (section 11.3). The dev server of that app would else write the generated
+/// files of the clone again from the code of the last ticket, such as the manifest of the
+/// packs that the tests of `key` read. A ticket that comes back to its own branch keeps its
+/// app, and an app that the person started runs on.
+pub(crate) fn stop_app_of_other(ctx: &Ctx, clone: &Path, branch: &str, key: &str) {
+    let on = git::run(clone, &["symbolic-ref", "--quiet", "--short", "HEAD"]).unwrap_or_default();
+    if on == branch {
+        return;
+    }
+    for pid in crate::adapters::stop_apps(clone) {
+        ctx.log(&format!(
+            "slots: stopped the app (process id {pid}) that Vision started in the clone {} on the branch {on}, before {key} takes the clone",
+            clone.display()
+        ));
+    }
 }
 
 /// The flag `waits-for-slot` with the place in the queue. A new place changes only the reason.

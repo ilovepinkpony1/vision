@@ -3,7 +3,7 @@
  PATH                      │ NOW                                                    │ TICKET
  ✓ refine          4m $0.21│   ▀▀▀▀▀▀▀  builder works                               │ cost              $1.03
  ✓ plan            9m $0.88│   ▀▀▀▀▀▀▀  step build · turn 3 of this ticket          │ time                38m
- ✓ plan-ready      2m      │   ▀▀▀▀▀▀▀  claude-opus-5-5 · xhigh                     │ turns                 3
+ ✓ plan-ready      2m      │   ▀▀▀▀▀▀▀  claude-opus-5-6 · xhigh                     │ turns                 3
  ⠴ build               6:00│   ▀▀▀▀▀▀▀  ⠴ 6:00 · 5 tool calls                       │ commits    none to push
  ○ review                  │                                                        │
  ○ open-pr       ╭─ Back from the session of DEMO-12 ───────────────────────────────────────╮NS

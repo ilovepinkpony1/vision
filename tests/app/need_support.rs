@@ -12,7 +12,7 @@ use vision::app::needs::{
 };
 use vision::ledger::notices::{NoticeIssue, NoticeRow};
 use vision::pipeline::PlanView;
-use vision::questions::{CardView, ChoiceView, ProposalView};
+use vision::questions::{CardView, ChoiceView, ProposalView, TakenView};
 
 use super::support::*;
 
@@ -201,6 +201,7 @@ pub fn flag_item(stopped: bool) -> FlagItem {
         held: false,
         act: false,
         check: None,
+        retry_to: None,
         writes_only: false,
         stopped,
         same: Vec::new(),
@@ -248,6 +249,35 @@ pub fn proposal(replaying: bool) -> NeedItem {
             .into(),
         open: 2,
         replaying,
+    })
+}
+
+/// An answer that Vision gave alone to a question of DEMO-12: the recommended choice, or with
+/// `always` a past choice of the person that Vision offers as a rule.
+pub fn taken_item(always: bool) -> NeedItem {
+    let card = question(false);
+    NeedItem::Taken(TakenView {
+        id: card.id,
+        ticket: card.ticket,
+        agent: card.agent,
+        step: card.step,
+        question: card.question,
+        example: card.example,
+        choices: card.choices,
+        choice: Some(1),
+        answer: "Keep the order".into(),
+        alone: true,
+        recommended: !always,
+        reason: "The code of the table sets the order.".into(),
+        sources: if always {
+            vec!["D-0004".into()]
+        } else {
+            Vec::new()
+        },
+        always: always.then(|| {
+            "When a file shows a table, make sure that it keeps the order of the columns.".into()
+        }),
+        command: String::new(),
     })
 }
 

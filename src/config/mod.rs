@@ -511,15 +511,15 @@ impl Default for Caps {
 pub struct Judge {
     /// The Judge also answers alone from its own inference.
     pub answer_when_sure: bool,
+    /// When no past choice of the person fits, Vision takes the recommended choice of the agent
+    /// and shows it to the person after.
+    pub take_recommended: bool,
     pub always_ask: Vec<String>,
 }
 
 impl Default for Judge {
     fn default() -> Judge {
         let always_ask = [
-            "security",
-            "money",
-            "customer-data",
             "production",
             "deploy",
             "delete",
@@ -529,6 +529,7 @@ impl Default for Judge {
         ];
         Judge {
             answer_when_sure: true,
+            take_recommended: true,
             always_ask: always_ask.map(String::from).to_vec(),
         }
     }
@@ -538,11 +539,17 @@ impl Default for Judge {
 #[serde(default, deny_unknown_fields)]
 pub struct Curator {
     pub replay: u32,
+    /// The tick starts the Curator, and its proposals wait for the person. With false, only
+    /// `vision curate` starts it, and only `vision memory review` shows its proposals.
+    pub auto: bool,
 }
 
 impl Default for Curator {
     fn default() -> Curator {
-        Curator { replay: 20 }
+        Curator {
+            replay: 20,
+            auto: true,
+        }
     }
 }
 

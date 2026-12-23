@@ -50,10 +50,58 @@ pub fn stop(app: &App, card: &StopCard, c: &mut Canvas) {
     show(c, 76, &format!("Stop {}", card.key), T.bad, rows);
 }
 
+/// The card of `x` on Home: the removal of a ticket from the list.
+pub fn remove(app: &App, card: &StopCard, c: &mut Canvas) {
+    let mut rows = Rows::default();
+    rows.text(
+        3,
+        format!("Remove {} from the list?", card.key),
+        ink(T.fg).bold(),
+    );
+    rows.blank();
+    let turn = match &card.agent {
+        Some(agent) => format!("The running turn of {agent} ends now. "),
+        None => String::new(),
+    };
+    let branch = match &card.branch {
+        Some(branch) => format!("The branch {branch}"),
+        None => "Its branch".to_string(),
+    };
+    rows.para(
+        3,
+        &format!(
+            "{turn}Vision stops its work on the ticket, and nothing of it waits for you. {branch}, its pull request, and the ticket in the tracker stay as they are."
+        ),
+        68,
+        ink(T.dim),
+    );
+    rows.blank();
+    rows.para(
+        3,
+        &format!(
+            "To bring it back, press Enter on it in \"To take\", or run vision take {}. It goes on from the step {}.",
+            card.key, card.step
+        ),
+        68,
+        ink(T.faint),
+    );
+    rows.blank();
+    action_rows(
+        app,
+        &mut rows,
+        &card.run,
+        "remove",
+        &format!("removes {}", card.key),
+    );
+    show(c, 76, &format!("Remove {}", card.key), T.bad, rows);
+}
+
 pub fn retry(app: &App, card: &RetryCard, c: &mut Canvas) {
     let mut rows = Rows::default();
     let head = if card.paused {
         format!("Continue {}?", card.key)
+    } else if let Some(to) = &card.retry_to {
+        format!("Move {} to the step {to}?", card.key)
     } else {
         format!("Start the step {} of {} again?", card.step, card.key)
     };
@@ -91,6 +139,11 @@ pub fn retry(app: &App, card: &RetryCard, c: &mut Canvas) {
         "Vision runs the writes of the step again that are not done. No agent starts.".to_string()
     } else if card.held {
         "Vision runs the writes of the step again that waited. Its turn already gave a result, so no agent starts.".to_string()
+    } else if let Some(to) = &card.retry_to {
+        format!(
+            "The ticket leaves the step {} and goes on at the step {to}.",
+            card.step
+        )
     } else if let Some(doc) = &card.check {
         format!(
             "Vision reads {doc} again. No agent starts, so the ticket stops again unless {doc} changed."

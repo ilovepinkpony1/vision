@@ -20,13 +20,23 @@ pub enum Body {
     None,
 }
 
-/// One answer: a status, a body, more headers, and a wait before it goes out.
+/// Where the server closes the connection before the answer is complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cut {
+    /// No byte of the answer goes out.
+    Answer,
+    /// The head and half of the body go out. The wait of the answer comes after them.
+    Body,
+}
+
+/// One answer: a status, a body, more headers, a wait before it goes out, and a cut.
 #[derive(Clone, Debug)]
 pub struct Reply {
     pub status: u16,
     pub body: Body,
     pub headers: Vec<(String, String)>,
     pub delay: Option<Duration>,
+    pub cut: Option<Cut>,
 }
 
 impl Reply {
@@ -36,6 +46,7 @@ impl Reply {
             body: Body::Json(value),
             headers: Vec::new(),
             delay: None,
+            cut: None,
         }
     }
 
@@ -45,6 +56,7 @@ impl Reply {
             body: Body::Bytes(text.as_bytes().to_vec()),
             headers: vec![("Content-Type".into(), "text/plain".into())],
             delay: None,
+            cut: None,
         }
     }
 
@@ -55,6 +67,7 @@ impl Reply {
             body: Body::Bytes(bytes.to_vec()),
             headers: vec![("Content-Type".into(), content_type.into())],
             delay: None,
+            cut: None,
         }
     }
 
@@ -64,6 +77,7 @@ impl Reply {
             body: Body::None,
             headers: Vec::new(),
             delay: None,
+            cut: None,
         }
     }
 
@@ -74,6 +88,11 @@ impl Reply {
 
     pub fn delayed(mut self, delay: Duration) -> Reply {
         self.delay = Some(delay);
+        self
+    }
+
+    pub fn cut(mut self, cut: Cut) -> Reply {
+        self.cut = Some(cut);
         self
     }
 }
@@ -105,6 +124,8 @@ enum Route {
 #[derive(Default)]
 struct Inner {
     routes: HashMap<(String, String), Route>,
+    /// Each one answers one request, before any route.
+    once: HashMap<(String, String), Reply>,
     fallback: Option<Fallback>,
     requests: Vec<Record>,
 }
@@ -175,6 +196,16 @@ impl FakeServer {
             .unwrap()
             .routes
             .insert((method.into(), path.into()), Route::Queue(replies));
+    }
+
+    /// Answers the next request `method path` with the reply. Each later request gets the answer
+    /// of its route or of the fallback.
+    pub fn once(&self, method: &str, path: &str, reply: Reply) {
+        self.inner
+            .lock()
+            .unwrap()
+            .once
+            .insert((method.into(), path.into()), reply);
     }
 
     /// Answers each request that no route answers, or gives `None` for a 404.
@@ -353,16 +384,20 @@ fn serve(inner: &Arc<Mutex<Inner>>, mut stream: TcpStream) {
         let mut inner = inner.lock().unwrap();
         inner.requests.push(record.clone());
         let key = (record.method.clone(), record.path.clone());
-        match inner.routes.get_mut(&key) {
-            Some(Route::Handler(h)) => Pick::Handler(Arc::clone(h)),
-            Some(Route::Queue(replies)) => {
-                if replies.len() > 1 {
-                    Pick::Reply(replies.remove(0))
-                } else {
-                    Pick::Reply(replies[0].clone())
+        if let Some(reply) = inner.once.remove(&key) {
+            Pick::Reply(reply)
+        } else {
+            match inner.routes.get_mut(&key) {
+                Some(Route::Handler(h)) => Pick::Handler(Arc::clone(h)),
+                Some(Route::Queue(replies)) => {
+                    if replies.len() > 1 {
+                        Pick::Reply(replies.remove(0))
+                    } else {
+                        Pick::Reply(replies[0].clone())
+                    }
                 }
+                None => Pick::Fallback(inner.fallback.clone()),
             }
-            None => Pick::Fallback(inner.fallback.clone()),
         }
     };
     let reply = match pick {
@@ -391,8 +426,12 @@ fn serve(inner: &Arc<Mutex<Inner>>, mut stream: TcpStream) {
         Body::Bytes(bytes) => bytes.clone(),
         Body::None => Vec::new(),
     };
-    if let Some(delay) = reply.delay {
-        std::thread::sleep(delay);
+    let wait = || std::thread::sleep(reply.delay.unwrap_or_default());
+    if reply.cut != Some(Cut::Body) {
+        wait();
+    }
+    if reply.cut == Some(Cut::Answer) {
+        return;
     }
     let mut head = format!("HTTP/1.1 {} {}\r\n", reply.status, reason(reply.status));
     for (name, value) in &headers {
@@ -403,6 +442,12 @@ fn serve(inner: &Arc<Mutex<Inner>>, mut stream: TcpStream) {
         payload.len()
     ));
     let _ = stream.write_all(head.as_bytes());
+    if reply.cut == Some(Cut::Body) {
+        let _ = stream.write_all(&payload[..payload.len() / 2]);
+        let _ = stream.flush();
+        wait();
+        return;
+    }
     if record.method != "HEAD" {
         let _ = stream.write_all(&payload);
     }

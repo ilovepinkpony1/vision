@@ -3,8 +3,9 @@
 //! of a ticket, the steps that `when` skips, a team of members in parallel, the Codex runner
 //! through the fake `codex` with a fallback to Claude, the ask step with one batch of cards, the
 //! amend, the reproduction gate, and `vision kind`. A chore goes on through the build and the
-//! review to the act step open-pr, which pushes and opens the pull request only then. Nothing
-//! calls the real `claude` or `codex`.
+//! review to the act step open-pr, which pushes and opens the pull request only then. The cap of
+//! a check step runs on a small private adapter with no turn. Nothing calls the real `claude` or
+//! `codex`.
 
 mod pipeline_support;
 
@@ -288,7 +289,7 @@ fn a_bug_goes_through_a_team_codex_one_batch_of_questions_and_the_gate() {
     );
     assert_eq!(
         (cause[1].1.as_str(), cause[1].2.as_str()),
-        ("done", "claude-opus-5-5")
+        ("done", "claude-opus-5-6")
     );
     // The repro committed its spec, and history got the log of git through a request.
     assert!(
@@ -686,6 +687,193 @@ fn a_bug_that_did_not_reproduce_goes_back_and_a_drop_stops_for_the_person() {
     assert_eq!(facts["ticket"]["kind"], "bug");
 }
 
+/// A private adapter on the scripts of the demo: the check step `proof` with a cap of 1. A
+/// check that fails goes to the ask step `again`. Its document of cards never exists, so it
+/// moves back to `proof` at once, and that move is the next entry into `proof`.
+/// `keys` are more lines of the step `proof`.
+fn check_adapter(world: &World, keys: &str) {
+    world.write_adapter(|text| {
+        let scripts = text
+            .lines()
+            .find(|l| l.starts_with("scripts = "))
+            .unwrap()
+            .to_string();
+        format!(
+            r#"name = "demo"
+base = "origin/main"
+{scripts}
+
+[[step]]
+id = "proof"
+kind = "check"
+doc = "proof.md"
+line = "Proof: yes"
+stop_line = "Decision: drop"
+{keys}
+next = "done"
+fail = "again"
+cap = 1
+
+[[step]]
+id = "again"
+kind = "ask"
+docs = ["questions.json"]
+on = {{ changed = "proof", same = "proof" }}
+
+[[step]]
+id = "done"
+kind = "end"
+"#
+        )
+    });
+}
+
+/// Writes a document in the ticket folder of DEMO-12.
+fn write_doc(world: &World, name: &str, text: &str) {
+    let dir = world.vision.join("tickets").join(KEY);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(name), text).unwrap();
+}
+
+/// A world with the check adapter and DEMO-12 at its first entry into `proof`, which fails.
+/// The ticket is at `again` when it returns.
+fn first_check_fails() -> World {
+    first_check_fails_with("")
+}
+
+/// As [`first_check_fails`], with more lines of the step `proof`.
+fn first_check_fails_with(keys: &str) -> World {
+    let world = World::new();
+    check_adapter(&world, keys);
+    world.run(&["take", KEY]).expect_code(0);
+    write_doc(&world, "proof.md", "Proof: no\n");
+    tick_to(&world, "again");
+    world
+}
+
+fn has_flag(world: &World) -> bool {
+    !world.flags().is_empty()
+}
+
+#[test]
+fn a_check_that_holds_above_its_cap_moves_the_ticket_on() {
+    let world = first_check_fails();
+    // The loop finds the proof before the second entry, which is above the cap of 1.
+    write_doc(&world, "proof.md", "Proof: yes\n");
+    tick_to(&world, "proof");
+    assert_eq!(world.counts()["entries"]["proof"], 2);
+    world.tick_until("the move or a flag", Duration::from_secs(60), |w| {
+        has_flag(w) || w.step().as_deref() == Some("done")
+    });
+    // The check holds, so the cap has no loop to stop, and nothing waits for the person.
+    assert!(
+        world.flags().is_empty(),
+        "{:?}: {}",
+        world.flags(),
+        world.reason("needs-you")
+    );
+    assert_eq!(world.step().as_deref(), Some("done"));
+    let last = events(&world, "check").pop().unwrap();
+    assert_eq!(
+        (&last["holds"], &last["to"]),
+        (&json!(true), &json!("done"))
+    );
+}
+
+#[test]
+fn the_cap_of_a_check_step_stops_a_check_that_fails_and_a_stop_line_comes_first() {
+    let world = first_check_fails();
+    // The check of the second entry fails too, so the cap stops the loop before it goes around
+    // again.
+    world.tick_until("the cap", Duration::from_secs(60), has_flag);
+    assert_eq!(world.step().as_deref(), Some("proof"));
+    assert_eq!(world.counts()["entries"]["proof"], 2);
+    assert_eq!(world.counts()["entries"]["again"], 1);
+    assert_eq!(
+        world.reason("needs-you"),
+        "the step proof reached its cap 1 = 1: this is entry 2. Nothing open is listed"
+    );
+    // The person lets the loop go on, and the third entry finds the stop line. It names the
+    // line of the adapter, so it comes before the cap.
+    world.run(&["retry", KEY]).expect_code(0);
+    tick_to(&world, "again");
+    write_doc(&world, "proof.md", "Proof: no\nDecision: drop\n");
+    world.tick_until("the stop line", Duration::from_secs(60), has_flag);
+    assert_eq!(world.counts()["entries"]["proof"], 3);
+    assert_eq!(
+        world.reason("needs-you"),
+        "the step proof found the stop line `Decision: drop` in proof.md, so the person decides: run `vision retry DEMO-12 --step STEP` or `vision stop DEMO-12`"
+    );
+}
+
+/// A world whose step `proof` found its stop line, with `stop_retry = "again"`.
+fn stopped_with_a_retry_step() -> World {
+    let world = first_check_fails_with("stop_retry = \"again\"");
+    write_doc(&world, "proof.md", "Proof: no\nDecision: drop\n");
+    world.tick_until("the stop line", Duration::from_secs(60), has_flag);
+    assert_eq!(world.step().as_deref(), Some("proof"));
+    world
+}
+
+/// The step where a retry of now goes, as the app and the Explainer read it.
+fn retry_step(world: &World) -> Option<String> {
+    vision::pipeline::facts::state_facts_of(&world.ctx(), &world.ledger(), KEY)
+        .unwrap()
+        .unwrap()
+        .retry_to
+}
+
+#[test]
+fn a_plain_retry_at_a_stop_line_goes_to_the_step_of_stop_retry() {
+    let world = stopped_with_a_retry_step();
+    // The person still decides, and the reason names the step of the plain retry.
+    assert_eq!(
+        world.reason("needs-you"),
+        "the step proof found the stop line `Decision: drop` in proof.md, so the person decides: run `vision retry DEMO-12` to go on at the step again, `vision retry DEMO-12 --step STEP`, or `vision stop DEMO-12`"
+    );
+    assert_eq!(retry_step(&world).as_deref(), Some("again"));
+    let entries = world.counts()["entries"].clone();
+    let run = world.run(&["retry", KEY]);
+    run.expect_code(0);
+    assert!(
+        run.stdout
+            .contains("Moved DEMO-12 from the step proof to the step again"),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(world.step().as_deref(), Some("again"));
+    assert!(world.flags().is_empty(), "{:?}", world.flags());
+    // The move of the person is no entry for a cap, as each move of `--step` is none.
+    assert_eq!(world.counts()["entries"], entries);
+}
+
+#[test]
+fn a_retry_reads_the_document_again_when_the_stop_line_is_gone_or_its_own_step_is_named() {
+    let world = stopped_with_a_retry_step();
+    // The Mechanic repairs tools, and the decision at a stop line stays with the person.
+    vision::pipeline::commands::retry_after_repair(
+        &world.ctx(),
+        &world.ledger(),
+        &pipeline_support::key(),
+        "a tool was broken",
+    )
+    .unwrap();
+    assert_eq!(world.step().as_deref(), Some("proof"));
+    world.tick_until("the stop line again", Duration::from_secs(60), has_flag);
+    // The person names the step itself, so it reads the document again.
+    world.run(&["retry", KEY, "--step", "proof"]).expect_code(0);
+    assert_eq!(world.step().as_deref(), Some("proof"));
+    world.tick_until("the stop line again", Duration::from_secs(60), has_flag);
+    // The person changed the line, so the plain retry reads it.
+    write_doc(&world, "proof.md", "Proof: yes\n");
+    assert_eq!(retry_step(&world), None);
+    world.run(&["retry", KEY]).expect_code(0);
+    assert_eq!(world.step().as_deref(), Some("proof"));
+    world.tick_until("the end", Duration::from_secs(60), |w| {
+        w.step().as_deref() == Some("done")
+    });
+}
+
 #[test]
 fn a_chore_from_vision_kind_runs_scope_and_opens_the_pull_request_after_the_review() {
     let world = world_of("Story");
@@ -881,7 +1069,7 @@ fn doctor_names_the_codex_cli_and_model_set_takes_a_runner() {
     let table = world.run(&["model"]).stdout;
     assert!(table.contains("gpt-6.1-sol on codex"), "{table}");
     assert!(
-        table.contains("fallback on claude: claude-opus-5-5 high"),
+        table.contains("fallback on claude: claude-opus-5-6 high"),
         "{table}"
     );
     let judge = world.run(&["model", "set", "judge", "gpt-6.1-sol", "--runner", "codex"]);
@@ -999,7 +1187,7 @@ fn a_sandbox_that_shows_the_home_of_vision_sends_the_turn_to_claude() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].status.as_deref(), Some("failed"));
     assert_eq!(rows[1].status.as_deref(), Some("done"));
-    assert_eq!(rows[1].model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(rows[1].model.as_deref(), Some("claude-opus-5-6"));
     // `codex exec` never ran, and the test folder is gone.
     let dir = world
         .vision
@@ -1156,4 +1344,74 @@ fn a_member_asks_for_a_job_of_its_own_and_only_its_session_resumes_with_the_docu
         marks[0].contains(&format!(":request:{}:browser", repro[0].id)),
         "{marks:?}"
     );
+}
+
+#[test]
+fn a_changed_answer_of_an_ask_step_takes_the_ticket_back_from_the_plan_to_its_changed_step() {
+    let world = world_of("Story");
+    world.scenario(
+        "points",
+        "investigate",
+        json!([ends_with(result(
+            "Points.",
+            &[("findings-points.md", "1. subtract: missing.\n")]
+        ))]),
+    );
+    let plan_text = plan(&["calc.py", "test_calc.py", "README.md"], "Proof: green");
+    analyst(
+        &world,
+        "analyze",
+        &plan_text,
+        json!([card("Must subtract round its result?", 0)]),
+    );
+    analyst(
+        &world,
+        "amend",
+        &format!("{plan_text}\nThe person changed it.\n"),
+        Value::Null,
+    );
+    codex_scenario(
+        &world,
+        "critic",
+        "critic",
+        json!([[{"do": "result", "result": {"kind": "result", "summary": "Fine.", "documents": [
+            {"name": "critic.md", "content": "none"},
+            {"name": "questions-critic.json", "content": "[]"}
+        ]}}]]),
+    );
+    world.scenario(
+        "judge",
+        "",
+        json!([[{"do": "init"}, {"do": "result", "structured_output": {"answers": [
+            {"card": "Q-0001", "outcome": "recommend", "basis": "none", "sources": [],
+             "sure": false, "choice": null, "topics": [], "reason": "Nothing speaks against it."}
+        ]}, "cost": 0.05}]]),
+    );
+    world.run(&["take", KEY]).expect_code(0);
+
+    // The recommended choice changes nothing, so the plan waits with no word of the person.
+    tick_to(&world, "plan-ready");
+    assert_eq!(world.turns_of("amend"), 0);
+    let row = world.ledger().question("Q-0001").unwrap().unwrap();
+    assert_eq!(row.basis.as_deref(), Some("recommendation"));
+
+    // The person changes the answer: no turn changed the work yet, so the analyst amends the
+    // plan, and the ticket waits for its approval again.
+    world.run(&["correct", "Q-0001", "No"]).expect_code(0);
+    world.tick_until("the amended plan", Duration::from_secs(90), |w| {
+        w.turns_of("amend") == 1 && w.step().as_deref() == Some("plan-ready")
+    });
+    let moved = events(&world, "move");
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert_eq!(moved[0]["from"], "plan-ready");
+    assert_eq!(moved[0]["to"], "amend");
+    assert!(world
+        .doc("plan.md")
+        .unwrap()
+        .contains("The person changed it."));
+    for _ in 0..2 {
+        world.tick();
+    }
+    assert_eq!(world.step().as_deref(), Some("plan-ready"), "no loop");
+    assert_eq!(world.turns_of("amend"), 1);
 }

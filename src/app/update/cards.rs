@@ -91,6 +91,16 @@ pub fn on_key(app: &mut App, key: Key, fx: &mut Vec<Effect>) {
             Key::Esc => app.card = None,
             _ => {}
         },
+        Card::Remove(card) => match key {
+            Key::Enter if card.run.job().is_none() => {
+                let action = Action::Remove {
+                    key: card.key.clone(),
+                };
+                run(app, action);
+            }
+            Key::Esc => app.card = None,
+            _ => {}
+        },
         Card::Retry(card) => match key {
             Key::Enter if card.run.job().is_none() => {
                 let action = Action::Retry {
@@ -214,7 +224,7 @@ pub(super) fn run(app: &mut App, action: Action) {
     match app.card.as_mut() {
         Some(Card::Start(card)) => card.run = state,
         Some(Card::Kill(card)) => card.run = state,
-        Some(Card::Stop(card)) => card.run = state,
+        Some(Card::Stop(card) | Card::Remove(card)) => card.run = state,
         Some(Card::Retry(card)) => card.run = state,
         Some(Card::Task(card)) => card.run = state,
         _ => {}

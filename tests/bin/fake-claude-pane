@@ -9,11 +9,16 @@ turn; `fake.pane` there is a list of replies. Each prompt, the first one and eac
 fake-herdr types into the pane (the file that .fake-herdr-typed names), takes the next reply: an object with "message", the last
 assistant message, and an optional "sleep" in seconds before it. The prompt "/exit" ends the
 session with the hook SessionEnd. With no reply left, the session waits for the next prompt.
+A reply can name the "background_tasks" that still run at its Stop.
 A reply {"fail": "<error>"} runs the hook StopFailure instead of Stop. `fake.dialogs` is a
 number of folder dialogs that wait on the screen of the pane before the session starts. With
 `fake.setup`, the first screen of the setup of Claude Code waits on the screen, as after
 /logout, and the session never starts.
+
+As Claude Code does, a resumed session adds to its transcript, each line has its time, and the
+status line gives the cost of the whole session: 0.05 for each answer in the transcript.
 """
+import datetime
 import json
 import os
 import re
@@ -59,6 +64,8 @@ def main():
                 subprocess.run(h["command"], shell=True, input=json.dumps(data).encode())
 
     def write(line):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        line["timestamp"] = now.isoformat(timespec="milliseconds").replace("+00:00", "Z")
         with open(transcript, "a") as f:
             f.write(json.dumps(line) + "\n")
 
@@ -98,6 +105,8 @@ def main():
     pending = [first]
     seen = 0
     n = 0
+    if os.path.exists(transcript):
+        n = sum(json.loads(l)["type"] == "assistant" for l in open(transcript))
     while True:
         if not pending:
             if typed_file and os.path.exists(typed_file):
@@ -128,7 +137,8 @@ def main():
                          "cache_read_input_tokens": 3, "output_tokens": 4}}})
         if status:
             subprocess.run(status, shell=True, input=json.dumps({"session_id": session, "cost": {"total_cost_usd": 0.05 * n}}).encode(), stdout=subprocess.DEVNULL)
-        hook("Stop", {"last_assistant_message": message, "stop_hook_active": False})
+        hook("Stop", {"last_assistant_message": message, "stop_hook_active": False,
+                      "background_tasks": reply.get("background_tasks", [])})
 
 
 if __name__ == "__main__":

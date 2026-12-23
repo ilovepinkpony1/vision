@@ -1005,6 +1005,80 @@ fn comments_a_comment_of_an_ignored_login_never_waits() {
 }
 
 #[test]
+fn comments_only_the_newest_verdict_of_a_bot_of_review_verdicts_waits_and_only_when_it_blocks() {
+    let (t, w) = comments_test();
+    let config = json!({
+        "review_verdicts": {"review-bot[bot]": "before merging"},
+        "ignore_logins": ["review-bot[bot]:review"],
+    });
+    {
+        let mut s = w.lock();
+        s.reviews = vec![
+            review_at(
+                40,
+                "review-bot[bot]",
+                "COMMENTED",
+                "**Re-review 1111111 → 2222222:**\n\nFix 2 problems before merging.",
+                HEAD,
+            ),
+            // The review that carries the inline comments of the bot has no body.
+            review_at(41, "review-bot[bot]", "COMMENTED", "", HEAD),
+            review_at(
+                42,
+                "review-bot[bot]",
+                "COMMENTED",
+                "**Re-review 2222222 → 3333333:** Fix 1 problem before merging.\n\n- P2: The export drops the header row.",
+                HEAD,
+            ),
+        ];
+    }
+    let rows = comment_rows(&comments_job(&t, config.clone()));
+    assert_eq!(
+        ids(&rows),
+        kind_ids(&[("inline", 20), ("inline", 30), ("review", 42)]),
+        "the newer verdict supersedes the review 40: {rows:?}"
+    );
+    assert!(
+        rows[2]["text"]["untrusted"]
+            .as_str()
+            .is_some_and(|text| text.contains("P2: The export drops the header row.")),
+        "the row gives the whole body: {rows:?}"
+    );
+
+    // A login that `ignore_logins` skips in full never waits.
+    let rows = comment_rows(&comments_job(
+        &t,
+        json!({"review_verdicts": {"review-bot[bot]": "before merging"}, "ignore_logins": ["review-bot[bot]"]}),
+    ));
+    assert_eq!(
+        ids(&rows),
+        kind_ids(&[("inline", 20), ("inline", 30)]),
+        "{rows:?}"
+    );
+
+    // The newest verdict does not block: no review waits, also with no `ignore_logins`. Only the
+    // verdict line counts, not the words of a later line.
+    w.lock().reviews.push(review_at(
+        43,
+        "review-bot[bot]",
+        "COMMENTED",
+        "No blocking problems.\n\n1 optional: 1 P3.\n\n- P3: Rename the helper before merging, if you like.",
+        HEAD,
+    ));
+    for config in [
+        config,
+        json!({"review_verdicts": {"review-bot[bot]": ["before merging"]}}),
+    ] {
+        let rows = comment_rows(&comments_job(&t, config));
+        assert_eq!(
+            ids(&rows),
+            kind_ids(&[("inline", 20), ("inline", 30)]),
+            "{rows:?}"
+        );
+    }
+}
+
+#[test]
 fn comments_an_ignored_login_with_a_kind_splits_at_the_last_colon() {
     let (t, w) = comments_test();
     {
@@ -2009,11 +2083,16 @@ impl BaseMerge {
     }
 
     fn call(&self, secrets: Vec<(String, String)>, pr: Value) -> Outcome {
+        self.call_with(secrets, pr, json!({}))
+    }
+
+    fn call_with(&self, secrets: Vec<(String, String)>, pr: Value, args: Value) -> Outcome {
         let config = self.t.config(json!({
             "git_remote_url": self.repos.remote.display().to_string(),
         }));
         self.t
             .job("base-merge")
+            .args(args)
             .config(config)
             .secrets(secrets)
             .field("clone", json!(self.repos.clone.display().to_string()))
@@ -2036,6 +2115,11 @@ impl BaseMerge {
 
     fn run_pr(&self, number: i64) -> Outcome {
         self.call(all_secrets(), json!(number))
+    }
+
+    /// The run of a merge step whose job can commit a merge that needs no Merger.
+    fn run_commit(&self) -> Outcome {
+        self.call_with(all_secrets(), Value::Null, json!({"commit": true}))
     }
 
     fn rev(&self, reference: &str) -> Option<String> {
@@ -2184,6 +2268,106 @@ fn base_merge_with_no_conflict_leaves_the_merge_for_merger_to_commit() {
     assert!(!doc.contains("conflicts with its base branch"), "{doc}");
     assert_eq!(m.rev("MERGE_HEAD").as_deref(), Some(m.tip.as_str()));
     assert_eq!(m.rev("HEAD").as_deref(), Some(m.repos.head.as_str()));
+}
+
+#[test]
+fn base_merge_commits_a_merge_with_no_conflict_and_no_shared_file_when_the_step_asks_for_it() {
+    // A hook of the project never runs, and no turn is left for the merge.
+    let m = BaseMerge::new(false);
+    let hook = m.repos.clone.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let result = m.run_commit();
+    assert_eq!(result.code, 0, "{result:?}");
+    let short = &m.tip[..12];
+    let merge = m.rev("HEAD").unwrap();
+    assert_eq!(
+        (&result.json["ok"], &result.json["moved"]),
+        (&json!(true), &json!(true)),
+        "{result:?}"
+    );
+    assert_eq!(
+        result.detail(),
+        format!(
+            "the merge of main at {short} had no conflict and no file that both sides changed, so the job committed it as {}",
+            &merge[..12]
+        )
+    );
+    assert_eq!(
+        git(&["log", "-1", "--format=%s|%an|%P", &merge], &m.repos.clone),
+        format!(
+            "Merge main ({short}) into {BRANCH}|app[bot]|{} {}",
+            m.repos.head, m.tip
+        )
+    );
+    assert_eq!(m.rev("MERGE_HEAD"), None);
+    assert_eq!(git(&["status", "--porcelain", "-uno"], &m.repos.clone), "");
+    let doc = BaseMerge::doc(&result);
+    assert!(
+        doc.contains(&format!("Vision committed the merge as `{merge}`")),
+        "{doc}"
+    );
+    assert!(!doc.contains("git commit --no-edit"), "{doc}");
+}
+
+#[test]
+fn base_merge_leaves_a_shared_file_and_a_conflict_for_merger_when_the_step_asks_for_a_commit() {
+    // main changes the first lines of app.py, and the ticket added lines at its end: git merges
+    // the file with no conflict, but both sides changed it.
+    let m = BaseMerge::new(false);
+    git(
+        &["checkout", "--quiet", "-b", "side", &m.tip],
+        &m.repos.clone,
+    );
+    let app = std::fs::read_to_string(m.repos.clone.join("app.py")).unwrap();
+    m.repos
+        .write(&[("app.py", &format!("\"\"\"The toy app.\"\"\"\n\n\n{app}"))]);
+    let tip = m.repos.commit("a change of the same file");
+    let remote = m.repos.remote.display().to_string();
+    git(
+        &["push", "--quiet", &remote, "side:refs/heads/main"],
+        &m.repos.clone,
+    );
+    git(&["checkout", "--quiet", BRANCH], &m.repos.clone);
+    let result = m.run_commit();
+    assert_eq!(result.code, 0, "{result:?}");
+    assert_eq!(result.json.get("moved"), None, "{result:?}");
+    assert_eq!(
+        result.detail(),
+        format!(
+            "the merge of main at {} waits in the clone with no conflict, and both sides changed app.py",
+            &tip[..12]
+        )
+    );
+    let doc = BaseMerge::doc(&result);
+    assert!(
+        doc.contains("## Files that both sides changed\n\n- `app.py`"),
+        "{doc}"
+    );
+    assert_eq!(m.rev("MERGE_HEAD").as_deref(), Some(tip.as_str()));
+    assert_eq!(m.rev("HEAD").as_deref(), Some(m.repos.head.as_str()));
+
+    let m = BaseMerge::new(true);
+    let result = m.run_commit();
+    assert_eq!(result.json.get("moved"), None, "{result:?}");
+    assert!(
+        result
+            .detail()
+            .ends_with("waits in the clone with a conflict in app.py"),
+        "{result:?}"
+    );
+    assert_eq!(m.rev("HEAD").as_deref(), Some(m.repos.head.as_str()));
+
+    // A value that is not true or false stops the job before it changes the clone.
+    let m = BaseMerge::new(false);
+    let result = m.call_with(all_secrets(), Value::Null, json!({"commit": "yes"}));
+    assert_eq!(result.code, 1, "{result:?}");
+    assert!(
+        result.stderr.contains("args.commit must be true or false"),
+        "{result:?}"
+    );
+    assert_eq!(m.rev("MERGE_HEAD"), None);
 }
 
 #[test]

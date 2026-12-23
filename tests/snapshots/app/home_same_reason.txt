@@ -5,13 +5,13 @@
 
    In progress 3    To take 1    Ready to merge 0
  ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────╮
- │ ▸ DEMO-12     Export the report of the month as a CSV file                                 $1.03     38m │
+ │ ▸ DEMO-12     Export the report of the month as a CSV file                                               │
  │              ○─○─○─○─○─○─○─○─○─○─○─○─○  regression · needs you · same reason as 1 more: the job proof…  │
  │                                                                                                          │
- │   DEMO-7      Show the totals under the table of orders                                    $1.03     38m │
+ │   DEMO-7      Show the totals under the table of orders                                                  │
  │              ○─○─○─○─○─○─○─○─○─○─○─○─○  regression · needs you · same reason as 1 more: the job proof…  │
  │                                                                                                          │
- │   DEMO-15     Keep the filter of the list when the page loads again                        $1.03     38m │
+ │   DEMO-15     Keep the filter of the list when the page loads again                                      │
  │              ○─○─○─○─○─○─○─○─○─○─○─○─○  regression · needs you: the end fact job:precheck did not hol…  │
  ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 
@@ -28,5 +28,5 @@
   THIS WEEK   $23.84 spent    2 tickets finished    11 of 14 questions answered without you
 
 
- ↑↓ move   enter open or start   R retry all 2   tab tabs   n needs   m models   s stats   p pause   q quit
+ ↑↓ move   enter open   R retry all 2   x remove   tab tabs   n needs   m models   s stats   p pause   q quit
 

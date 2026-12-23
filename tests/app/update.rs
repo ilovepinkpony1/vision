@@ -1165,6 +1165,7 @@ fn a_ticket_of_before_takes_its_title_from_the_queue() {
         eligible: false,
         reason: String::new(),
         taken: Some("build".into()),
+        removed: None,
         branch: None,
         pr: None,
     });

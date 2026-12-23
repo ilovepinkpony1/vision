@@ -5,10 +5,10 @@
          │                                                                                          │
    In pro│  ## Decisions                                                                            │
  ╭───────│                                                                                          │───────╮
- │ ▸ DEMO│  - The export keeps the order of the columns.                                            │   38m │
+ │ ▸ DEMO│  - The export keeps the order of the columns.                                            │       │
  │      │  - The file uses commas and a header row.                                                │       │
  │       │                                                                                          │       │
- │   DEMO│  ## Proof                                                                                │2h 10m │
+ │   DEMO│  ## Proof                                                                                │       │
  │     │                                                                                          │       │
  ╰───────│  test_export.py fails on the base and passes after the change.                           │───────╯
          │                                                                                          │
@@ -28,5 +28,5 @@
   THIS WE│  here. Vision has no way to send a plan back to its agent.                               │
          │  ↑↓ scroll    a approve    x stop the ticket    C discuss with Claude    esc later       │
          │                                                                                          │
- ↑↓ move ╰────────────────────────────────────────────────────────────────────────── U unblock all ─╯
+ ↑↓ move ╰────────────────────────────────────────────────────────────────────────── U unblock all ─╯t
 

@@ -123,9 +123,18 @@ pub fn open_of(proposals: &[ProposalInfo], ledger: &Ledger) -> Vec<OpenProposal>
         .collect()
 }
 
-/// Each proposal with an open change: it waits for `vision memory review`.
+/// Each proposal with an open change: it waits for `vision memory review`. With `curator.auto`
+/// false, no proposal waits: only `vision memory review` shows them.
 pub fn needs(ctx: &Ctx, ledger: &Ledger) -> Result<Vec<Need>> {
+    if !asks(ctx)? {
+        return Ok(Vec::new());
+    }
     Ok(needs_of(open_proposals(ctx, ledger)?))
+}
+
+/// True when the proposals of the Curator wait for the person: `curator.auto`.
+pub fn asks(ctx: &Ctx) -> Result<bool> {
+    Ok(ctx.config()?.curator.auto)
 }
 
 /// The needs of the open proposals.

@@ -5,10 +5,10 @@
          ╭─ DEMO-12 · the wait passed its limit, and Vision keeps watching ─────────────────────────╮
    In pro│                                                                                          │
  ╭───────│  DEMO-12 waited at the step deployed-bastion longer than its limit.                      │───────╮
- │ ▸ DEMO│                                                                                          │   38m │
+ │ ▸ DEMO│                                                                                          │       │
  │      │  Bastion did not run the head of the ticket in 90 minutes, and its version page shows    │       │
  │       │  an older commit. The step deployed-bastion keeps watching, and moves the ticket on by   │       │
- │   DEMO│  itself when bastion runs it.                                                            │2h 10m │
+ │   DEMO│  itself when bastion runs it.                                                            │       │
  │     │  Find out why bastion did not deploy, for example in its deploy job. You can also press  │       │
  ╰───────│  r to wait again with a new limit.                                                       │───────╯
          │                                                                                          │
@@ -28,5 +28,5 @@
   THIS WEEK   $23.84 spent    2 tickets finished    11 of 14 questions answered without you
 
 
- ↑↓ move   enter open or start   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
+ ↑↓ move   enter open   x remove   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
 

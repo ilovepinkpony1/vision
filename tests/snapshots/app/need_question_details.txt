@@ -1,0 +1,32 @@
+ ‹  ›  ◆ VISION                                             engine ● on   5h ━━━━━━ 31%  7d ━━━━━━ 71%  14:30
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+    needs you   DEMO-12 at build · builder asks: Must the export keep the order o…   U unblock all  n needs
+
+   In pro╭─ DEMO-12 · builder asks at the step build · Question 1 of 1 ─────────────────────────────╮
+ ╭───────│                                                                                          │───────╮
+ │ ▸ DEMO│   1 · open    review                                                                     │       │
+ │      │                                                                                          │       │
+ │       │  Must the export keep the order of the columns?                                          │       │
+ │   DEMO│                                                                                          │       │
+ │     │  Why it asks   The ticket asks for a CSV file, and it does not say how the columns go.   │       │
+ ╰───────│  Example       The table shows date, client, total. The file can keep that order or      │───────╯
+         │                sort the columns by name.                                                 │
+         │                                                                                          │
+         │  ▸ a  Keep the order  The file keeps the order. The code is in              recommended  │
+         │                       `src/export.py`.                                                   │
+         │    b  Sort by name    the file sorts the columns by their names                          │
+         │                                                                                          │
+         │  Recommended   a Keep the order: People compare the file with the table.                 │
+         │  Evidence      src/export.py:42                                                          │
+         │  The Judge     was not sure: No decision of the memory covers the order of the columns.  │
+         │                                                                                          │
+         │  a b answer    enter take the recommended    D less    e your words    k needless        │
+         │  ←→ the pages    r review    B in the browser    C discuss with Claude    esc later      │
+         │                                                                                          │
+         ╰────────────────────────────────────────────────────────────────────────── U unblock all ─╯
+  THIS WEEK   $23.84 spent    2 tickets finished    11 of 14 questions answered without you
+
+
+ ↑↓ move   enter open   x remove   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
+

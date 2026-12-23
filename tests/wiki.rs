@@ -70,7 +70,7 @@ fn add_turn(home: &TestHome, step: &str, minutes_ago: i64) -> String {
             kind: "worker",
             session: &format!("session-{id}"),
             resumes: None,
-            model: "claude-opus-5-5",
+            model: "claude-opus-5-6",
             effort: "xhigh",
             started: &time::rfc3339(started),
             role_hash: "role",

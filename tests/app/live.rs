@@ -261,7 +261,7 @@ fn long_team() -> Vec<vision::app::live::Member> {
     ] {
         team.push(vision::app::live::Member {
             agent: agent.into(),
-            model: "claude-opus-5-5".into(),
+            model: "claude-opus-5-6".into(),
             effort: "high".into(),
         });
     }
@@ -479,6 +479,22 @@ fn the_cards_of_the_live_view() {
     let mut app = live(SIZE, vec![checked], Vec::new(), Vec::new());
     key(&mut app, 3.0, Key::Char('r'));
     check("live_card_retry_check", &app);
+
+    // With a step for the retry of the stop line, the card says where the ticket goes.
+    let mut moves = resting("fixed-void");
+    moves.view.kind = Some("check".into());
+    moves.facts.agent = None;
+    moves.facts.check = Some("ci-fix.md".into());
+    moves.facts.retry_to = Some("deployed-void".into());
+    moves.view.flags.push(flag("needs-you", STOP_LINE));
+    let mut app = live(SIZE, vec![moves], Vec::new(), Vec::new());
+    key(&mut app, 3.0, Key::Char('r'));
+    let text = screen(&app);
+    assert!(
+        text.contains("Move DEMO-12 to the step deployed-void?")
+            && !text.contains("reads ci-fix.md again"),
+        "{text}"
+    );
 
     let mut app = live(SIZE, vec![resting("build")], Vec::new(), events());
     key(&mut app, 3.0, Key::Char('o'));

@@ -103,7 +103,7 @@ pub fn working(key: &str, title: &str, step: &str, agent: &str, minutes: i64) ->
             id: format!("20261116T140000Z-{key}-{step}-1"),
             agent: agent.into(),
             step: step.into(),
-            model: Some("claude-opus-5-5".into()),
+            model: Some("claude-opus-5-6".into()),
             effort: Some("xhigh".into()),
             started: Some(minutes_ago(minutes)),
             n: 2,
@@ -382,6 +382,7 @@ pub fn queue() -> Vec<PickRow> {
             eligible: true,
             reason: String::new(),
             taken: None,
+            removed: None,
             branch: None,
             pr: None,
         },
@@ -392,6 +393,7 @@ pub fn queue() -> Vec<PickRow> {
             eligible: false,
             reason: "it already has an open pull request".into(),
             taken: None,
+            removed: None,
             branch: None,
             pr: None,
         },
@@ -409,6 +411,7 @@ pub fn outside_row() -> PickRow {
         eligible: false,
         reason: "the branch feature/demo-21-export already has DEMO-21 in its name".into(),
         taken: None,
+        removed: None,
         branch: Some("feature/demo-21-export".into()),
         pr: Some(31),
     }
@@ -584,6 +587,7 @@ pub fn sectioned_queue() -> Vec<PickRow> {
         eligible: true,
         reason: String::new(),
         taken: None,
+        removed: None,
         branch: None,
         pr: None,
     })
@@ -621,6 +625,7 @@ pub fn long_sectioned_home(size: (u16, u16)) -> App {
             eligible: true,
             reason: String::new(),
             taken: None,
+            removed: None,
             branch: None,
             pr: None,
         });

@@ -11,14 +11,15 @@
         "additionalProperties": false,
         "properties": {
           "card": {"type": "string"},
-          "outcome": {"enum": ["answer", "propose", "ask"]},
+          "outcome": {"enum": ["answer", "recommend", "propose", "ask"]},
           "choice": {"type": ["integer", "null"]},
           "text": {"type": "string"},
           "basis": {"enum": ["decision", "principle", "inference", "none"]},
           "sources": {"type": "array", "items": {"type": "string"}},
           "sure": {"type": "boolean"},
           "topics": {"type": "array", "items": {"type": "string"}},
-          "reason": {"type": "string"}
+          "reason": {"type": "string"},
+          "always": {"type": ["string", "null"]}
         }
       }
     }

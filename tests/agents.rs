@@ -61,7 +61,7 @@ fn the_judge_schema_has_the_outcomes_and_the_bases() {
     );
     assert_eq!(
         strings(&answer["properties"]["outcome"]["enum"]),
-        ["answer", "propose", "ask"]
+        ["answer", "recommend", "propose", "ask"]
     );
     assert_eq!(
         strings(&answer["properties"]["basis"]["enum"]),

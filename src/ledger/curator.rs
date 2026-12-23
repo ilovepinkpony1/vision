@@ -90,6 +90,15 @@ impl Ledger {
         )?)
     }
 
+    /// The turns of an agent at one step that run now.
+    pub fn running_turns_of_step(&self, agent: &str, step: &str) -> Result<i64> {
+        Ok(self.conn().query_row(
+            "SELECT count(*) FROM turns WHERE agent = ?1 AND step = ?2 AND status = 'running'",
+            [agent, step],
+            |row| row.get(0),
+        )?)
+    }
+
     /// The highest row id of `review_rows`, or 0.
     pub fn max_review_rowid(&self) -> Result<i64> {
         Ok(self.conn().query_row(

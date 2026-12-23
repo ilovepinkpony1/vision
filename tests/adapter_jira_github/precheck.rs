@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::jira_github_support::{git, AdapterTest, Outcome, BRANCH};
+use crate::jira_github_support::{git, git_output, AdapterTest, Outcome, BRANCH};
 
 const LINT: &str = "#!/bin/sh\n# An offense for each line with TODO of each file.\nstatus=0\nfor f in \"$@\"; do\n  grep -n TODO \"$f\" | while IFS=: read -r n rest; do echo \"$PWD/$f:$n:1: W: a todo is left\"; done\n  if grep -q TODO \"$f\"; then status=1; fi\ndone\nexit $status\n";
 const SPEC: &str = "#!/bin/sh\n# Each spec file is a shell script that passes with exit code 0.\nstatus=0\nfor id in \"$@\"; do\n  file=${id%%:*}\n  file=${file#./}\n  if ! sh \"$file\" >/dev/null 2>&1; then echo \"rspec ./$file:1 # $file fails\"; status=1; fi\ndone\nif [ $status = 0 ]; then echo \"$# files, 0 failures\"; fi\nexit $status\n";
@@ -408,6 +408,169 @@ fn the_specs_and_jest_that_passed_at_this_commit_in_an_earlier_run_do_not_run_ag
     ]);
     precheck_after(&r, &head, &table, other);
     assert_eq!(counts(), (2, 2));
+}
+
+/// The lines that the specs and jest of the project wrote next to the clone, in their order.
+fn lines_of(r: &Repo, file: &str) -> Vec<String> {
+    std::fs::read_to_string(r.t.path(file))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Moves the base branch `main` on with `files`, and gives its new tip. The clone goes back to
+/// the branch of the ticket.
+fn base_moves(r: &Repo, files: &[(&str, &str)], message: &str) -> String {
+    git(&["checkout", "--quiet", "main"], &r.clone);
+    r.write(files);
+    let tip = r.commit(message);
+    git(&["checkout", "--quiet", BRANCH], &r.clone);
+    tip
+}
+
+/// Merges `tip` into the branch as Merger does: git merges each file that it can and stops at
+/// a conflict, the test writes `resolved`, and then it commits the merge.
+fn merge(r: &Repo, tip: &str, resolved: &[(&str, &str)]) -> String {
+    // A conflict ends git with an exit code that is not 0. The files of `resolved` end it.
+    git_output(
+        &["merge", "--quiet", "--no-ff", "--no-commit", tip],
+        &r.clone,
+    );
+    r.write(resolved);
+    git(&["add", "-A"], &r.clone);
+    git(&["commit", "--quiet", "--no-edit"], &r.clone);
+    git(&["rev-parse", "HEAD"], &r.clone)
+}
+
+/// Runs the precheck against `base` with the arguments of the step.
+fn precheck_with(r: &Repo, base: &str, head: &str, table: &Value, args: Value) -> Outcome {
+    r.t.job("precheck")
+        .args(args)
+        .config(r.t.config(json!({})))
+        .field("table", table.clone())
+        .field("clone", json!(r.clone.display().to_string()))
+        .field("base", json!(base))
+        .field("head", json!(head))
+        .run()
+}
+
+#[test]
+fn after_a_merge_of_the_base_the_scope_merge_runs_only_the_specs_and_jest_of_the_merge() {
+    let r = Repo::new();
+    // The work of the branch: two models, their specs, and a script. Each spec and each run of
+    // jest writes a line next to the clone.
+    r.write(&[
+        ("app/models/user.rb", "def name\n  :x\nend\n"),
+        ("spec/models/user_spec.rb", "echo user >> ../spec-runs\n"),
+        ("app/models/order.rb", "ORDER = 1\n"),
+        ("spec/models/order_spec.rb", "echo order >> ../spec-runs\n"),
+        ("app/ui.js", "export const ui = 1;\n"),
+    ]);
+    r.commit("work");
+    let table = json!({
+        "lint": ["sh bin/lint {files}"],
+        "specs": "sh bin/spec {files}",
+        "specs_map": "rails",
+        "jest": {"run": "echo {files} >> ../jest-runs", "globs": ["**/*.js"]},
+    });
+    let scope = json!({"scope": "merge"});
+
+    // The base moves on with docs only, and the branch merges it with no conflict. No file of
+    // the branch differs from both sides of the merge: no spec and no jest runs. The lint still
+    // checks the whole branch.
+    let tip = base_moves(&r, &[("docs/deploy.md", "How to deploy\n")], "docs");
+    let head = merge(&r, &tip, &[]);
+    let result = precheck_with(&r, &tip, &head, &table, scope.clone());
+    assert_eq!(result.code, 0, "{result:?}");
+    let text = doc(&result.json);
+    assert!(ok(&result.json), "{text}");
+    assert_eq!(lines_of(&r, "spec-runs"), Vec::<String>::new(), "{text}");
+    assert_eq!(lines_of(&r, "jest-runs"), Vec::<String>::new(), "{text}");
+    for part in [
+        format!(
+            "The scope is the merge {}: the specs and jest check 0 of the 5 changed file(s)",
+            &head[..12]
+        ),
+        "- lint: `sh bin/lint 'app/models/order.rb' 'app/models/user.rb' 'app/ui.js' 'spec/models/order_spec.rb' 'spec/models/user_spec.rb'`: pass".into(),
+        "- specs: not run, because no file of the merge has a spec file".into(),
+        "- jest: `echo {files} >> ../jest-runs`: not run, because no file of the merge matches its globs".into(),
+    ] {
+        assert!(text.contains(&part), "{part}:\n{text}");
+    }
+    assert_eq!(
+        kinds(&result.json),
+        [("precheck-lint".into(), "pass".into())]
+    );
+
+    // The base changes user.rb too: the merge has a conflict there, and Merger resolves it. A
+    // commit after the merge fits the script to the base. Only the spec of user.rb and jest of
+    // the script run, not the spec of order.rb, which only the branch changed.
+    let tip = base_moves(
+        &r,
+        &[("app/models/user.rb", "def name\n  :y\nend\n")],
+        "base",
+    );
+    merge(
+        &r,
+        &tip,
+        &[("app/models/user.rb", "def name\n  :x || :y\nend\n")],
+    );
+    r.write(&[("app/ui.js", "export const ui = 2;\n")]);
+    let head = r.commit("fit the script to the base");
+    let result = precheck_with(&r, &tip, &head, &table, scope);
+    let text = doc(&result.json);
+    assert!(ok(&result.json), "{text}");
+    assert_eq!(lines_of(&r, "spec-runs"), ["user"], "{text}");
+    assert_eq!(lines_of(&r, "jest-runs"), ["app/ui.js"], "{text}");
+    assert!(
+        text.contains("the specs and jest check 2 of the 5 changed file(s)"),
+        "{text}"
+    );
+
+    // With no scope, the specs and jest check each changed file of the branch.
+    let result = precheck_with(&r, &tip, &head, &table, json!({}));
+    let text = doc(&result.json);
+    assert!(ok(&result.json), "{text}");
+    assert_eq!(
+        lines_of(&r, "spec-runs"),
+        ["user", "order", "user"],
+        "{text}"
+    );
+    assert_eq!(
+        lines_of(&r, "jest-runs"),
+        ["app/ui.js", "app/ui.js"],
+        "{text}"
+    );
+    assert!(!text.contains("The scope is"), "{text}");
+}
+
+#[test]
+fn the_scope_merge_with_no_merge_checks_the_whole_branch_and_a_wrong_scope_fails() {
+    let r = Repo::new();
+    r.write(&[("app/models/user.rb", "def name\n  :x\nend\n")]);
+    let head = r.commit("work");
+    let table = json!({"specs": "sh bin/spec {files}", "specs_map": "rails"});
+    let result = precheck_with(&r, &r.base, &head, &table, json!({"scope": "merge"}));
+    assert_eq!(result.code, 0, "{result:?}");
+    let text = doc(&result.json);
+    assert!(ok(&result.json), "{text}");
+    for part in [
+        "The scope is merge, but no merge commit is on the branch after the base",
+        "so the specs and jest check each changed file",
+        "- specs: `sh bin/spec 'spec/models/user_spec.rb'`: pass",
+    ] {
+        assert!(text.contains(part), "{part}:\n{text}");
+    }
+
+    let result = precheck_with(&r, &r.base, &head, &table, json!({"scope": "merged"}));
+    assert_eq!(result.code, 1, "{result:?}");
+    assert!(
+        result.stderr.contains(
+            "the precheck takes args.scope = \"merge\" or \"branch\" (the default), not \"merged\""
+        ),
+        "{result:?}"
+    );
 }
 
 #[test]

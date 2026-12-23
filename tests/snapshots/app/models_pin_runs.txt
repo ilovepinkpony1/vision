@@ -5,15 +5,15 @@
   turn that runs now.
     AGENT        MODEL                  EFFORT  SOURCE                                              MEASURED
   ──────────────────────────────────────────────────────────────────────────────────────────────────────────
-  ▸ scout      ‹ claude-opus-5-5 ›      xhigh   • not pinned                                     no turn yet
+  ▸ scout      ‹ claude-opus-5-6 ›      xhigh   • not pinned                                     no turn yet
                  The change is not pinned yet. Enter pins it, and Esc drops it.
-    builder      claude-sonnet-5-5      high    pinned 2026-11-02                    21 turns · $0.41 a turn
-                 The default claude-opus-5-5 xhigh was: It writes the code and uses the most tokens.
-    reviewer     claude-opus-5-5        max     default                                          no turn yet
+    builder      claude-sonnet-5-6      high    pinned 2026-11-02                    21 turns · $0.41 a turn
+                 The default claude-opus-5-6 xhigh was: It writes the code and uses the most tokens.
+    reviewer     claude-opus-5-6        max     default                                          no turn yet
                  The review is the last gate before a person reads the code.
-    tester       claude-opus-5-5        high    default                                          no turn yet
+    tester       claude-opus-5-6        high    default                                          no turn yet
                  A false pass sends a bug to a person.
-    shepherd     claude-opus-5-5        high    default                                          no turn yet
+    shepherd     claude-opus-5-6        high    default                                          no turn yet
                  It gives verdicts on review comments and fixes the valid ones.
     judge        claude-fable-5-2       high    default                                          no turn yet
                  It can answer alone, so a wrong answer costs the most.
@@ -24,7 +24,7 @@
 
 
   ╭─ recommendation for scout ─────────────────────────────────────────────────────────────────────────────╮
-  │  ⠦ pin claude-opus-5-5 xhigh for scout                                                                 │
+  │  ⠦ pin claude-opus-5-6 xhigh for scout                                                                 │
   │                                                                                                        │
   │                                                                                                        │
   ╰────────────────────────────────────────────────────────────────────────────────────────────────────────╯

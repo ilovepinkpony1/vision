@@ -144,6 +144,35 @@ fn the_question_form_without_a_proposal() {
 }
 
 #[test]
+fn d_capital_shows_the_whole_card_and_hides_it_again() {
+    let mut item = question(false);
+    item.choices[0].means = "The file keeps the order. The code is in `src/export.py`.".into();
+    let mut app = open_with(SIZE, vec![form(vec![item])]);
+    let short = screen(&app);
+    assert!(short.contains("The file keeps the order."), "{short}");
+    for hidden in ["The code is in", "Why it asks", "Example", "Evidence"] {
+        assert!(!short.contains(hidden), "{hidden} in {short}");
+    }
+    key(&mut app, 3.0, Key::Char('D'));
+    let whole = screen(&app);
+    for shown in ["The code is in", "Why it asks", "Example", "Evidence"] {
+        assert!(whole.contains(shown), "{shown} in {whole}");
+    }
+    check("need_question_details", &app);
+    key(&mut app, 3.1, Key::Char('D'));
+    assert_eq!(screen(&app), short);
+}
+
+#[test]
+fn the_card_of_an_answer_that_vision_gave_alone() {
+    check("need_taken", &open_with(SIZE, vec![taken_item(false)]));
+    check(
+        "need_taken_always_100x28",
+        &open_with(SMALL, vec![taken_item(true), notice_item(false)]),
+    );
+}
+
+#[test]
 fn the_question_form_with_its_lines() {
     let mut app = open_with(SIZE, vec![one(false)]);
     key(&mut app, 3.0, Key::Char('e'));
@@ -425,6 +454,23 @@ fn the_card_of_a_flag_at_a_check_step_says_that_r_reads_the_document_again() {
     item.check = Some("ci-fix.md".into());
     check(
         "need_flag_check",
+        &open_with(SIZE, vec![NeedItem::Flag(item)]),
+    );
+}
+
+/// The reason of a check step whose `stop_retry` names the step deployed-void.
+const STOP_RETRY: &str = "the step fixed-void found the stop line `Fixed in: none` in ci-fix.md, so the person decides: run `vision retry DEMO-12` to go on at the step deployed-void, `vision retry DEMO-12 --step STEP`, or `vision stop DEMO-12`";
+
+#[test]
+fn the_card_of_a_stop_line_with_a_retry_step_says_where_r_goes() {
+    let mut item = flag_item(false);
+    item.step = "fixed-void".into();
+    item.reason = STOP_RETRY.into();
+    item.agent = None;
+    item.check = Some("ci-fix.md".into());
+    item.retry_to = Some("deployed-void".into());
+    check(
+        "need_flag_stop_retry",
         &open_with(SIZE, vec![NeedItem::Flag(item)]),
     );
 }

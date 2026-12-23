@@ -12,6 +12,9 @@
 //! the old text of the draft. After a draft, the form goes to the next question with no draft,
 //! or to the review page. Esc goes back one step.
 //!
+//! A question page shows the short form of the card. `D` shows the whole card, and hides it
+//! again.
+//!
 //! A digit opens the question of that number, and `r` or `s` opens the review page. On the
 //! review page, the up and down arrows choose a row, Enter opens its question, and `s` sends
 //! each answer of the form in one action, which needs a draft for each question. The left and
@@ -164,6 +167,11 @@ fn question_key(app: &mut App, set: &QuestionSet, i: usize, key: Key) {
                         line: Line::of(&old_why),
                     },
                 );
+            } else if c == 'D' {
+                if let Some(card) = card(app) {
+                    card.details = !card.details;
+                    card.scroll = 0;
+                }
             } else if c == 'e' || c == 't' {
                 let old = match &draft {
                     Some(Draft::Answer {

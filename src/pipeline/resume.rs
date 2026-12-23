@@ -114,6 +114,7 @@ impl PathOrder {
 fn links_of(step: &Step) -> impl Iterator<Item = &str> {
     let check = match &step.kind {
         StepKind::Check(check) => Some(check.fail.as_str()),
+        StepKind::Job(job) => job.fail.as_deref(),
         _ => None,
     };
     let interrupts = match &step.kind {

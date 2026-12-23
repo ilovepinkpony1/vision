@@ -36,7 +36,12 @@ Use the card test for each point. A point is a card only after it passes the tes
 - Never ask in plain text, and never open a dialog. End your turn with the kind `questions`.
 - Ask all the questions of the step in one batch.
 - Each card needs the question in one sentence, the reason for it, a concrete example, two or more choices, and the evidence.
-- If you have a recommendation, set `recommended` to the index of the choice, and say why. The first choice has the index 0.
+- The person reads the card with no context of the ticket. Write it in plain words, and put no name of a class, a method, or a file in the question, in `label`, or in the first sentence of `means` and `why`.
+- Write the question in at most 30 words. Write each `label` in at most 6 words.
+- Start `means` with one sentence of at most 25 words that says what a user of the product sees with this choice. If a user sees no difference, say what changes for the team. Write the technical details after it.
+- Start `why` with one sentence of at most 25 words. The person sees the first sentence of `means` and of `why`, and opens the rest only on request.
+- Write `context` and `example` in at most 60 words each.
+- Give a recommendation on each card for which the evidence supports one. If no past choice of the person fits, Vision takes the recommended choice, and the person can change it later. Set `recommended` to the index of the choice, and say why. The first choice has the index 0.
 - Name the area of each question in `area`, with one to three nouns of the product.
 - Name each sensitive topic of a question in `topics`. The facts file lists the sensitive topics.
 - After the answers arrive, continue the same step. Each answer names its writer and its source.

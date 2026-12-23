@@ -7,17 +7,19 @@
 //! `same`. A batch with no card moves to `same` at once.
 //!
 //! A check step reads one document: a line equal to `stop_line` stops the ticket for the
-//! person, a line equal to `line` moves it to `next`, and else it moves to `fail`.
+//! person, a line equal to `line` moves it to `next`, and else it moves to `fail`. The cap of
+//! the step stops only the move to `fail`, so a check that holds moves on at each entry. A plain
+//! retry of the person at the stop line moves the ticket to `stop_retry`, if the step has it.
 
 use std::collections::BTreeSet;
 
 use anyhow::Result;
 use serde_json::{json, Value};
 
-use super::decide::{cap_exceeded, cap_text};
+use super::decide::{cap_count, cap_exceeded, cap_text};
 use super::machine::{cap_value, flag_action, move_to, open_items, save, Ticket};
-use super::state::NEEDS_YOU;
-use crate::adapter::{Adapter, Expect, Step, StepKind, CHANGED, SAME};
+use super::state::{NEEDS_YOU, PAUSED, STOPPED};
+use crate::adapter::{Adapter, CheckStep, Expect, Step, StepKind, CHANGED, SAME};
 use crate::ctx::Ctx;
 use crate::ledger::questions::intake_mark;
 use crate::ledger::{Event, Ledger};
@@ -35,14 +37,18 @@ fn cap_flag(ctx: &Ctx, ledger: &Ledger, ticket: &Ticket, step: &Step) -> Result<
     let Some(value) = cap_value(ctx, name)? else {
         return Ok(None);
     };
-    if !cap_exceeded(visit.n, Some(value), visit.skip_cap) {
+    if !cap_exceeded(
+        cap_count(visit.n, visit.cap_start),
+        Some(value),
+        visit.skip_cap,
+    ) {
         return Ok(None);
     }
     let open = open_items(ctx, ledger, ticket, step)?;
     Ok(Some(flag_action(
         ticket,
         NEEDS_YOU,
-        &cap_text(&step.id, name, value, visit.n, &open),
+        &cap_text(&step.id, name, value, visit.n, visit.cap_start, &open),
     )))
 }
 
@@ -232,6 +238,41 @@ pub(crate) fn select_ask(
     Ok(Vec::new())
 }
 
+/// True when a line of the document is `wanted`.
+fn has_line(text: &str, wanted: &str) -> bool {
+    text.lines().any(|line| line.trim() == wanted)
+}
+
+/// The stop line of a check step, when the document `text` holds it.
+fn stop_in<'a>(check: &'a CheckStep, text: &str) -> Option<&'a str> {
+    check
+        .stop_line
+        .as_deref()
+        .filter(|stop| has_line(text, stop))
+}
+
+/// The step where a plain retry of the person moves a ticket that waits at the stop line of the
+/// check step `step`: its `stop_retry`. `None` when the retry enters the step again, such as
+/// after the person changed the line.
+pub(super) fn stop_retry<'a>(
+    ctx: &Ctx,
+    ticket: &Ticket,
+    step: &'a Step,
+) -> Result<Option<&'a str>> {
+    let StepKind::Check(check) = &step.kind else {
+        return Ok(None);
+    };
+    let Some(to) = check.stop_retry.as_deref() else {
+        return Ok(None);
+    };
+    let has_flag = |flag: &str| ticket.flags.iter().any(|f| f == flag);
+    if !has_flag(NEEDS_YOU) || has_flag(PAUSED) || has_flag(STOPPED) {
+        return Ok(None);
+    }
+    let text = read_optional(&ctx.paths.ticket_doc(&ticket.key, &check.doc))?;
+    Ok(text.and_then(|text| stop_in(check, &text)).map(|_| to))
+}
+
 /// The next action of a ticket at a check step.
 pub(crate) fn select_check(
     ctx: &Ctx,
@@ -243,9 +284,6 @@ pub(crate) fn select_check(
     let StepKind::Check(check) = &step.kind else {
         return Ok(Vec::new());
     };
-    if let Some(flag) = cap_flag(ctx, ledger, ticket, step)? {
-        return Ok(vec![flag]);
-    }
     let Some(text) = read_optional(&ctx.paths.ticket_doc(&ticket.key, &check.doc))? else {
         return Ok(vec![flag_action(
             ticket,
@@ -256,25 +294,27 @@ pub(crate) fn select_check(
             ),
         )]);
     };
-    let has = |wanted: &str| text.lines().any(|line| line.trim() == wanted);
-    if let Some(stop) = &check.stop_line {
-        if has(stop) {
-            // Vision never stops a ticket by itself. Each adapter gives its stop line a meaning
-            // of its own, such as a fix that no allowed place can hold, so the reason names only
-            // the line, the document, and the choices of the person.
-            return Ok(vec![flag_action(
-                ticket,
-                NEEDS_YOU,
-                &format!(
-                    "the step {} found the stop line `{stop}` in {}, so the person decides: run `vision retry {key} --step STEP` or `vision stop {key}`",
-                    step.id,
-                    check.doc,
-                    key = ticket.key
-                ),
-            )]);
-        }
+    if let Some(stop) = stop_in(check, &text) {
+        // Vision never stops a ticket by itself. Each adapter gives its stop line a meaning of
+        // its own, such as a fix that no allowed place can hold, so the reason names only the
+        // line, the document, and the choices of the person.
+        let key = &ticket.key;
+        let ways = match &check.stop_retry {
+            Some(to) => format!(
+                "run `vision retry {key}` to go on at the step {to}, `vision retry {key} --step STEP`, or `vision stop {key}`"
+            ),
+            None => format!("run `vision retry {key} --step STEP` or `vision stop {key}`"),
+        };
+        return Ok(vec![flag_action(
+            ticket,
+            NEEDS_YOU,
+            &format!(
+                "the step {} found the stop line `{stop}` in {}, so the person decides: {ways}",
+                step.id, check.doc
+            ),
+        )]);
     }
-    let holds = has(&check.line);
+    let holds = has_line(&text, &check.line);
     let (to, how) = if holds {
         match &step.next {
             Some(next) => (next.clone(), "check holds".to_string()),
@@ -287,6 +327,11 @@ pub(crate) fn select_check(
             }
         }
     } else {
+        // The cap stops the loop back to `fail`. A check that holds ends the loop, so it moves
+        // on at each entry.
+        if let Some(flag) = cap_flag(ctx, ledger, ticket, step)? {
+            return Ok(vec![flag]);
+        }
         (check.fail.clone(), format!("fail {}", check.line))
     };
     save(

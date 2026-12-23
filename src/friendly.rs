@@ -221,7 +221,15 @@ pub fn explain(raw: &str) -> Friendly {
     if text.contains("Claude Code is logged out: its setup screen waits in the pane") {
         return Friendly::new(
             "Claude Code is logged out: its setup screen waited in the pane, so the turn did not start",
-            Some("Run `claude` in a terminal and log in. Then press r to try the step again".into()),
+            Some(LOG_IN.into()),
+            raw,
+        );
+    }
+    // Any other turn that failed on the Claude login (section 11.10).
+    if crate::turn::login_problem(text) {
+        return Friendly::new(
+            "The Claude login failed, so the turn stopped",
+            Some(LOG_IN.into()),
             raw,
         );
     }
@@ -319,6 +327,10 @@ fn without_flag(text: &str) -> &str {
 
 /// The usual action after a stop of a step.
 const TRY_AGAIN: &str = "Press r to try the step again";
+
+/// The action after a login stop: the tick starts the step again after a Claude turn works
+/// (section 11.10).
+const LOG_IN: &str = "Run `claude` in a terminal. If it asks for a login, log in. When a Claude turn works again, Vision starts the step again by itself. To start it now, press r";
 
 /// `the job J before the step S did not pass: REST`.
 fn job_before_step(text: &str) -> Option<(&str, &str, &str)> {
@@ -533,17 +545,27 @@ fn wait_limit(text: &str, raw: &str) -> Option<Friendly> {
 
 /// `the step S found the stop line `L` in D, so the person decides: run `vision retry K --step
 /// STEP` or `vision stop K``. A check step leaves the decision to the person, and a retry reads
-/// the document again, so the action names each way on.
+/// the document again, so the action names each way on. With `stop_retry`, the reason says ``run
+/// `vision retry K` to go on at the step T`` first, and `r` goes there.
 fn stop_line(text: &str, raw: &str) -> Option<Friendly> {
     let rest = text.strip_prefix("the step ")?;
     let (step, rest) = rest.split_once(" found the stop line `")?;
     let (line, rest) = rest.split_once("` in ")?;
     let (doc, rest) = rest.split_once(", so the person decides")?;
-    let key = rest.split_once("`vision stop ")?.1.split('`').next()?;
+    let (ways, rest) = rest.split_once("`vision stop ")?;
+    let key = rest.split('`').next()?;
+    let to = ways
+        .split_once("` to go on at the step ")
+        .and_then(|(_, rest)| rest.split_once(", "))
+        .map(|(to, _)| to);
+    let first = match to {
+        Some(to) => format!("press r to go on at the step {to}"),
+        None => "change the line and press r".to_string(),
+    };
     Some(Friendly::new(
         format!("The step {step} found the stop line `{line}` in {doc}, so you decide how the ticket goes on"),
         Some(format!(
-            "Read {doc} in the folder of the ticket. Then change the line and press r, move the ticket with `vision retry {key} --step STEP`, or stop it with `vision stop {key}`"
+            "Read {doc} in the folder of the ticket. Then {first}, move the ticket with `vision retry {key} --step STEP`, or stop it with `vision stop {key}`"
         )),
         raw,
     ))
@@ -799,8 +821,24 @@ mod tests {
         );
         assert_eq!(
             f.action_for_command_line("DEMO-3").as_deref(),
-            Some("Run `claude` in a terminal and log in. Then run `vision retry DEMO-3` to try the step again.")
+            Some("Run `claude` in a terminal. If it asks for a login, log in. When a Claude turn works again, Vision starts the step again by itself. To start it now, run `vision retry DEMO-3`.")
         );
+    }
+
+    #[test]
+    fn a_turn_that_failed_on_the_claude_login_says_that_the_step_starts_again_by_itself() {
+        for raw in [
+            "the turn 20261219T182447Z-DEMO-12-review-6 failed: error: Claude stopped with the API error `authentication_failed`: Please run /login · API Error: 401 OAuth access token has expired. Re-authenticate to continue.",
+            "the member critic of the step review: the turn 20261219T182447Z-DEMO-12-review-6 failed: error: the session ended with the error result `success`: Failed to authenticate. API Error: 401 OAuth access token has expired. Re-authenticate to continue.",
+        ] {
+            let f = explain(raw);
+            assert_eq!(f.headline, "The Claude login failed, so the turn stopped.", "{raw}");
+            assert_eq!(
+                f.action.as_deref(),
+                Some("Run `claude` in a terminal. If it asks for a login, log in. When a Claude turn works again, Vision starts the step again by itself. To start it now, press r.")
+            );
+            assert_eq!(f.details.as_deref(), Some(raw));
+        }
     }
 
     #[test]
@@ -834,6 +872,12 @@ mod tests {
             .as_deref()
             .unwrap()
             .starts_with("It still lists: 2 review comments."));
+        // A count that started again (cap_restart) gives its own entry first.
+        let again = explain("the step review-lanes reached its cap review_rounds = 3: this is entry 4 since the count started again at entry 3, and entry 6 in all. Nothing open is listed");
+        assert_eq!(
+            again.headline,
+            "The step review-lanes came back 4 times, and its limit is 3, so Vision stopped the loop."
+        );
     }
 
     #[test]
@@ -1066,6 +1110,24 @@ mod tests {
             "No ticket waits for you now, so the session to unblock the tickets did not open. Run `vision needs` to see what waits."
         );
         assert_eq!(f.action, None);
+    }
+
+    #[test]
+    fn a_stop_line_with_a_retry_step_names_the_step_of_r() {
+        let raw = "the step fixed-void found the stop line `Fixed in: none` in ci-fix.md, so the person decides: run `vision retry DEMO-12` to go on at the step deployed-void, `vision retry DEMO-12 --step STEP`, or `vision stop DEMO-12`";
+        let f = explain(raw);
+        assert_eq!(
+            f.headline,
+            "The step fixed-void found the stop line `Fixed in: none` in ci-fix.md, so you decide how the ticket goes on."
+        );
+        assert_eq!(
+            f.action.as_deref(),
+            Some("Read ci-fix.md in the folder of the ticket. Then press r to go on at the step deployed-void, move the ticket with `vision retry DEMO-12 --step STEP`, or stop it with `vision stop DEMO-12`.")
+        );
+        assert_eq!(
+            f.action_for_command_line("DEMO-12").as_deref(),
+            Some("Read ci-fix.md in the folder of the ticket. Then run `vision retry DEMO-12` to go on at the step deployed-void, move the ticket with `vision retry DEMO-12 --step STEP`, or stop it with `vision stop DEMO-12`.")
+        );
     }
 
     #[test]

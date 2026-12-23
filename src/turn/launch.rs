@@ -415,10 +415,24 @@ pub fn prepare(ctx: &Ctx, ledger: &Ledger, request: &LaunchRequest) -> Result<La
         choice.effort = effort;
     }
     let runner = request.runner.unwrap_or(choice.runner);
+    // A session that another sign-in of Claude Code started goes on only in a copy, with a new
+    // id that Vision gives (section 7.3). In a pane, Claude Code would ask the person first.
+    let claude_dir = config.claude_config_dir(paths)?;
+    let copy = runner == Runner::Claude
+        && request.resumes.as_deref().is_some_and(|resumed| {
+            super::owner::needs_copy(
+                claude_dir.as_deref(),
+                crate::paths::user_home().ok().as_deref(),
+                resumed,
+            )
+        });
     // With `[herdr] enabled`, a Claude turn of a work agent runs in a herdr pane (section 7.7).
-    // The Judge, the Curator, and a turn on Codex stay headless.
-    let in_pane =
-        config.herdr.enabled && runner == Runner::Claude && !alone && !request.ticket.is_reserved();
+    // The Judge, the Curator, a turn on Codex, and a copy stay headless.
+    let in_pane = config.herdr.enabled
+        && runner == Runner::Claude
+        && !alone
+        && !request.ticket.is_reserved()
+        && !copy;
     if runner == Runner::Codex && (request.kind != TurnKind::Reader || alone) {
         bail!(
             "the {} turn of {} cannot run on Codex: only a reader turn of a work agent runs there. Run `vision model set {} <model> --runner claude`",
@@ -438,10 +452,19 @@ pub fn prepare(ctx: &Ctx, ledger: &Ledger, request: &LaunchRequest) -> Result<La
         .map_or(program, |path| path.display().to_string());
     // The entry of `clones` of the clone of the ticket gives the session its own values.
     let clone = ticket_clone(ledger, &request.ticket)?;
-    let session = request.resumes.clone().unwrap_or_else(ids::new_session_id);
+    let session = match &request.resumes {
+        Some(resumed) if !copy => resumed.clone(),
+        _ => ids::new_session_id(),
+    };
     let now = time::now();
     let first_n = ledger.count_turns(request.ticket.as_str(), &request.step)? + 1;
     let (id, turn) = allocate(ctx, &request.ticket, &request.step, now, first_n)?;
+    if copy {
+        ctx.log(&format!(
+            "turn {id}: another sign-in of Claude Code started the session {}, so the turn continues it in the copy {session}, with no pane",
+            request.resumes.as_deref().unwrap_or_default()
+        ));
+    }
 
     let written = (|| -> Result<Plan> {
         let gitconfig = settings::write_gitconfig(paths, &config.user, &config.git)?;
@@ -495,7 +518,7 @@ pub fn prepare(ctx: &Ctx, ledger: &Ledger, request: &LaunchRequest) -> Result<La
             // `--add-dir`, such as the wiki, moves each later call out of the clone. The session
             // reads no settings file of the person (`--restricted`), so it gets the value here.
             own.push(("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR", "1".to_string()));
-            if let Some(dir) = config.claude_config_dir(paths)? {
+            if let Some(dir) = &claude_dir {
                 own.push(("CLAUDE_CONFIG_DIR", dir.display().to_string()));
             }
             if settings::sandboxed(request.kind) {
@@ -541,6 +564,13 @@ pub fn prepare(ctx: &Ctx, ledger: &Ledger, request: &LaunchRequest) -> Result<La
             config.budget.for_kind(request.kind).to_string(),
         ];
         match &request.resumes {
+            Some(resumed) if copy => args.extend([
+                "--resume".into(),
+                resumed.clone(),
+                "--fork-session".into(),
+                "--session-id".into(),
+                session.clone(),
+            ]),
             Some(resumed) => args.extend(["--resume".into(), resumed.clone()]),
             None => args.extend(["--session-id".into(), session.clone()]),
         }

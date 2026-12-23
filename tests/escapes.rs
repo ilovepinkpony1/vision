@@ -111,7 +111,7 @@ impl Setup {
                 kind: "worker",
                 session: "s-1",
                 resumes: None,
-                model: "claude-opus-5-5",
+                model: "claude-opus-5-6",
                 effort: "max",
                 started: "2026-11-15T09:00:00Z",
                 role_hash: "r",

@@ -5,10 +5,10 @@
          │                                                                                          │
    In pro│  A rule stopped DEMO-12 at the step fixed-void.                                          │
  ╭───────│                                                                                          │───────╮
- │ ▸ DEMO│  CI still fails on void after two fixes                                                  │   38m │
+ │ ▸ DEMO│  CI still fails on void after two fixes                                                  │       │
  │      │  The fix turn found no change that makes the failing spec pass, so it wrote `Fixed in:   │       │
  │       │  none` in ci-fix.md. Vision stops, so that you can look before a third try.              │       │
- │   DEMO│                                                                                          │2h 10m │
+ │   DEMO│                                                                                          │       │
  │     │  · Fix the failing spec by hand, then Retry (r)                                          │       │
  ╰───────│  · Discuss it (C)                                                                        │───────╯
          │                                                                                          │
@@ -28,5 +28,5 @@
   THIS WE│                                                                                          │
          ╰────────────────────────────────────────────────────────────────────────── U unblock all ─╯
 
- ↑↓ move   enter open or start   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
+ ↑↓ move   enter open   x remove   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
 

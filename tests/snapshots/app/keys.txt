@@ -3,12 +3,13 @@
 
    In progress 2    ╭─ Keys ─────────────────────────────────────────────────────────────╮
  ╭──────────────────│                                                                    │──────────────────╮
- │ ▸ DEMO-12     Exp│  ↑↓  j k      move through the tickets of the tab                  │    $1.03     38m │
+ │ ▸ DEMO-12     Exp│  ↑↓  j k      move through the tickets of the tab                  │                  │
  │              ●━●│  enter        open a ticket, or start one                          │                  │
  │                  │  tab          the next tab                                         │                  │
- │   DEMO-7      Sho│  1 2 3        in progress, to take, ready to merge                 │    $6.12  2h 10m │
+ │   DEMO-7      Sho│  1 2 3        in progress, to take, ready to merge                 │                  │
  │             ●━●│  n            answer what waits for you                            │                  │
- ╰──────────────────│  R            retry each ticket that stopped for the same reason   │──────────────────╯
+ ╰──────────────────│  x            remove a ticket in progress from the list            │──────────────────╯
+                    │  R            retry each ticket that stopped for the same reason   │
                     │  U            a Claude session to unblock each ticket that waits   │
                     │  m            the model of each agent                              │
                     │  s            the stats                                            │
@@ -24,9 +25,8 @@
                     │  shift drag   selects text; some terminals use Option              │
                     │                                                                    │
                     │  esc closes this list                                              │
-                    │                                                                    │
-  THIS WEEK   $23.84╰────────────────────────────────────────────────────────────────────╯u
+  THIS WEEK   $23.84│                                                                    │u
+                    ╰────────────────────────────────────────────────────────────────────╯
 
-
- ↑↓ move   enter open or start   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
+ ↑↓ move   enter open   x remove   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
 

@@ -47,6 +47,7 @@ pub mod stderr;
 pub mod tail;
 pub mod terminal;
 pub mod text;
+pub mod trust;
 pub mod unblock;
 pub mod update;
 pub mod view;

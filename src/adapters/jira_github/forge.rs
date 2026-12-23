@@ -308,6 +308,8 @@ impl GitHub {
                 what,
                 Call {
                     body: Some(&body),
+                    // A mutation writes, so only a text that starts as a query is a read.
+                    read: query.starts_with("query"),
                     ..Call::default()
                 },
             )?
@@ -820,13 +822,128 @@ impl Ignore {
     }
 }
 
+/// The review bots of the key `review_verdicts`, whose review body starts with a verdict: by the
+/// lowercase login, the lowercase words of a verdict that blocks the merge. Such a bot can block
+/// with a review that only comments, such as Magnum with "Fix 2 problems before merging.".
+#[derive(Clone, Debug, Default)]
+pub struct Verdicts(BTreeMap<String, Vec<String>>);
+
+impl Verdicts {
+    /// The table `review_verdicts`: a login, and a text or a list of texts for each one, such as
+    /// { "review-bot[bot]" = ["before merging"] }.
+    pub fn of(config: &Config) -> Res<Verdicts> {
+        let bad = || {
+            fail(
+                "`review_verdicts` in the [adapter] table must be a table from a login to the words of a verdict that blocks, such as { \"review-bot[bot]\" = [\"before merging\"] }",
+            )
+        };
+        let mut verdicts = BTreeMap::new();
+        let Some(value) = config.get("review_verdicts") else {
+            return Ok(Verdicts(verdicts));
+        };
+        let Value::Object(table) = value else {
+            return bad();
+        };
+        for (name, value) in table {
+            let items = match value {
+                Value::Array(items) => items.clone(),
+                other => vec![other.clone()],
+            };
+            let mut words = Vec::new();
+            for item in &items {
+                let Some(word) = item.as_str() else {
+                    return bad();
+                };
+                if !word.trim().is_empty() {
+                    words.push(word.trim().to_lowercase());
+                }
+            }
+            if name.trim().is_empty() || words.is_empty() {
+                return bad();
+            }
+            verdicts.insert(name.trim().to_lowercase(), words);
+        }
+        Ok(Verdicts(verdicts))
+    }
+
+    /// For a review body of a bot of the key: true when its verdict (see [`verdict_of`]) holds
+    /// one of the words of the bot, in any case. `None` for another login, and for a body with
+    /// no verdict.
+    pub fn blocks(&self, name: &str, body: &str) -> Option<bool> {
+        let words = self.0.get(&name.to_lowercase())?;
+        let verdict = verdict_of(body).to_lowercase();
+        if verdict.is_empty() {
+            return None;
+        }
+        Some(words.iter().any(|w| verdict.contains(w.as_str())))
+    }
+}
+
+/// The verdict of a review body: its first line with text. When that line starts with a bold
+/// lead that ends with a colon, such as `**Re-review 9be04f2 → 4c1d2e3:**`, the verdict is the
+/// rest of the line, or else the next line with text.
+pub fn verdict_of(body: &str) -> &str {
+    let mut after_lead = false;
+    for line in super::core::splitlines(body) {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if after_lead {
+            return line;
+        }
+        let lead = line
+            .strip_prefix("**")
+            .and_then(|rest| rest.split_once("**"))
+            .filter(|(bold, _)| bold.trim_end().ends_with(':'));
+        match lead {
+            Some((_, rest)) if !rest.trim().is_empty() => return rest.trim(),
+            Some(_) => after_lead = true,
+            None => return line,
+        }
+    }
+    ""
+}
+
+/// The reviews, sorted by id, each with the state that Vision gives it. A review that only
+/// comments, of a bot of `review_verdicts`, asks for changes when its verdict blocks. When its
+/// verdict does not block, it ends a change request of the bot, because the newer review
+/// supersedes it, and it keeps an approval. Each other review keeps the state of GitHub.
+pub fn with_verdicts(reviews: &[Value], verdicts: &Verdicts) -> Vec<Value> {
+    let mut sorted = reviews.to_vec();
+    sorted.sort_by_key(|r| int(r, "id").unwrap_or(0));
+    let mut last: BTreeMap<String, String> = BTreeMap::new();
+    for review in &mut sorted {
+        let name = user_of(review).to_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        if text(review, "state") == "COMMENTED" {
+            let asks = last.get(&name).map(String::as_str) == Some("CHANGES_REQUESTED");
+            match verdicts.blocks(&name, &body_of(review)) {
+                Some(true) => review["state"] = json!("CHANGES_REQUESTED"),
+                Some(false) if asks => review["state"] = json!("DISMISSED"),
+                _ => {}
+            }
+        }
+        let state = text(review, "state");
+        if REVIEW_STATES.contains(&state) {
+            last.insert(name, state.to_string());
+        }
+    }
+    sorted
+}
+
 /// Each comment of a pull request that waits for an answer, as one row with its kind:
 ///
 /// - `inline`: a thread of review comments whose last comment is not from `own`. Its id is the
 ///   id of the first comment, and a reply goes into the thread.
 /// - `review`: a review with a body of a login that is not in `own`, that asks for changes
 ///   (while that is the last state of its author) or that comments. A review with no body has
-///   nothing to answer: its inline comments are rows of their own.
+///   nothing to answer: its inline comments are rows of their own. A bot of `verdicts` has at
+///   most one such row: its newest review with a body, when its verdict blocks. The newer review
+///   supersedes the older ones. For these review bodies `verdicts` wins over the kind `review`
+///   of `ignore`.
 /// - `conversation`: a conversation comment of a login that is not in `own`.
 ///
 /// A review or a conversation comment waits until a conversation comment of `own` answers it:
@@ -837,12 +954,15 @@ impl Ignore {
 /// Each row has a `mark` ([`comment_mark`]): its kind, its id, and the id of the last comment of
 /// its thread. Vision keeps the marks of the rows that a finished round of comments read, and
 /// gives them back to `observe` in `seen`.
+///
+/// The states of `reviews` are the states of [`with_verdicts`].
 pub fn waiting_rows(
     reviews: &[Value],
     review_comments: &[Value],
     issue_comments: &[Value],
     own: &[String],
     ignore: &Ignore,
+    verdicts: &Verdicts,
 ) -> Vec<Value> {
     let mut rows = Vec::new();
     let review_comments: Vec<Value> = review_comments
@@ -901,6 +1021,12 @@ pub fn waiting_rows(
     let (last, _shown) = last_states(reviews);
     let mut sorted: Vec<&Value> = reviews.iter().collect();
     sorted.sort_by_key(|r| int(r, "id").unwrap_or(0));
+    // The newest review with a body of each login, for the bots of `verdicts`.
+    let newest: BTreeMap<String, i64> = sorted
+        .iter()
+        .filter(|r| !body_of(r).trim().is_empty())
+        .filter_map(|r| Some((user_of(r).to_lowercase(), int(r, "id")?)))
+        .collect();
     for review in sorted {
         let name = user_of(review);
         let state = text(review, "state");
@@ -908,10 +1034,21 @@ pub fn waiting_rows(
         let Some(id) = int(review, "id") else {
             continue;
         };
-        if name.is_empty() || own.contains(&name.to_lowercase()) || ignore.skips(&name, "review") {
+        if name.is_empty() || own.contains(&name.to_lowercase()) {
             continue;
         }
         if body.trim().is_empty() {
+            continue;
+        }
+        let skipped = match verdicts.blocks(&name, &body) {
+            Some(blocks) => {
+                ignore.skips_every(&name)
+                    || !blocks
+                    || newest.get(&name.to_lowercase()) != Some(&id)
+            }
+            None => ignore.skips(&name, "review"),
+        };
+        if skipped {
             continue;
         }
         if state == "CHANGES_REQUESTED" {
@@ -1205,6 +1342,10 @@ impl ChangeRequests {
 /// and `rereview_by` names each such app. After the app reviewed the head, its comments wait
 /// until a round answers them, and an approval newer than its change request lets the ticket go
 /// on.
+///
+/// A bot of `review_verdicts` can block with a review that only comments: such a review asks
+/// for changes when its verdict blocks, as a change request of the bot (see [`with_verdicts`]),
+/// and only its newest verdict waits as a comment.
 pub fn pr_facts(
     gh: &GitHub,
     pr: &Value,
@@ -1216,7 +1357,8 @@ pub fn pr_facts(
     };
     let own = config.logins("own_logins")?;
     let ignore = Ignore::new(&config.logins("ignore_logins")?)?;
-    let reviews = gh.reviews(number)?;
+    let verdicts = Verdicts::of(config)?;
+    let reviews = with_verdicts(&gh.reviews(number)?, &verdicts);
     // Each comment that waits, of each kind: the same rows as the job comments gives.
     let rows: Vec<Value> = waiting_rows(
         &reviews,
@@ -1224,6 +1366,7 @@ pub fn pr_facts(
         &gh.issue_comments(number)?,
         &own,
         &ignore,
+        &verdicts,
     )
     .into_iter()
     .filter(|row| !row["mark"].as_str().is_some_and(|m| seen.contains(m)))

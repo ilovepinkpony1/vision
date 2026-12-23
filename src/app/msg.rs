@@ -127,6 +127,11 @@ pub enum Msg {
         key: String,
         result: ChildResult,
     },
+    /// The page of the questions of a ticket opened in the browser, or why it did not.
+    PageOpened {
+        key: String,
+        result: Result<(), String>,
+    },
     /// `vision unblock --herdr` ended.
     Unblocked(ChildResult),
     /// The review of a proposal of the Curator ended, and the app has the terminal again.
@@ -197,6 +202,9 @@ pub enum Effect {
     /// about the ticket opens in a new tab of Herdr.app. It changes no state, so it never waits
     /// for a pass.
     Discuss(String),
+    /// Write the page of the questions of a ticket, and open it in the browser of the system. It
+    /// changes no state of the ticket.
+    OpenPage(String),
     /// Run `vision unblock --herdr` in a thread of its own: the own session of the person about
     /// each ticket that waits opens in a new tab of Herdr.app. It changes no state, so it never
     /// waits for a pass.
@@ -262,6 +270,8 @@ pub enum Action {
     On,
     /// `vision stop KEY`.
     Stop { key: String },
+    /// `vision remove KEY`: a stop that also takes the ticket off the list.
+    Remove { key: String },
     /// `vision retry KEY`.
     Retry { key: String },
     /// `vision retry KEY --step STEP`: continue a paused ticket at a step.
@@ -305,6 +315,12 @@ pub enum Action {
     ModelReset { agent: String },
     /// `vision needs --read ID`: marks a notice as read.
     ReadNotice { id: String },
+    /// `vision answers --ok ID`: the person keeps an answer that Vision gave alone.
+    KeepAnswer { id: String },
+    /// `vision answers --always ID`: the person keeps the answer and makes its rule.
+    AlwaysAnswer { id: String },
+    /// `vision correct ID TEXT`: the person takes a different choice.
+    ChangeAnswer { id: String, text: String },
     /// `vision open KEY --herdr`: shows the pane of the running turn in Herdr.app.
     OpenInHerdr { key: String },
     /// `vision task approve ID --open`: approves a Vision task, and opens the session of its
@@ -344,6 +360,7 @@ impl Action {
             Action::Off => vec!["off".into()],
             Action::On => vec!["on".into()],
             Action::Stop { key } => vec!["stop".into(), key.clone()],
+            Action::Remove { key } => vec!["remove".into(), key.clone()],
             Action::Retry { key } => vec!["retry".into(), key.clone()],
             Action::RetryAt { key, step } => {
                 vec!["retry".into(), key.clone(), "--step".into(), step.clone()]
@@ -402,6 +419,11 @@ impl Action {
             ],
             Action::ModelReset { agent } => vec!["model".into(), "reset".into(), agent.clone()],
             Action::ReadNotice { id } => vec!["needs".into(), "--read".into(), id.clone()],
+            Action::KeepAnswer { id } => vec!["answers".into(), "--ok".into(), id.clone()],
+            Action::AlwaysAnswer { id } => vec!["answers".into(), "--always".into(), id.clone()],
+            Action::ChangeAnswer { id, text } => {
+                vec!["correct".into(), id.clone(), "--".into(), text.clone()]
+            }
             Action::TaskApprove { id } => {
                 vec!["task".into(), "approve".into(), id.clone(), "--open".into()]
             }
@@ -431,6 +453,7 @@ impl Action {
             Action::Off => "The kill switch".into(),
             Action::On => "The switch on".into(),
             Action::Stop { key } => format!("The stop of {key}"),
+            Action::Remove { key } => format!("The removal of {key}"),
             Action::Retry { key } => format!("The retry of {key}"),
             Action::Tell { key, .. } => format!("The message to {key}"),
             Action::Answer { id, .. } => format!("The answer to {id}"),
@@ -441,6 +464,9 @@ impl Action {
             Action::ModelSet { agent, .. } => format!("The pin of the model of {agent}"),
             Action::ModelReset { agent } => format!("The reset of the model of {agent}"),
             Action::ReadNotice { id } => format!("The read of the notice {id}"),
+            Action::KeepAnswer { id } => format!("The keep of the answer to {id}"),
+            Action::AlwaysAnswer { id } => format!("The rule of the answer to {id}"),
+            Action::ChangeAnswer { id, .. } => format!("The change of the answer to {id}"),
             Action::OpenInHerdr { key } => format!("The open of {key} in Herdr"),
             Action::TaskApprove { id } => format!("The approval of the Vision task {id}"),
             Action::TaskReject { id, .. } => format!("The reject of the Vision task {id}"),

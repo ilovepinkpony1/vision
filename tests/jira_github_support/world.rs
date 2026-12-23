@@ -1042,18 +1042,7 @@ impl World {
                     json!({"message": format!("No ref found for: {reference}")}),
                 );
             };
-            self.next_run += 1;
-            let mut run = Run {
-                data: json!({"id": self.next_run, "head_sha": sha, "head_branch": reference,
-                             "event": "workflow_dispatch", "created_at": now(), "run_attempt": 0})
-                .as_object()
-                .unwrap()
-                .clone(),
-                reads: 0,
-                jobs: Vec::new(),
-            };
-            self.attempt(&mut run);
-            self.runs.push(run);
+            self.start_run(&sha, &reference, "workflow_dispatch");
             return Reply::empty(204);
         }
         if let Some(rest) = path.strip_prefix("/actions/runs/") {
@@ -1129,6 +1118,29 @@ impl World {
             );
         }
         Reply::json(404, json!({"message": "Not Found"}))
+    }
+
+    /// A new run of the workflow at a commit of a branch, with its first attempt.
+    fn start_run(&mut self, sha: &str, branch: &str, event: &str) -> &mut Run {
+        self.next_run += 1;
+        let mut run = Run {
+            data: json!({"id": self.next_run, "head_sha": sha, "head_branch": branch,
+                         "event": event, "created_at": now(), "run_attempt": 0})
+            .as_object()
+            .unwrap()
+            .clone(),
+            reads: 0,
+            jobs: Vec::new(),
+        };
+        self.attempt(&mut run);
+        self.runs.push(run);
+        self.runs.last_mut().unwrap()
+    }
+
+    /// The run that a push to `branch` starts at its tip. It is over at its first read.
+    pub fn push_run(&mut self, branch: &str) {
+        let sha = self.branch_head(branch).expect("the branch of the run");
+        self.start_run(&sha, branch, "push").reads = 2;
     }
 
     /// One attempt of a run: it runs ci.sh of the commit and ends at once.

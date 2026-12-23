@@ -5,10 +5,10 @@
 
    I╭─ DEMO-12 · builder asks at the step build · your 3 answers ──────────────────────────────╮
  ╭──│                                                                                          │──╮
- │ ▸│  1 · open   2 · open   3 ◇ proposed    review                                            │m │
+ │ ▸│  1 · open   2 · open   3 ◇ proposed    review                                            │  │
  │  │                                                                                          │  │
  │  │  These answers go to builder when you send them. Nothing went to Vision yet.             │  │
- │  │                                                                                          │m │
+ │  │                                                                                          │  │
  │  │▸ 1  Must the export keep the order of the columns?                                       │  │
  ╰──│     no draft yet · press 1 to answer it                                                  │──╯
     │  2  Must the file have a header row?                                                     │
@@ -18,11 +18,11 @@
     │                                                                                          │
     │  3 questions have no draft yet: 1, 2, 3. The send needs a draft for each question.       │
     │  s send the 3 answers    enter open the question    ↑↓ choose    ←→ the pages            │
-    │  C discuss with Claude    esc later                                                      │
+    │  B in the browser    C discuss with Claude    esc later                                  │
     │                                                                                          │
     ╰────────────────────────────────────────────────────────────────────────── U unblock all ─╯
   THIS WEEK   $23.84 spent    2 tickets finished    11 of 14 questions answered without you
 
 
- ↑↓ move   enter open or start   tab tabs   n needs   m models   s stats   p pause   q quit
+ ↑↓ move   enter open   x remove   tab tabs   n needs   m models   s stats   p pause   q quit
 

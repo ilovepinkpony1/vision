@@ -101,6 +101,8 @@ pub enum KindFacts {
         /// A run of the job waits or runs in the background: what it does, for the person.
         running: Option<String>,
         detail: String,
+        /// The move by `fail` of the step when the job did not pass. `None`: a flag.
+        fail: Option<Branch>,
         after: Vec<(String, OpFact)>,
     },
     Human {
@@ -170,6 +172,8 @@ pub struct Facts {
     pub extra_rounds: u32,
     /// The entry number of the visit.
     pub n: u32,
+    /// The entry at which the count of the cap of the step started again, or `None`.
+    pub cap_start: Option<u32>,
     /// The person let the ticket go on above the cap.
     pub skip_cap: bool,
     /// What is open, for the message of a cap: such as the open findings of `review.md`.
@@ -264,9 +268,19 @@ pub fn is_late(reason: &str) -> bool {
     reason.contains(LATE_SENTENCE)
 }
 
-/// True when the visit is one entry above the cap of its step.
+/// True when the visit is one entry above the cap of its step. `n` is the count of the cap
+/// (see [`cap_count`]).
 pub fn cap_exceeded(n: u32, cap: Option<u32>, skip: bool) -> bool {
     !skip && cap.is_some_and(|cap| n > cap)
+}
+
+/// The entries that the cap of a step counts at its entry `n`: the entries from `start`, the
+/// entry at which the count started again (`cap_restart` of the step), or each entry.
+pub fn cap_count(n: u32, start: Option<u32>) -> u32 {
+    match start {
+        Some(start) if (1..=n).contains(&start) => n - start + 1,
+        _ => n,
+    }
 }
 
 /// The next thing that one ticket needs, from the facts of its step.
@@ -305,9 +319,16 @@ pub fn decide(facts: &Facts) -> Next {
         } => match last {
             None => {
                 let cap = facts.cap.as_ref().map(|(_, v)| *v);
-                if cap_exceeded(facts.n, cap, facts.skip_cap) {
+                if cap_exceeded(cap_count(facts.n, facts.cap_start), cap, facts.skip_cap) {
                     let (name, value) = facts.cap.clone().unwrap_or_default();
-                    return flag(cap_text(&facts.step, &name, value, facts.n, &facts.open));
+                    return flag(cap_text(
+                        &facts.step,
+                        &name,
+                        value,
+                        facts.n,
+                        facts.cap_start,
+                        &facts.open,
+                    ));
                 }
                 if let Some(refused) = refusal_flag(&facts.refusal) {
                     return refused;
@@ -332,15 +353,20 @@ pub fn decide(facts: &Facts) -> Next {
             passed,
             running,
             detail,
+            fail,
             after,
-        } => match passed {
-            None if running.is_some() => Next::Nothing(running.clone().unwrap_or_default()),
-            None => Next::RunJob,
-            Some(false) => flag(format!(
+        } => match (passed, fail) {
+            (None, _) if running.is_some() => Next::Nothing(running.clone().unwrap_or_default()),
+            (None, _) => Next::RunJob,
+            (Some(false), Some(branch)) => Next::Move {
+                to: branch.to.clone(),
+                how: branch.how.clone(),
+            },
+            (Some(false), None) => flag(format!(
                 "the job of the step {} did not pass: {detail}",
                 facts.step
             )),
-            Some(true) => after_next(facts, List::After, after),
+            (Some(true), _) => after_next(facts, List::After, after),
         },
         KindFacts::Human { action, done } => {
             if *done {
@@ -436,9 +462,16 @@ pub fn decide(facts: &Facts) -> Next {
             // The cap counts the entries into the step: an entry above it runs no verb. The
             // entry number does not change in a visit, so the test holds at each tick.
             let cap = facts.cap.as_ref().map(|(_, v)| *v);
-            if cap_exceeded(facts.n, cap, facts.skip_cap) {
+            if cap_exceeded(cap_count(facts.n, facts.cap_start), cap, facts.skip_cap) {
                 let (name, value) = facts.cap.clone().unwrap_or_default();
-                return flag(cap_text(&facts.step, &name, value, facts.n, &facts.open));
+                return flag(cap_text(
+                    &facts.step,
+                    &name,
+                    value,
+                    facts.n,
+                    facts.cap_start,
+                    &facts.open,
+                ));
             }
             after_next(facts, List::Run, run)
         }
@@ -632,6 +665,20 @@ pub fn resume_message(fact: &str, found: &str) -> String {
     )
 }
 
+/// The message of the first turn after the job of a job step with `fail` did not pass: the step,
+/// the job, the reason, and the documents of the job.
+pub fn repair_message(step: &str, job: &str, why: &str, documents: &[String]) -> String {
+    let read = if documents.is_empty() {
+        String::new()
+    } else {
+        let shown: Vec<String> = documents.iter().map(|d| format!(".vision/{d}")).collect();
+        format!(" Read its documents: {}.", shown.join(", "))
+    };
+    format!(
+        "Vision did the work of this step with no turn, and it is in the clone already: do not start it again. Then the job {job} of the step {step} did not pass on it: {why}.{read} Fix the cause and commit the fix. Then end the turn with the kind result, with each document of the step."
+    )
+}
+
 /// The message of the resume after an entry of `after` failed on a merge for the agent, such
 /// as a push that the remote refused because of a push by hand.
 pub fn merge_message(merge: &Merge) -> String {
@@ -733,8 +780,24 @@ pub(crate) fn ops_next(list: List, entries: &[(String, OpFact)]) -> Option<Next>
     None
 }
 
-pub(crate) fn cap_text(step: &str, name: &str, value: u32, n: u32, open: &[String]) -> String {
-    let mut text = format!("the step {step} reached its cap {name} = {value}: this is entry {n}");
+/// The reason of the flag of a cap at the entry `n`. When the count of the cap started again
+/// at an entry after the first, the reason gives the count first, then that entry and `n`. The
+/// first number after `this is entry` is always the count that the cap tests.
+pub(crate) fn cap_text(
+    step: &str,
+    name: &str,
+    value: u32,
+    n: u32,
+    start: Option<u32>,
+    open: &[String],
+) -> String {
+    let mut text = match start.filter(|s| (2..=n).contains(s)) {
+        Some(start) => format!(
+            "the step {step} reached its cap {name} = {value}: this is entry {} since the count started again at entry {start}, and entry {n} in all",
+            cap_count(n, Some(start))
+        ),
+        None => format!("the step {step} reached its cap {name} = {value}: this is entry {n}"),
+    };
     if open.is_empty() {
         text.push_str(". Nothing open is listed");
     } else {
@@ -1002,6 +1065,7 @@ mod tests {
             rounds: crate::adapter::DEFAULT_ROUNDS,
             extra_rounds: 0,
             n: 1,
+            cap_start: None,
             skip_cap: false,
             open: Vec::new(),
             codex_fallback: None,
@@ -1430,6 +1494,34 @@ kind = "end"
         ));
         facts.skip_cap = true;
         assert!(matches!(decide(&facts), Next::Start { .. }));
+    }
+
+    #[test]
+    fn the_cap_counts_the_entries_from_the_entry_at_which_its_count_started_again() {
+        assert_eq!(cap_count(4, None), 4);
+        assert_eq!(cap_count(4, Some(3)), 2);
+        assert_eq!(cap_count(4, Some(4)), 1);
+        // A start that no entry of the visit reached counts each entry.
+        assert_eq!(cap_count(4, Some(5)), 4);
+        assert_eq!(cap_count(4, Some(0)), 4);
+
+        // A QA fix sent the ticket back at entry 3: entry 5 is the third of the new count.
+        let mut facts = turn_facts(None, Vec::new());
+        facts.cap = Some(("review_rounds".into(), 3));
+        facts.cap_start = Some(3);
+        facts.n = 5;
+        assert!(matches!(decide(&facts), Next::Start { .. }));
+        facts.n = 6;
+        assert!(is_flag(
+            &decide(&facts),
+            NEEDS_YOU,
+            "reached its cap review_rounds = 3: this is entry 4 since the count started again at entry 3, and entry 6 in all. Nothing open is listed"
+        ));
+        // The text names a start only when it differs from the first entry.
+        assert_eq!(
+            cap_text("review-lanes", "review_rounds", 3, 4, Some(1), &[]),
+            "the step review-lanes reached its cap review_rounds = 3: this is entry 4. Nothing open is listed"
+        );
     }
 
     #[test]
@@ -2023,6 +2115,7 @@ kind = "end"
             passed: None,
             running: None,
             detail: String::new(),
+            fail: None,
             after: vec![],
         };
         assert_eq!(decide(&facts), Next::RunJob);
@@ -2031,6 +2124,7 @@ kind = "end"
             passed: None,
             running: Some("the job proof runs".into()),
             detail: String::new(),
+            fail: None,
             after: vec![],
         };
         assert_eq!(decide(&facts), Next::Nothing("the job proof runs".into()));
@@ -2038,13 +2132,41 @@ kind = "end"
             passed: Some(false),
             running: None,
             detail: "two tests fail".into(),
+            fail: None,
             after: vec![],
         };
         assert!(is_flag(&decide(&facts), NEEDS_YOU, "two tests fail"));
+        // With `fail`, the failed job sends the ticket to the turn that repairs the work.
+        facts.kind = KindFacts::Job {
+            passed: Some(false),
+            running: None,
+            detail: "two tests fail".into(),
+            fail: Some(Branch {
+                to: "merge".into(),
+                how: "fail job:lint".into(),
+                detail: None,
+            }),
+            after: vec![],
+        };
+        assert_eq!(
+            decide(&facts),
+            Next::Move {
+                to: "merge".into(),
+                how: "fail job:lint".into()
+            }
+        );
+        let message = repair_message("push", "lint", "two tests fail", &["lint.txt".to_string()]);
+        for part in [
+            "do not start it again",
+            "the job lint of the step push did not pass on it: two tests fail. Read its documents: .vision/lint.txt. Fix the cause",
+        ] {
+            assert!(message.contains(part), "{message}");
+        }
         facts.kind = KindFacts::Job {
             passed: Some(true),
             running: None,
             detail: String::new(),
+            fail: None,
             after: vec![],
         };
         assert!(matches!(decide(&facts), Next::Move { .. }));

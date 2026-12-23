@@ -5,10 +5,10 @@
 
    In pro╭─ DEMO-12 · builder asks at the step build · your 1 answer ───────────────────────────────╮
  ╭───────│                                                                                          │───────╮
- │ ▸ DEMO│  1 ✓ draft    review                                                                     │   38m │
+ │ ▸ DEMO│  1 ✓ draft    review                                                                     │       │
  │      │                                                                                          │       │
  │       │  This answer goes to builder when you send it. Nothing went to Vision yet.               │       │
- │   DEMO│                                                                                          │2h 10m │
+ │   DEMO│                                                                                          │       │
  │     │▸ 1  Must the export keep the order of the columns?                                       │       │
  ╰───────│     a  Keep the order                                                                    │───────╯
          │     refused: Q-0002 already has an answer                                                │
@@ -22,11 +22,11 @@
          │                                                                                          │
          │  The question has a draft. s sends it.                                                   │
          │  s send the answer    enter open the question    ↑↓ choose    ←→ the pages               │
-         │  C discuss with Claude    esc later                                                      │
+         │  B in the browser    C discuss with Claude    esc later                                  │
          │                                                                                          │
          ╰────────────────────────────────────────────────────────────────────────── U unblock all ─╯
   THIS WEEK   $23.84 spent    2 tickets finished    11 of 14 questions answered without you
 
 
- ↑↓ move   enter open or start   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
+ ↑↓ move   enter open   x remove   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
 

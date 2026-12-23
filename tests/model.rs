@@ -75,7 +75,7 @@ fn model_shows_each_agent_with_its_default_and_reason() {
     let builder: Vec<&str> = lines[at].split_whitespace().take(4).collect();
     assert_eq!(
         builder,
-        ["builder", "claude-opus-5-5", "xhigh", "default"],
+        ["builder", "claude-opus-5-6", "xhigh", "default"],
         "{}",
         run.stdout
     );
@@ -113,7 +113,7 @@ fn set_and_reset_pin_a_model_and_record_each_change() {
     run.expect_code(0);
     assert!(
         run.stdout
-            .contains("judge now uses claude-opus-5-5 with the effort xhigh"),
+            .contains("judge now uses claude-opus-5-6 with the effort xhigh"),
         "{run:?}"
     );
     let text = std::fs::read_to_string(home.vision.join("config.toml")).unwrap();
@@ -124,7 +124,7 @@ fn set_and_reset_pin_a_model_and_record_each_change() {
     );
     let config = vision::config::Config::parse(&text).unwrap();
     let pin = &config.agents["judge"];
-    assert_eq!(pin.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(pin.model.as_deref(), Some("claude-opus-5-6"));
     assert_eq!(pin.effort, Some(vision::config::Effort::Xhigh));
     let pinned_at = pin.pinned_at.clone().unwrap();
     let judge = row(&rows(&home), "judge").clone();
@@ -134,7 +134,7 @@ fn set_and_reset_pin_a_model_and_record_each_change() {
     home.run(&["model", "set", "judge", "sonnet"])
         .expect_code(0);
     let judge = row(&rows(&home), "judge").clone();
-    assert_eq!(judge["model"], "claude-sonnet-5-5");
+    assert_eq!(judge["model"], "claude-sonnet-5-6");
     assert_eq!(
         judge["effort"], "xhigh",
         "a pinned effort stays without --effort"
@@ -186,7 +186,7 @@ fn set_and_reset_pin_a_model_and_record_each_change() {
     let expected = [
         [
             "judge",
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             "xhigh",
             "claude-fable-5-2",
             "high",
@@ -194,9 +194,9 @@ fn set_and_reset_pin_a_model_and_record_each_change() {
         ],
         [
             "judge",
-            "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
             "xhigh",
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             "xhigh",
             "set",
         ],
@@ -204,7 +204,7 @@ fn set_and_reset_pin_a_model_and_record_each_change() {
             "judge",
             "claude-fable-5-2",
             "high",
-            "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
             "xhigh",
             "reset",
         ],
@@ -250,27 +250,27 @@ fn recommend_applies_the_rule_of_section_10() {
         }
     };
     insert("a", "scout", "claude-fable-5-2", 12, 11, 1.0);
-    insert("b", "scout", "claude-opus-5-5", 9, 9, 0.5);
+    insert("b", "scout", "claude-opus-5-6", 9, 9, 0.5);
     let run = home.run(&["model", "recommend", "scout"]);
     run.expect_code(0);
     assert!(
         run.stdout
-            .contains("fewer than 10 turns: claude-opus-5-5 (9)"),
+            .contains("fewer than 10 turns: claude-opus-5-6 (9)"),
         "{run:?}"
     );
     assert!(run.stdout.contains("so the default stays"), "{run:?}");
 
-    insert("c", "scout", "claude-opus-5-5", 1, 0, 0.5);
+    insert("c", "scout", "claude-opus-5-6", 1, 0, 0.5);
     let run = home.run(&["model", "recommend", "scout", "--json"]);
     run.expect_code(0);
     let advice: Vec<Value> = serde_json::from_str(&run.stdout).unwrap();
     assert_eq!(advice.len(), 1);
-    assert_eq!(advice[0]["recommended"], "claude-opus-5-5", "{advice:?}");
+    assert_eq!(advice[0]["recommended"], "claude-opus-5-6", "{advice:?}");
     let opus = advice[0]["models"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|m| m["model"] == "claude-opus-5-5")
+        .find(|m| m["model"] == "claude-opus-5-6")
         .unwrap();
     assert_eq!(opus["turns"], 10);
     assert_eq!(opus["first_try"], 90.0);
@@ -280,11 +280,11 @@ fn recommend_applies_the_rule_of_section_10() {
     assert!(text.stdout.contains("FIRST TRY"), "{text:?}");
     assert!(
         text.stdout
-            .contains("vision model set scout claude-opus-5-5"),
+            .contains("vision model set scout claude-opus-5-6"),
         "{text:?}"
     );
     let scout = row(&rows(&home), "scout").clone();
-    assert_eq!(scout["recommended_model"], "claude-opus-5-5");
+    assert_eq!(scout["recommended_model"], "claude-opus-5-6");
 
     // The Judge counts the corrections and the changed proposals of the person.
     insert("j", "judge", "claude-fable-5-2", 10, 10, 0.2);

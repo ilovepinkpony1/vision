@@ -378,6 +378,22 @@ impl Ledger {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The time and the detail of each correction that no turn that changes the work got, oldest
+    /// first: the events `correct` with `rework` after the last move for a correction.
+    pub fn pending_corrections(&self, ticket: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT coalesce(at, ''), detail FROM events
+             WHERE ticket = ?1 AND kind = 'correct' AND json_valid(detail)
+               AND json_extract(detail, '$.rework') = 1
+               AND id > coalesce((SELECT max(id) FROM events
+                   WHERE ticket = ?1 AND kind = 'move' AND json_valid(detail)
+                     AND json_extract(detail, '$.corrected') IS NOT NULL), 0)
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map([ticket], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The number of events of a ticket and the id of the newest one, or 0.
     pub fn event_count_of_ticket(&self, ticket: &str) -> Result<(i64, i64)> {
         Ok(self.conn().query_row(

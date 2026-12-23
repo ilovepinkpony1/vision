@@ -106,6 +106,8 @@ pub enum Card {
     },
     /// `x` of the live view: what a stop does, and the stop.
     Stop(StopCard),
+    /// `x` of Home: what a removal from the list does, and the removal.
+    Remove(StopCard),
     /// `r` of the live view: what a retry does, and the retry.
     Retry(RetryCard),
     /// `o` of the live view: what an open of the session does.
@@ -167,6 +169,9 @@ pub struct RetryCard {
     /// The step is a check step: the document that it reads. The retry reads it again, and no
     /// turn starts.
     pub check: Option<String>,
+    /// The step where the retry moves the ticket, when it is not `step`
+    /// ([`crate::pipeline::facts::StateFacts::retry_to`]).
+    pub retry_to: Option<String>,
     /// Why a rule stopped the ticket.
     pub reason: Option<String>,
     /// The text of the Explainer for that reason, while it holds for it.
@@ -469,6 +474,7 @@ fn rule_flag(held: &Held) -> Option<FlagItem> {
         held: held.facts.held,
         act: held.facts.act,
         check: held.facts.check.clone(),
+        retry_to: held.facts.retry_to.clone(),
         writes_only: held.facts.writes_only(),
         explained: held.facts.explained.clone(),
         ..FlagItem::default()
@@ -942,7 +948,7 @@ impl App {
             Some(Card::Start(card)) => card.info.is_none() || card.run.job().is_some(),
             Some(Card::Continue(card)) => card.view.is_none(),
             Some(Card::Kill(card)) => card.run.job().is_some(),
-            Some(Card::Stop(card)) => card.run.job().is_some(),
+            Some(Card::Stop(card) | Card::Remove(card)) => card.run.job().is_some(),
             Some(Card::Retry(card)) => card.run.job().is_some(),
             Some(Card::Task(card)) => card.run.job().is_some(),
             Some(Card::Need(card)) => card.items.is_none(),

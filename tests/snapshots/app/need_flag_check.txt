@@ -5,10 +5,10 @@
          ╭─ DEMO-12 · a rule stopped the ticket ────────────────────────────────────────────────────╮
    In pro│                                                                                          │
  ╭───────│  A rule stopped DEMO-12 at the step fixed-void.                                          │───────╮
- │ ▸ DEMO│                                                                                          │   38m │
+ │ ▸ DEMO│                                                                                          │       │
  │      │  The step fixed-void found the stop line `Fixed in: none` in ci-fix.md, so you decide    │       │
  │       │  how the ticket goes on.                                                                 │       │
- │   DEMO│  Read ci-fix.md in the folder of the ticket. Then change the line and press r, move the  │2h 10m │
+ │   DEMO│  Read ci-fix.md in the folder of the ticket. Then change the line and press r, move the  │       │
  │     │  ticket with `vision retry DEMO-12 --step STEP`, or stop it with `vision stop DEMO-12`.  │       │
  ╰───────│                                                                                          │───────╯
          │  Details: the step fixed-void found the stop line `Fixed in: none` in ci-fix.md, so the  │
@@ -28,5 +28,5 @@
   THIS WE╰────────────────────────────────────────────────────────────────────────── U unblock all ─╯
 
 
- ↑↓ move   enter open or start   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
+ ↑↓ move   enter open   x remove   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
 

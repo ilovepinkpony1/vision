@@ -48,6 +48,8 @@ pub(crate) struct JudgeInput {
     pub asking: Value,
     /// The documents that exist: the key in the facts and the file.
     pub documents: Vec<(&'static str, PathBuf)>,
+    /// The past choices of the person as JSON lines ([`past_answers`]), or empty.
+    pub past: String,
     /// The memory folder that the session reads.
     pub memory: PathBuf,
     /// The wiki of the agents (section 17) that the session reads, or `None` for a replay: the
@@ -63,6 +65,48 @@ pub(crate) fn card_for_judge(row: &QuestionRow) -> Value {
     };
     card.insert("id".into(), json!(row.id));
     Value::Object(card)
+}
+
+/// The file with the past choices of the person, in the folder of the Judge turn.
+const PAST: &str = "past-answers.jsonl";
+/// The most past choices that the Judge gets, newest first.
+const PAST_MAX: u32 = 400;
+
+/// The past choices of the person as JSON lines, newest first: the question, the example, the
+/// choices with what each one means, the answer, its reason, its decision file, and its day.
+/// The cards of `hidden` are left out, for a replay.
+pub(crate) fn past_answers(ledger: &Ledger, hidden: &[String]) -> Result<String> {
+    let mut out = String::new();
+    for row in ledger.questions_answered_by_person(PAST_MAX)? {
+        if hidden.contains(&row.id) {
+            continue;
+        }
+        let Some(answer) = row
+            .answer
+            .as_deref()
+            .and_then(|a| serde_json::from_str::<Answer>(a).ok())
+        else {
+            continue;
+        };
+        let card = serde_json::from_str::<Card>(&row.card).unwrap_or_default();
+        let line = json!({
+            "decision": row.decision,
+            "day": row.answered.as_deref().and_then(|t| t.get(..10)),
+            "ticket": row.ticket,
+            "area": card.area,
+            "question": card.text.trim(),
+            "example": card.example.trim(),
+            "options": card.options,
+            "recommended": card.recommended_index(),
+            "choice": answer.choice,
+            "answer": answer.text.trim(),
+            "why": answer.why.trim(),
+            "when": answer.when.trim(),
+        });
+        out.push_str(&line.to_string());
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 /// The documents of the ticket folder that exist.
@@ -90,6 +134,18 @@ pub(crate) fn request(config: &Config, input: &JudgeInput) -> Result<LaunchReque
         from: cards_file,
         to: "turns/{turn}/cards.json".into(),
     }];
+    // The past choices of the person: also the ones with no reason, which the memory files show
+    // with less of their question.
+    let mut past = Value::Null;
+    if !input.past.is_empty() {
+        let past_file = input.staging.join(PAST);
+        atomic_write(&past_file, input.past.as_bytes())?;
+        view.push(ViewFile {
+            from: past_file,
+            to: format!("turns/{{turn}}/{PAST}"),
+        });
+        past = json!(format!(".vision/turns/{{turn}}/{PAST}"));
+    }
     let mut documents = Map::new();
     for (name, file) in DOCUMENTS {
         documents.insert(name.into(), Value::Null);
@@ -112,6 +168,7 @@ pub(crate) fn request(config: &Config, input: &JudgeInput) -> Result<LaunchReque
         "asking": input.asking,
         "cards": ".vision/turns/{turn}/cards.json",
         "documents": documents,
+        "past_answers": past,
         "memory": input.memory.display().to_string(),
         "wiki": input.wiki.as_ref().map(|dir| dir.display().to_string()),
         "always_ask": config.judge.always_ask,
@@ -241,6 +298,7 @@ fn start(
             }),
         },
         documents: ticket_documents(ctx, &key),
+        past: past_answers(ledger, &[])?,
         memory: memory_dir.to_path_buf(),
         wiki: Some(crate::wiki::turn_dir(&ctx.paths)?),
     };
@@ -413,8 +471,17 @@ fn apply_result(
         let card = serde_json::from_str::<Card>(&row.card).unwrap_or_default();
         let entry = entries.get(&row.id);
         let ruling = rules::rule(&card, entry, &config.judge, &active);
+        let recommended = ruling.outcome == Outcome::Answer && ruling.taken.is_some();
+        // The rule that the Judge offers belongs to a repeated choice of the person. A card that
+        // goes to the person because of its topic, and a recommendation, get no such offer.
+        let judged = entry.cloned().map(|mut e| {
+            if ruling.outcome == Outcome::Ask || recommended {
+                e.always = None;
+            }
+            e
+        });
         let view = serde_json::to_string(&JudgeView {
-            judge: entry.cloned(),
+            judge: judged,
             rule: ruling.reason.clone(),
         })?;
         let sources = entry
@@ -423,15 +490,15 @@ fn apply_result(
         let (state, answer) = match ruling.outcome {
             Outcome::Answer => {
                 let entry = entry.context("an answer always has an entry")?;
-                let reply = entry
-                    .reply(&card)
+                let reply = ruling
+                    .reply(Some(entry), &card)
                     .context("rule 4 makes each answer name a choice or a text")?;
                 let mut answer = Answer::new(&reply, &card, JUDGE);
                 answer.why = entry.reason.trim().to_string();
                 (STATE_RECORDING, Some(serde_json::to_string(&answer)?))
             }
             Outcome::Propose => (STATE_PROPOSED, None),
-            Outcome::Ask => (STATE_ASKED, None),
+            Outcome::Ask | Outcome::Recommend => (STATE_ASKED, None),
         };
         let written = ledger.set_question_ruling(
             &row.id,
@@ -439,7 +506,11 @@ fn apply_result(
             &RulingRow {
                 state,
                 outcome: ruling.outcome.as_str(),
-                basis: Some(entry.map_or("none", |e| e.basis.as_str())),
+                basis: Some(if recommended {
+                    rules::RECOMMENDATION
+                } else {
+                    entry.map_or("none", |e| e.basis.as_str())
+                }),
                 sure: entry.map(|e| e.sure),
                 proposal: &view,
                 sources: sources.as_deref(),

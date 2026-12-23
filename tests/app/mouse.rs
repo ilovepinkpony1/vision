@@ -174,7 +174,7 @@ fn a_click_on_a_key_of_the_footer_of_home_acts_as_that_key() {
     assert!(fx.contains(&Effect::LoadModels));
     let (paused, _) = click_is_key(&app, "p pause", Key::Char('p'));
     assert!(paused.engine.paused);
-    let (live, fx) = click_is_key(&app, "enter open or start", Key::Enter);
+    let (live, fx) = click_is_key(&app, "enter open", Key::Enter);
     assert_eq!(
         live.screen,
         Screen::Live {

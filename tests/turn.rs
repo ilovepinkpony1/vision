@@ -216,7 +216,7 @@ fn a_worker_turn_gets_the_sandbox_and_the_worker_git_configuration() {
         argv[at + 1].clone()
     };
     assert_eq!(argv[0], "-p");
-    assert_eq!(value_of("--model"), "claude-opus-5-5");
+    assert_eq!(value_of("--model"), "claude-opus-5-6");
     assert_eq!(value_of("--effort"), "xhigh");
     assert_eq!(value_of("--tools"), "Read,Grep,Glob,Task,Edit,Write,Bash");
     assert_eq!(value_of("--permission-mode"), "acceptEdits");
@@ -693,6 +693,125 @@ fn a_turn_with_questions_is_resumed_in_the_same_session() {
     assert_eq!(init["session_id"], first.session.as_str());
     let facts: Value = serde_json::from_str(&home.turn_file(&second, "facts.json")).unwrap();
     assert_eq!(facts["message"], "Answers: CSV, from the person");
+}
+
+/// Runs one headless turn for each total that the session gives. Each turn after the first
+/// resumes the session. Gives the cost of each row.
+fn costs_of_a_session(totals: &[f64]) -> Vec<f64> {
+    let home = TestHome::new();
+    let turns: Vec<Value> = totals
+        .iter()
+        .map(|total| {
+            json!([{"do": "init"}, {"do": "result", "cost": total, "usage": {"output_tokens": 7},
+                "structured_output": result_object("Done.")}])
+        })
+        .collect();
+    let scenario = home.scenario("totals", json!(turns));
+    let ledger = home.ledger();
+    let mut last: Option<turn::Launched> = None;
+    let mut costs = Vec::new();
+    for _ in totals {
+        let launched = match &last {
+            None => home.launch(&home.request(
+                "DEMO-12",
+                "scout",
+                "refine",
+                TurnKind::Reader,
+                &scenario,
+            )),
+            Some(before) => turn::resume(&home.ctx(), &ledger, &before.id, "Go on.").unwrap(),
+        };
+        home.wait_ended(&launched);
+        home.collect();
+        let row = ledger.turn(&launched.id.to_string()).unwrap().unwrap();
+        assert_eq!(row.status.as_deref(), Some("done"));
+        assert_eq!(row.output, Some(7), "a headless turn gives its own tokens");
+        costs.push(row.cost_usd.unwrap());
+        last = Some(launched);
+    }
+    costs
+}
+
+#[test]
+fn a_resumed_turn_records_only_what_it_added_to_the_cost_of_its_session() {
+    assert_eq!(
+        costs_of_a_session(&[1.5, 4.0, 4.0, 6.5]),
+        [1.5, 2.5, 0.0, 2.5]
+    );
+}
+
+/// A resume that never worked gives the total 0, and the next resume gives the whole total
+/// again. A total that is less than before counts from 0.
+#[test]
+fn a_total_of_zero_or_a_smaller_total_never_gives_a_wrong_cost() {
+    assert_eq!(costs_of_a_session(&[3.25, 0.0, 6.0]), [3.25, 0.0, 2.75]);
+    assert_eq!(costs_of_a_session(&[3.25, 0.5, 1.25]), [3.25, 0.5, 0.75]);
+}
+
+#[test]
+fn a_session_of_another_sign_in_goes_on_in_a_copy_with_no_pane() {
+    let home = TestHome::new();
+    let card = json!({"text": "CSV or XLSX?", "context": "The export button.", "evidence": "src/export.rs",
+        "kind": "product", "options": [{"label": "CSV", "means": "plain"}, {"label": "XLSX", "means": "sheet"}]});
+    let scenario = home.scenario(
+        "copy",
+        json!([
+            [{"do": "init"}, {"do": "result", "cost": 1.5, "structured_output": {"kind": "questions", "summary": "One card.", "questions": [card]}}],
+            [{"do": "init"}, {"do": "args"}, {"do": "result", "cost": 2.0, "structured_output": result_object("Planned.")}]
+        ]),
+    );
+    let first =
+        home.launch(&home.request("DEMO-12", "builder", "plan", TurnKind::Reader, &scenario));
+    home.wait_ended(&first);
+    home.collect();
+    // One account started the session, and Claude Code is now logged in to another one.
+    let claude = home.vision.join("claude");
+    let project = claude.join("projects").join("-work-dir");
+    std::fs::create_dir_all(&project).unwrap();
+    let owner = json!({"type": "session-owner", "accountUuid": "account-a",
+        "organizationUuid": "org-a", "via": "login", "sessionId": first.session});
+    std::fs::write(
+        project.join(format!("{}.jsonl", first.session)),
+        format!("{owner}\n"),
+    )
+    .unwrap();
+    let login = json!({"oauthAccount": {"accountUuid": "account-b", "organizationUuid": "org-b"}});
+    std::fs::write(claude.join(".claude.json"), login.to_string()).unwrap();
+    // A pane would show the question of Claude Code to nobody, so the copy stays headless.
+    home.edit_config(|doc| doc["herdr"]["enabled"] = toml_edit::value(true));
+
+    let ctx = home.ctx();
+    let ledger = home.ledger();
+    let second = turn::resume(&ctx, &ledger, &first.id, "Answers: CSV, from the person").unwrap();
+    assert_ne!(second.session, first.session);
+    let launch: Value = serde_json::from_str(&home.turn_file(&second, "launch.json")).unwrap();
+    assert!(
+        launch["plan"]["pane"].is_null(),
+        "{}",
+        launch["plan"]["pane"]
+    );
+    home.wait_ended(&second);
+    home.collect();
+    let row = ledger.turn(&second.id.to_string()).unwrap().unwrap();
+    assert_eq!(row.resumes.as_deref(), Some(first.session.as_str()));
+    assert_eq!(row.session.as_deref(), Some(second.session.as_str()));
+    assert_eq!(row.status.as_deref(), Some("done"));
+    // The total of a copy holds the cost of the session that it copies.
+    assert_eq!(row.cost_usd, Some(0.5));
+    let args = &home.events(&second, "system", Some("fake_args"))[0];
+    let argv: Vec<String> = serde_json::from_value(args["argv"].clone()).unwrap();
+    let at = argv.iter().position(|a| a == "--resume").expect("--resume");
+    assert_eq!(
+        &argv[at + 1..at + 5],
+        &[
+            first.session.as_str(),
+            "--fork-session",
+            "--session-id",
+            second.session.as_str()
+        ]
+    );
+    let init = &home.events(&second, "system", Some("init"))[0];
+    assert_eq!(init["session_id"], second.session.as_str());
 }
 
 #[test]

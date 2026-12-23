@@ -8,7 +8,9 @@ use serde::Serialize;
 
 use super::decide::OpFact;
 use super::machine::{op_facts, visit_turns, Ticket};
-use super::state::{clear_command, NEEDS_YOU, PAUSED, STOPPED, WAITS_FOR_LIMIT, WAITS_FOR_SLOT};
+use super::state::{
+    clear_command, Counts, NEEDS_YOU, PAUSED, STOPPED, WAITS_FOR_LIMIT, WAITS_FOR_SLOT,
+};
 use crate::adapter::StepKind;
 use crate::ctx::Ctx;
 use crate::executor::{self, short, Outcome};
@@ -149,12 +151,40 @@ pub fn stopped_keys(ledger: &Ledger) -> Result<std::collections::BTreeSet<String
         .collect())
 }
 
+/// The tickets that the person removed from the list with `vision remove`.
+fn removed_keys(ledger: &Ledger) -> Result<std::collections::BTreeSet<String>> {
+    Ok(ledger
+        .tickets()?
+        .iter()
+        .filter(|row| Counts::of(row).removed())
+        .map(|row| row.key.clone())
+        .collect())
+}
+
+/// The notices that wait, without the ones of a ticket that the person removed from the list.
+/// They wait again when the person brings the ticket back.
+pub fn unread_notices(ledger: &Ledger) -> Result<Vec<NoticeRow>> {
+    let removed = removed_keys(ledger)?;
+    let mut notices = ledger.unread_notices()?;
+    notices.retain(|n| !removed.contains(&n.ticket));
+    Ok(notices)
+}
+
 /// Leaves out each need of a ticket that the person stopped: its flag, its plan, its writes, and
 /// its questions. A notice only informs, so it stays. The flag `paused` stays too: the person
-/// worked in the session with `vision open`, and Vision asks whether the ticket goes on.
+/// worked in the session with `vision open`, and Vision asks whether the ticket goes on. Of a
+/// ticket that the person removed from the list, no need stays.
 pub fn drop_stopped(ledger: &Ledger, needs: &mut Vec<Need>) -> Result<()> {
     let stopped = stopped_keys(ledger)?;
+    let removed = removed_keys(ledger)?;
     needs.retain(|need| {
+        if need
+            .ticket
+            .as_ref()
+            .is_some_and(|key| removed.contains(key))
+        {
+            return false;
+        }
         need.kind == NeedKind::Notice
             || (need.kind == NeedKind::Flag && need.id == PAUSED)
             || need
@@ -309,9 +339,11 @@ fn row_view(
             .map_or(0, |at| time::seconds_between(at, now) / 60),
     });
     let judging = mine.len() > usize::from(work.is_some());
-    // A notice never stops a ticket, so the line of now says what the ticket does.
+    // A notice and an answer to look at never stop a ticket, so the line of now says what the
+    // ticket does.
     let mut stopping = needs.clone();
     stopping.remove(NOTICE);
+    stopping.remove(TAKEN);
     let now_text = now_line(ctx, ledger, &ticket, &works, judging, &stopping, &flags)?;
     Ok(Some(TicketView {
         key: key.clone(),
@@ -332,6 +364,14 @@ fn row_view(
         clone: row.clone.clone(),
         updated: row.updated.clone(),
     }))
+}
+
+/// The web pages of a ticket from its last look: its pull request, and the ticket in the tracker.
+pub(crate) fn web_pages(row: TicketRow) -> (Option<String>, Option<String>) {
+    let pr = row.pr;
+    Ticket::of(row).map_or((None, None), |ticket| {
+        (pr_url(&ticket, pr), issue_url(&ticket))
+    })
 }
 
 /// The web page of the pull request `pr` from the last look of the ticket: a link of the web,
@@ -364,17 +404,19 @@ fn need_word(kind: NeedKind) -> &'static str {
         NeedKind::Flag => "flag",
         NeedKind::Proposal => "proposal",
         NeedKind::Notice => NOTICE,
+        NeedKind::Taken => TAKEN,
     }
 }
 
 /// The word of a notice in the needs of a ticket row.
 pub const NOTICE: &str = "notice";
+/// The word of an answer that waits for a look of the person, in the needs of a ticket row.
+pub const TAKEN: &str = "answer";
 
 /// The notices that wait for the person (section 15), oldest first: one need for each, with
 /// the id `N-<n>` that `vision needs --read` takes. A notice stays after its ticket ends.
 pub fn notice_needs(ledger: &Ledger) -> Result<Vec<Need>> {
-    Ok(ledger
-        .unread_notices()?
+    Ok(unread_notices(ledger)?
         .iter()
         .map(|notice| Need {
             kind: NeedKind::Notice,

@@ -179,6 +179,57 @@ fn a_turn_in_a_pane_runs_in_a_terminal_of_herdr_core_in_its_tab_and_ends_with_it
     assert_eq!(collected.len(), 1, "{collected:?}");
 }
 
+/// The file that gives the terminal of the one turn its prompts.
+fn typed_file(state: &Path) -> PathBuf {
+    std::fs::read_dir(state)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "log"))
+        .map(|p| p.with_extension("typed"))
+        .expect("the terminal of the turn")
+}
+
+/// Claude Code sends a prompt of its own when a background task ends.
+#[test]
+fn the_end_of_a_background_task_is_no_message_of_the_person() {
+    let (home, state) = pane_home();
+    let task =
+        json!({"id": "b1", "type": "shell", "status": "running", "description": "Run the specs"});
+    let launched = launch(
+        &home,
+        json!([
+            {"message": "The specs still run, so I wait.", "background_tasks": [task]},
+            {"message": r#"{"summary": "Done, with no kind."}"#},
+            {"message": result_object("Done.").to_string()}
+        ]),
+    );
+    wait_first_prompt(&home, &launched);
+    let hooks = launched.dir.join("hooks.jsonl");
+    wait_for(Duration::from_secs(20), "the first Stop", || {
+        std::fs::read_to_string(&hooks)
+            .ok()
+            .filter(|t| t.contains("last_assistant_message"))
+    });
+    // More than one look of the supervisor: the agent waits for its task, so no reminder comes.
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(prompts(&state), Vec::<String>::new());
+    std::fs::write(
+        typed_file(&state),
+        "<task-notification><task-id>b1</task-id><status>completed</status></task-notification>\n",
+    )
+    .unwrap();
+    // The next message is no valid result, and its reminder comes at once.
+    let ended = home.wait_ended(&launched);
+    assert_eq!(ended.reason, Some(Reason::Result), "{ended:?}");
+    let typed = prompts(&state);
+    assert_eq!(typed.len(), 2, "{typed:?}");
+    assert!(typed[0].contains("does not fit the schema"), "{typed:?}");
+    assert_eq!(typed[1], "/exit");
+    let log = std::fs::read_to_string(home.vision.join("log/vision.log")).unwrap_or_default();
+    assert!(!log.contains("the person wrote in the pane"), "{log}");
+}
+
 #[test]
 fn a_message_of_the_person_in_the_pane_holds_the_reminder() {
     let (home, state) = pane_home();
@@ -193,14 +244,7 @@ fn a_message_of_the_person_in_the_pane_holds_the_reminder() {
     );
     // The person types while the agent works on the first prompt.
     wait_first_prompt(&home, &launched);
-    let typed = std::fs::read_dir(&state)
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| p.extension().is_some_and(|x| x == "log"))
-        .map(|p| p.with_extension("typed"))
-        .expect("the terminal of the turn");
-    std::fs::write(&typed, "Please also rename the method.\n").unwrap();
+    std::fs::write(typed_file(&state), "Please also rename the method.\n").unwrap();
     let ended = home.wait_ended(&launched);
     assert_eq!(ended.reason, Some(Reason::Result), "{ended:?}");
     // One reminder after the first answer. The answer to the person got none.
@@ -376,6 +420,48 @@ fn open_with_herdr_refuses_a_ticket_with_no_turn_in_a_pane() {
         "{}",
         run.stderr
     );
+}
+
+/// Claude Code gives the cost of the whole session, and the transcript of a resumed session
+/// starts with the earlier turns.
+#[test]
+fn a_turn_that_resumes_a_session_counts_only_its_new_messages_tokens_and_cost() {
+    let (home, _state) = pane_home();
+    let done = json!([{"message": result_object("Done.").to_string()}]);
+    let first = launch(&home, done.clone());
+    home.wait_ended(&first);
+    home.collect();
+    let scenario = home.scenario("unused", json!([[]]));
+    let mut request = home.request("DEMO-12", "scout", "refine", TurnKind::Reader, &scenario);
+    request.facts["fake"]["pane"] = done;
+    request.resumes = Some(first.session.clone());
+    let second = home.launch(&request);
+    let ended = home.wait_ended(&second);
+    assert_eq!(ended.reason, Some(Reason::Result), "{ended:?}");
+    home.collect();
+    assert_eq!(second.session, first.session);
+
+    let users = home.events(&second, "user", None);
+    assert_eq!(users.len(), 1, "{users:?}");
+    let prompt = users[0]["message"]["content"].as_str().unwrap();
+    assert!(
+        prompt.starts_with(&format!("Turn {}", second.id)),
+        "{prompt}"
+    );
+    assert_eq!(home.events(&second, "assistant", None).len(), 1);
+    let ledger = home.ledger();
+    for launched in [&first, &second] {
+        let row = ledger.turn(&launched.id.to_string()).unwrap().unwrap();
+        assert_eq!(
+            (row.input, row.cache_creation, row.cache_read, row.output),
+            (Some(1), Some(2), Some(3), Some(4)),
+            "{}",
+            row.id
+        );
+        assert_eq!(row.cost_usd, Some(0.05), "{}", row.id);
+    }
+    // The session cost 0.10, and so did its two turns.
+    assert_eq!(ledger.spent_on_ticket("DEMO-12").unwrap(), 0.1);
 }
 
 #[test]

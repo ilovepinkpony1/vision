@@ -20,7 +20,7 @@ use serde_json::{json, Map, Value};
 use tempfile::TempDir;
 
 #[allow(unused_imports)]
-pub use server::{FakeServer, Record, Reply};
+pub use server::{Cut, FakeServer, Record, Reply};
 
 /// Fake secrets. A test fails when one of them, or its base64 form, shows up where it must not.
 pub const SECRETS: [(&str, &str); 3] = [

@@ -1506,7 +1506,7 @@ fn a_private_adapter_with_the_built_in_scripts_keeps_each_write_in_shadow() {
     let text = check.to_string();
     assert!(
         text.contains(&p.vision.join("adapters/jira-github").display().to_string())
-            && text.contains("19 steps")
+            && text.contains("21 steps")
             && text.contains("with the built-in scripts builtin:jira-github"),
         "{text}"
     );
@@ -2590,8 +2590,9 @@ fn a_late_comment_interrupts_a_wait_step_before_its_watch() {
 }
 
 /// The adapter of the repo with a base merge that needs no plan: the person did the ticket by
-/// hand, so it has no approved plan for the proof.
-fn idle_adapter() -> String {
+/// hand, so it has no approved plan for the proof. `check` is the command that takes the place
+/// of the proof in the job steps of a merge that the job base-merge committed.
+fn idle_adapter(check: &str) -> String {
     let merge = "reads = [\"base-merge.md\", \"approved-plan.md\"]\nexpects = [\"commits\", \"clean\", \"doc:merge.md\", { job = \"proof\", args = { plan = \"{doc:approved-plan.md}\" } }]\n";
     let text = fast_adapter();
     assert_eq!(text.matches(merge).count(), 2);
@@ -2600,10 +2601,100 @@ fn idle_adapter() -> String {
             .count(),
         1
     );
-    text.replace(
-        merge,
-        "reads = [\"base-merge.md\"]\nexpects = [\"commits\", \"clean\", \"doc:merge.md\"]\n",
-    )
+    let job = "job = \"proof\"\nargs = { plan = \"{doc:approved-plan.md}\" }\n";
+    assert_eq!(text.matches(job).count(), 2);
+    let text = text
+        .replace(
+            merge,
+            "reads = [\"base-merge.md\"]\nexpects = [\"commits\", \"clean\", \"doc:merge.md\"]\n",
+        )
+        .replace(job, "job = \"merge-check\"\n");
+    format!("{text}\n[jobs.merge-check]\ncommand = \"{check}\"\ndoc = \"merge-check.txt\"\n")
+}
+
+/// A ticket at in-review with its pull request, whose branch then takes old work of main in:
+/// Vision has no other work. Gives the head before the merge and the tip of main.
+fn idle_merge(p: &Project) -> (String, String) {
+    needs_the_person_at_refine(p);
+    p.run(&["retry", KEY, "--step", "in-review"]).expect_code(0);
+    pull_request_by_hand(p);
+    p.tick();
+    p.tick();
+    assert_eq!(p.step().as_deref(), Some("in-review"), "{}", p.report());
+    (p.head(), old_work_on_main(p, 48))
+}
+
+/// The turns of the ticket at the step merge-base-review.
+fn merge_turns(p: &Project) -> usize {
+    p.ledger()
+        .turns_of_ticket(KEY)
+        .unwrap()
+        .iter()
+        .filter(|t| t.step.as_deref() == Some("merge-base-review"))
+        .count()
+}
+
+/// The moves of the ticket from the step `from`, as the details of their events.
+fn moves_from(p: &Project, from: &str) -> Vec<Value> {
+    p.ledger()
+        .events_of_ticket(KEY)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "step")
+        .filter_map(|e| serde_json::from_str::<Value>(e.detail.as_deref()?).ok())
+        .filter(|d| d["from"] == from)
+        .collect()
+}
+
+#[test]
+fn a_failed_check_of_a_merge_that_the_job_committed_goes_to_merger_with_its_reason() {
+    let p = Project::with_adapter(idle_adapter("echo 'the merged code is red'; exit 1"));
+    let (before, tip) = idle_merge(&p);
+    // Merger finds that the merge is right and that the check failed for another reason, so it
+    // makes no commit. The merge commit of the job counts for the end fact `commits`.
+    p.scenario(
+        "merger",
+        "merge-base-review",
+        json!([ends_with(result(
+            "The merge is right.",
+            &[("merge.md", "# Merge of main\n\nThe merge is right.\n")]
+        ))]),
+    );
+    p.tick_until("the way back from the merge of main", |p| {
+        !moves_from(p, "merge-base-review")
+            .iter()
+            .all(|d| d["to"] == "push-base-review")
+    });
+    let back = &moves_from(&p, "push-base-review")[0];
+    assert_eq!(
+        (&back["to"], &back["how"], &back["documents"]),
+        (
+            &json!("merge-base-review"),
+            &json!("fail job:merge-check"),
+            &json!(["merge-check.txt"])
+        ),
+        "{back}"
+    );
+    assert_eq!(p.step().as_deref(), Some("in-review"), "{}", p.report());
+    assert!(p.flags().is_empty(), "{:?}", p.flags());
+    assert_eq!(merge_turns(&p), 1, "one turn, and no resume");
+    let facts = p.facts_of_step("merge-base-review");
+    assert_eq!(
+        facts["documents"]["merge-check.txt"], ".vision/merge-check.txt",
+        "{facts}"
+    );
+    assert!(p
+        .doc("base-merge.md")
+        .unwrap()
+        .contains("Vision committed the merge as"));
+    // The job base-merge ran one time, and the branch went out with its merge.
+    let merged = p.head();
+    assert_eq!(
+        git(&p.clone, &["rev-list", "--parents", "-n", "1", &merged]),
+        format!("{merged} {before} {tip}")
+    );
+    assert_eq!(p.verbs_at(&merged), ["git.push", "ci.run"]);
+    assert_eq!(p.remote_branch().as_deref(), Some(merged.as_str()));
 }
 
 /// Another ticket puts NOTES.txt on main, a file that this ticket does not touch, with a commit
@@ -2652,7 +2743,7 @@ fn old_work_on_main(p: &Project, hours: i64) -> String {
 
 #[test]
 fn with_no_other_work_a_branch_that_lacks_old_work_of_its_base_takes_the_base_in() {
-    let p = Project::with_adapter(idle_adapter());
+    let p = Project::with_adapter(idle_adapter("true"));
     needs_the_person_at_refine(&p);
     // The person did the ticket by hand, and its pull request waits for the review.
     p.run(&["retry", KEY, "--step", "in-review"]).expect_code(0);
@@ -2674,22 +2765,9 @@ fn with_no_other_work_a_branch_that_lacks_old_work_of_its_base_takes_the_base_in
     p.run(&["take", KEY]).expect_code(0);
     assert!(p.flags().is_empty(), "{:?}", p.flags());
 
-    // Vision has no other work, so the branch takes main in: Merger commits the merge with no
-    // conflict, and the branch goes out with a CI run.
-    p.scenario(
-        "merger",
-        "merge-base-review",
-        json!([runs_then(
-            "git commit -q --no-edit",
-            result(
-                "Merged.",
-                &[(
-                    "merge.md",
-                    "# Merge of main into the branch of DEMO-12\n\nNo file had a conflict.\n"
-                )]
-            )
-        )]),
-    );
+    // Vision has no other work, so the branch takes main in. The ticket did not touch the file
+    // that main changed, so the job commits the merge, and the branch goes out with a CI run and
+    // no turn of Merger.
     p.tick_until("the idle move", |p| {
         p.step().as_deref() != Some("in-review")
     });
@@ -2737,9 +2815,17 @@ fn with_no_other_work_a_branch_that_lacks_old_work_of_its_base_takes_the_base_in
         .doc("base-merge.md")
         .expect("the document of the merge of main");
     assert!(
-        doc.contains("The branch of DEMO-12 lacks work of its base branch, and git merged each file with no conflict."),
+        doc.contains(&format!("Vision committed the merge as `{merged}`")),
         "{doc}"
     );
+    assert_eq!(merge_turns(&p), 0, "{}", p.report());
+    let to_push = &moves_from(&p, "merge-base-review")[0];
+    assert_eq!(
+        (&to_push["to"], &to_push["how"]),
+        (&json!("push-base-review"), &json!("moved job:base-merge")),
+        "{to_push}"
+    );
+    assert_eq!(moves_from(&p, "push-base-review")[0]["to"], "in-review");
 
     // The branch holds main now, so it is fresh, and no merge comes again.
     for _ in 0..3 {
@@ -3031,7 +3117,7 @@ fn a_deploy_that_github_refuses_and_git_merges_goes_to_merger_and_deploy_merge_p
 }
 
 #[test]
-fn a_merge_whose_branch_moved_starts_again_at_the_new_tip_with_no_flag() {
+fn a_merge_whose_branch_moved_lands_at_the_new_tip_with_no_second_turn_and_no_flag() {
     let p = Project::with_adapter(conflict_adapter());
     let StagingConflict {
         team: _team,
@@ -3041,9 +3127,11 @@ fn a_merge_whose_branch_moved_starts_again_at_the_new_tip_with_no_flag() {
         command,
         ..
     } = staging_conflict(&p);
-    // Merger resolves the conflict in each visit of merge-staging.
-    let turn = || {
-        runs_then(
+    // Merger resolves the conflict once: there is no answer for a second turn.
+    p.scenario(
+        "merger",
+        "merge-staging",
+        json!([runs_then(
             &command,
             result(
                 "Merged.",
@@ -3052,9 +3140,8 @@ fn a_merge_whose_branch_moved_starts_again_at_the_new_tip_with_no_flag() {
                     "# Merge of DEMO-12 into staging\n\n## calc.sh\n\nBoth functions stay.\n",
                 )],
             ),
-        )
-    };
-    p.scenario("merger", "merge-staging", json!([turn(), turn()]));
+        )]),
+    );
 
     p.run(&["retry", KEY, "--step", "deploy-staging"])
         .expect_code(0);
@@ -3101,6 +3188,10 @@ fn a_merge_whose_branch_moved_starts_again_at_the_new_tip_with_no_flag() {
     assert_eq!(back["released"], json!(2), "{back}");
     assert!(p.flags().is_empty(), "{:?}", p.flags());
 
+    // The new tip changes no file with a conflict, so deploy took the resolution of Merger, and
+    // the ticket did not visit merge-staging again.
+    assert_eq!(p.counts()["entries"]["merge-staging"], 1, "{}", p.report());
+
     // The second merge is the merge of the head into the new tip.
     let merge = git(&p.remote, &["rev-parse", "refs/heads/staging"]);
     assert_eq!(
@@ -3115,6 +3206,111 @@ fn a_merge_whose_branch_moved_starts_again_at_the_new_tip_with_no_flag() {
         git(&p.remote, &["show", "refs/heads/staging:NOTES.md"]),
         "A note of another ticket."
     );
+}
+
+/// The adapter of the repo with the repair of the CI of the env staging before ready-to-merge.
+/// `moved` is the line of that key of fix-ci-staging, or nothing.
+fn env_fix_adapter(moved: &str) -> String {
+    let anchor = "\n[[step]]\nid = \"ready-to-merge\"";
+    let text = fast_adapter();
+    assert_eq!(text.matches(anchor).count(), 1);
+    text.replace(
+        anchor,
+        &format!(
+            r#"
+[[step]]
+id = "deployed-staging"
+kind = "wait"
+watch = "envs.staging.ci"
+on = {{ green = "ready-to-merge", red = "fix-ci-staging" }}
+wait = ["running", "none"]
+every = 1
+
+[[step]]
+id = "fix-ci-staging"
+kind = "turn"
+agent = "builder"
+turn = "worker"
+before = [{{ job = "env-fix", args = {{ env = "staging" }} }}]
+reads = ["env-fix.md", "ci-log.txt"]
+expects = ["doc:ci-fix.md"]
+next = "ready-to-merge"
+{moved}
+{anchor}"#
+        ),
+    )
+}
+
+/// The branch staging holds the head of the ticket, and the run at its tip is green.
+fn green_staging(p: &Project) -> TempDir {
+    let (team, work, head) = staging_env(p);
+    git(&work, &["merge", "--quiet", "--ff-only", &head]);
+    git(&work, &["push", "--quiet", "origin", "staging"]);
+    p.server.world.lock().unwrap().push_run("staging");
+    team
+}
+
+/// The turns of the ticket at the step fix-ci-staging.
+fn fix_turns(p: &Project) -> usize {
+    p.ledger()
+        .turns_of_ticket(KEY)
+        .unwrap()
+        .iter()
+        .filter(|t| t.step.as_deref() == Some("fix-ci-staging"))
+        .count()
+}
+
+#[test]
+fn a_fix_of_an_env_whose_run_is_green_goes_back_to_the_deploy_with_no_turn_and_no_flag() {
+    let p = Project::with_adapter(env_fix_adapter("moved = \"deployed-staging\""));
+    let _team = green_staging(&p);
+    p.run(&["retry", KEY, "--step", "fix-ci-staging"])
+        .expect_code(0);
+    p.tick_until("the step after the deploy", |p| {
+        p.step().as_deref() == Some("ready-to-merge")
+    });
+
+    let steps: Vec<Value> = p
+        .ledger()
+        .events_of_ticket(KEY)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "step")
+        .filter_map(|e| serde_json::from_str(e.detail.as_deref()?).ok())
+        .collect();
+    let back = steps
+        .iter()
+        .find(|d| d["from"] == "fix-ci-staging")
+        .unwrap_or_else(|| panic!("no move from fix-ci-staging. {}", p.report()));
+    assert_eq!(
+        (&back["to"], &back["how"], &back["moved"]),
+        (
+            &json!("deployed-staging"),
+            &json!("moved job:env-fix"),
+            &json!("job:env-fix")
+        ),
+        "{back}"
+    );
+    assert!(
+        back["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("of staging is green"),
+        "{back}"
+    );
+    assert_eq!(fix_turns(&p), 0, "{}", p.report());
+    assert!(p.flags().is_empty(), "{:?}", p.flags());
+}
+
+#[test]
+fn a_fix_of_an_env_whose_run_is_green_needs_the_person_when_the_step_has_no_moved() {
+    let p = Project::with_adapter(env_fix_adapter(""));
+    let _team = green_staging(&p);
+    p.run(&["retry", KEY, "--step", "fix-ci-staging"])
+        .expect_code(0);
+    p.tick_until_flag("needs-you");
+    assert_eq!(p.step().as_deref(), Some("fix-ci-staging"));
+    assert_eq!(fix_turns(&p), 0, "{}", p.report());
 }
 
 #[test]

@@ -1766,3 +1766,30 @@ fn curate_waits_for_the_replays_without_the_lock_of_the_tick() {
     assert!(the_record(&home).replays.unwrap().is_done());
     assert_eq!(replay_turns(&home).len(), 2);
 }
+
+#[test]
+fn with_auto_off_only_vision_curate_starts_the_curator_and_its_proposal_does_not_wait() {
+    let home = TestHome::new();
+    home.edit_config(|doc| doc["curator"]["auto"] = toml_edit::value(false));
+    seed(&home);
+    answered_cards(&home);
+    judge_scenario(&home);
+    curator_scenario(&home, fixture_output(), 0.0);
+    let ledger = home.ledger();
+    assert!(records::record_merged(&ledger, "DEMO-12", 7, Some("abc1234")).unwrap());
+    tick(&home);
+    assert!(curator_turns(&home).is_empty(), "a merge starts no run");
+
+    home.run(&["curate"]).expect_code(0);
+    assert_eq!(curator_turns(&home).len(), 1);
+    assert_eq!(proposals(&home).len(), 1);
+    let needs = home.run(&["needs", "--json"]);
+    needs.expect_code(0);
+    let needs: Value = serde_json::from_str(&needs.stdout).unwrap();
+    assert_eq!(needs["others"], json!([]), "the proposal does not wait");
+    let review = home.run(&["memory", "review"]);
+    assert!(
+        !review.stdout.contains("Nothing waits for review."),
+        "the review still shows it: {review:?}"
+    );
+}

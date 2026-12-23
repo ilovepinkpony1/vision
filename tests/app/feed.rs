@@ -410,7 +410,7 @@ fn the_feed_drops_what_the_turn_gets_and_the_start_and_the_end_of_its_session() 
         tools: Vec::new(),
         permission_mode: None,
         mcp_servers: Vec::new(),
-        model: Some("claude-opus-5-5".into()),
+        model: Some("claude-opus-5-6".into()),
     };
     let ends = StreamEvent::Result(ResultEvent {
         subtype: "success".into(),

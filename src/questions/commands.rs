@@ -18,6 +18,7 @@ use crate::memory::{
 };
 use crate::paths::TicketKey;
 use crate::turn::{self, Told};
+use crate::util::fs::read_optional;
 use crate::util::time;
 
 /// An answer of the person to one card.
@@ -364,7 +365,11 @@ pub fn answers_command(ctx: &Ctx, days: Option<u32>, json: bool) -> Result<()> {
     for row in ledger.questions_answered_by_judge(since.as_deref())? {
         let question = Question::load(&ledger, row, &mut agents)?;
         let judge = question.view.judge.clone();
-        let judge_reply = judge.as_ref().and_then(|e| e.reply(&question.card));
+        let recommended = question.row.basis.as_deref() == Some(super::rules::RECOMMENDATION);
+        let judge_reply = match recommended {
+            true => question.card.recommended_index().map(Reply::Choice),
+            false => judge.as_ref().and_then(|e| e.reply(&question.card)),
+        };
         let corrected = !ledger
             .human_rows(&question.row.id)?
             .iter()
@@ -503,6 +508,19 @@ fn superseded_by(memory: &Memory, old: DecisionId) -> Result<Option<DecisionId>>
     }))
 }
 
+/// True when the answers of the asking turn went back to the pipeline: the session got them, or
+/// the ask step wrote them to `answers.md`.
+fn went_back(ctx: &Ctx, ledger: &Ledger, question: &Question) -> Result<bool> {
+    let turn = &question.row.turn;
+    if super::batch::parse(turn).is_none() {
+        return ledger.questions_resumed(turn);
+    }
+    let key = TicketKey::parse(&question.row.ticket)?;
+    let text = read_optional(&ctx.paths.ticket_doc(&key, "answers.md"))?.unwrap_or_default();
+    let header = format!("## {}:", question.row.id);
+    Ok(text.lines().any(|l| l.starts_with(&header)))
+}
+
 /// Replaces an answer of the Judge with the right answer of the person: a decision of the
 /// person, the row, one `human` row of the kind `correct`, the count `corrected` of each
 /// principle that the wrong answer used, and a message to the ticket. The decision of the
@@ -548,10 +566,12 @@ pub fn correct_card(
         .map(DecisionId::parse)
         .transpose()?;
     let judge_entry = question.view.judge.clone();
-    let wrong = judge_entry
+    let by_judge = question.answer.as_ref().is_some_and(Answer::by_judge);
+    // The answer that Vision gave, which is the recommended choice when no past choice fits.
+    let wrong = question
+        .answer
         .as_ref()
-        .and_then(|e| e.reply(&question.card))
-        .map(|r| r.text(&question.card))
+        .map(|a| a.text.clone())
         .unwrap_or_default();
 
     let person = memory.person().name().to_string();
@@ -562,8 +582,7 @@ pub fn correct_card(
     let mut answer = Answer::new(&reply, &question.card, &person);
     answer.why = why.unwrap_or("").trim().to_string();
 
-    let judged_reply = judge_entry.as_ref().and_then(|e| e.reply(&question.card));
-    let by_judge = question.answer.as_ref().is_some_and(Answer::by_judge);
+    let judged_reply = question.answer.as_ref().map(Answer::reply);
     if by_judge && judged_reply.is_some_and(|r| r.same(&reply, &question.card)) {
         bail!("the Judge already answered {qid} with \"{wrong}\", so there is nothing to correct");
     }
@@ -628,7 +647,8 @@ pub fn correct_card(
         count(ctx, memory, &sources, UseKind::Corrected, memory.person());
     }
 
-    let told = if ledger.questions_resumed(&question.row.turn)? {
+    let mut message = None;
+    let told = if went_back(ctx, ledger, &question)? {
         super::resume::append_correction(ctx, &question, &answer, &replaced, &new.to_string())?;
         let key = TicketKey::parse(&question.row.ticket)?;
         let mut text = format!(
@@ -641,16 +661,32 @@ pub fn correct_card(
         if !answer.why.is_empty() {
             text.push_str(&format!(" Why: {}", answer.why));
         }
-        Some(turn::tell(ctx, ledger, &key, &text, "user")?)
+        let told = turn::tell(ctx, ledger, &key, &text, "user")?;
+        message = Some(text);
+        Some(told)
     } else {
         None
     };
+    // A turn that changes the work got the correction, or the pipeline takes the ticket back to
+    // such a step before it waits for a merge (section 11.3).
+    let rework = match &told {
+        None => false,
+        Some(Told::Stored) => true,
+        Some(Told::Running(id)) => ledger
+            .turn(id)?
+            .is_none_or(|t| t.kind.as_deref() != Some(turn::TurnKind::Worker.as_str())),
+    };
+    let mut detail = json!({
+        "card": qid, "old": old.map(|o| o.to_string()), "new": new.to_string(), "told": told,
+    });
+    if rework {
+        detail["rework"] = json!(true);
+        detail["text"] = json!(message);
+    }
     ledger.add_event(
         &Event::now("user", "correct")
             .ticket(&question.row.ticket)
-            .detail(
-                json!({"card": qid, "old": old.map(|o| o.to_string()), "new": new.to_string(), "told": told}),
-            ),
+            .detail(detail),
     )?;
     ctx.log(&format!(
         "questions: {qid} corrected: {new} replaces {replaced}"
@@ -684,7 +720,7 @@ pub fn correct_command(ctx: &Ctx, id: &str, right: &str, why: Option<&str>) -> R
             "Sent the correction to the running turn {turn}. The session gets it at its next step."
         ),
         Some(Told::Stored) => {
-            println!("No turn of the ticket runs, so the correction waits for its next turn.")
+            println!("No turn of the ticket runs, so the correction waits for its next turn. If the ticket only waits, such as for its merge, the next tick takes it back to the step that changes the work.")
         }
         None => println!(
             "The answers did not go back to the agent yet, so they carry the right answer."

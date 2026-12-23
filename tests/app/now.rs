@@ -85,7 +85,7 @@ fn cases() -> Vec<Case> {
         id: "t".into(),
         agent: "builder".into(),
         step: "build".into(),
-        model: Some("claude-opus-5-5".into()),
+        model: Some("claude-opus-5-6".into()),
         effort: Some("xhigh".into()),
         started: Some(minutes_ago(6)),
         n: 3,

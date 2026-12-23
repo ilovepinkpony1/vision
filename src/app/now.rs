@@ -495,6 +495,7 @@ pub fn need_line(need: &Need) -> String {
         }
         NeedKind::Proposal => "a change of the memory waits for your review".into(),
         NeedKind::Notice => format!("a notice to read: {}", need.text),
+        NeedKind::Taken => format!("an answer to look at: {}", need.text),
     }
 }
 

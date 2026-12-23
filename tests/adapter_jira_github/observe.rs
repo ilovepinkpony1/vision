@@ -10,7 +10,7 @@ use crate::fixtures::{
     run_open, GitHubWorld, Issue, Pull, Run, HEAD, OTHER, REPO_PATH,
 };
 use crate::jira_github_support::{
-    secret, secrets_without, AdapterTest, Outcome, Reply, BRANCH, KEY,
+    secret, secrets_without, AdapterTest, Cut, Outcome, Reply, BRANCH, KEY,
 };
 
 const SEARCH: &str = "/rest/api/3/search/jql";
@@ -705,6 +705,159 @@ fn ticket_an_answered_change_request_of_a_person_lets_the_approval_of_another_go
     assert_eq!(state_of(&t), "comments");
 }
 
+/// A review of the bot `review-bot[bot]` as Magnum writes one: the bold lead of a re-review,
+/// the verdict, and the problems that the verdict counts.
+fn verdict_review(id: i64, state: &str, verdict: &str, commit: &str, time: &str) -> Value {
+    let body = format!(
+        "**Re-review 1111111 → 2222222:**\n\n{verdict}\n\n- P2: The export drops the header row."
+    );
+    at(
+        at(
+            review_with(id, "review-bot[bot]", state, &body),
+            "commit_id",
+            commit,
+        ),
+        "submitted_at",
+        time,
+    )
+}
+
+#[test]
+fn ticket_a_comment_review_whose_verdict_blocks_asks_for_changes_until_a_verdict_that_does_not() {
+    let (t, w) = ticket_test();
+    let old = "b".repeat(40);
+    let look = |config: &Value, seen: Value| {
+        let result = t.observe(json!({"what": "ticket", "key": KEY, "branch": BRANCH, "pr": 7,
+                                      "clone": null, "seen": seen, "config": t.config(config.clone())}));
+        assert_eq!(result.code, 0, "{result:?}");
+        result.json
+    };
+    {
+        let mut s = w.lock();
+        s.pr = Some(pull(false));
+        s.comments = vec![];
+        // The bot asked for changes on an older commit. Its review of the head superseded that
+        // request: the bot dismissed it, and the new review only comments. So GitHub shows no
+        // change request, but the verdict still blocks the merge.
+        s.reviews = vec![
+            verdict_review(
+                5,
+                "DISMISSED",
+                "Blocking: 2 problems must be fixed before merging.",
+                &old,
+                "2026-11-02T09:00:00Z",
+            ),
+            at(
+                review(6, "lead", "APPROVED"),
+                "submitted_at",
+                "2026-11-02T10:00:00Z",
+            ),
+            verdict_review(
+                7,
+                "COMMENTED",
+                "Fix 2 problems before merging.",
+                HEAD,
+                "2026-11-02T11:00:00Z",
+            ),
+        ];
+    }
+    // Without the key, the review only comments, and `ignore_logins` skips its body: the older
+    // approval goes on.
+    let skip = json!({"ignore_logins": ["review-bot[bot]:review"]});
+    let facts = look(&skip, json!([]));
+    assert_eq!(facts["review"]["state"], "approved", "{facts}");
+    assert_eq!(facts["pr"]["changes_by"], json!([]));
+
+    // With the key, the verdict blocks: the bot asks for changes, and its body waits for a round
+    // of comments, whatever `ignore_logins` says of its reviews. Logins and words match in any
+    // case.
+    let verdicts = json!({
+        "review_verdicts": {"Review-Bot[bot]": ["Before merging"]},
+        "ignore_logins": ["review-bot[bot]:review"],
+    });
+    let facts = look(&verdicts, json!([]));
+    assert_eq!(facts["review"]["state"], "comments", "{facts}");
+    assert_eq!(facts["pr"]["comments_waiting"], 1);
+    assert_eq!(facts["pr"]["changes_by"], json!(["review-bot[bot]"]));
+
+    // A round read it. The request stops the approval from before it, as a change request of an
+    // app at the head does, and a later approval goes on.
+    let facts = look(&verdicts, json!(["review:7:7"]));
+    assert_eq!(facts["review"]["state"], "waiting", "{facts}");
+    w.lock().reviews[1]["submitted_at"] = json!("2026-11-02T12:00:00Z");
+    let facts = look(&verdicts, json!(["review:7:7"]));
+    assert_eq!(facts["review"]["state"], "approved", "{facts}");
+
+    // A push moved the head: the ticket waits until the bot reviews the head.
+    w.lock().reviews[2]["commit_id"] = json!(old);
+    let facts = look(&verdicts, json!(["review:7:7"]));
+    assert_eq!(facts["review"]["state"], "waiting", "{facts}");
+    assert_eq!(facts["pr"]["rereview_by"], json!(["review-bot[bot]"]));
+
+    // A verdict of the head that does not block ends the request, and its body does not wait.
+    // So the approval from before the request goes on.
+    {
+        let mut s = w.lock();
+        s.reviews[1]["submitted_at"] = json!("2026-11-02T10:00:00Z");
+        s.reviews.push(verdict_review(
+            8,
+            "COMMENTED",
+            "No blocking problems.",
+            HEAD,
+            "2026-11-02T13:00:00Z",
+        ));
+    }
+    let facts = look(&verdicts, json!(["review:7:7"]));
+    assert_eq!(facts["review"]["state"], "approved", "{facts}");
+    assert_eq!(facts["pr"]["changes_by"], json!([]));
+    assert_eq!(facts["pr"]["comments_waiting"], 0);
+
+    // A newer verdict that blocks, on the line of its lead, asks for changes again. Only the
+    // newest verdict waits: the older one of the review 7 is unread, but the newer one
+    // supersedes it.
+    w.lock().reviews.push(at(
+        at(
+            review_with(
+                9,
+                "review-bot[bot]",
+                "COMMENTED",
+                "**Re-review 2222222 → 3333333:** Fix 1 problem before merging.\n\n- P2: The header row.",
+            ),
+            "commit_id",
+            HEAD,
+        ),
+        "submitted_at",
+        "2026-11-02T14:00:00Z",
+    ));
+    let facts = look(&verdicts, json!([]));
+    assert_eq!(facts["review"]["state"], "comments", "{facts}");
+    assert_eq!(facts["pr"]["comments_waiting"], 1);
+    assert_eq!(facts["pr"]["changes_by"], json!(["review-bot[bot]"]));
+
+    // A bold verdict with no lead blocks too.
+    w.lock().reviews[4]["body"] = json!("**Blocking: 1 problem must be fixed before merging.**");
+    let facts = look(&verdicts, json!([]));
+    assert_eq!(
+        facts["pr"]["changes_by"],
+        json!(["review-bot[bot]"]),
+        "{facts}"
+    );
+
+    // A key that is not a table from a login to its words is refused.
+    for bad in [
+        json!(["review-bot[bot]"]),
+        json!({"review-bot[bot]": []}),
+        json!({"review-bot[bot]": [3]}),
+    ] {
+        let result = t.observe(
+            json!({"what": "ticket", "key": KEY, "branch": BRANCH, "pr": 7,
+                                      "config": t.config(json!({"review_verdicts": bad}))}),
+        );
+        assert_eq!(result.code, 1, "{result:?}");
+        assert!(result.stderr.contains("review_verdicts"), "{result:?}");
+    }
+}
+
 #[test]
 fn ticket_an_approval_answers_each_comment_before_it_and_a_later_comment_waits() {
     let (t, w) = ticket_test();
@@ -1329,6 +1482,86 @@ fn ticket_each_http_call_has_a_time_limit() {
         "{result:?}"
     );
     assert!(result.stderr.contains("in 1 s"), "{result:?}");
+}
+
+/// One look at the ticket with a time limit of 2 seconds for each attempt of a call.
+fn short_look(t: &AdapterTest) -> Outcome {
+    t.observe(
+        json!({"what": "ticket", "key": KEY, "branch": BRANCH, "pr": 7,
+                     "config": t.config(json!({"http_timeout": 2}))}),
+    )
+}
+
+#[test]
+fn ticket_a_read_with_no_answer_runs_once_more() {
+    // One read with no answer stopped the whole look, so the ticket lost its facts for that pass.
+    let reviews = format!("{REPO_PATH}/pulls/7/reviews");
+    let issue = format!("/rest/api/3/issue/{KEY}");
+    let late = Duration::from_millis(2500);
+    let answer = || Reply::json(200, json!([{"id": 1}]));
+    let error = |status| Reply::json(status, json!({"message": "Server Error"}));
+    let faults = [
+        ("a late answer", &reviews, answer().delayed(late)),
+        ("no answer", &reviews, answer().cut(Cut::Answer)),
+        ("half a body", &reviews, answer().cut(Cut::Body)),
+        (
+            "a body that stops",
+            &reviews,
+            answer().cut(Cut::Body).delayed(late),
+        ),
+        ("HTTP 502", &reviews, error(502)),
+        ("HTTP 503", &reviews, error(503)),
+        ("HTTP 504", &reviews, error(504)),
+        ("HTTP 503 of Jira", &issue, error(503)),
+    ];
+    std::thread::scope(|scope| {
+        for (name, path, fault) in faults {
+            scope.spawn(move || {
+                let (t, _w) = ticket_test();
+                t.server.once("GET", path, fault);
+                let result = short_look(&t);
+                assert_eq!(result.code, 0, "{name}: {result:?}");
+                assert_eq!(result.json["pr"]["number"], 7, "{name}");
+                assert_eq!(t.server.count("GET", path), 2, "{name}");
+            });
+        }
+    });
+}
+
+#[test]
+fn ticket_a_read_that_fails_two_times_stops_the_look() {
+    let (t, _w) = ticket_test();
+    let reviews = format!("{REPO_PATH}/pulls/7/reviews");
+    t.server
+        .json_route("GET", &reviews, json!({"message": "Server Error"}), 503);
+    let result = short_look(&t);
+    assert_eq!(result.code, 1, "{result:?}");
+    assert!(
+        result.stderr.contains(
+            "github: list the reviews of #7 (GET /repos/acme/widgets/pulls/7/reviews, 2 attempts) answered HTTP 503: Server Error"
+        ),
+        "{result:?}"
+    );
+    assert_eq!(t.server.count("GET", &reviews), 2);
+}
+
+#[test]
+fn ticket_a_read_with_a_definite_answer_runs_one_time() {
+    let reviews = format!("{REPO_PATH}/pulls/7/reviews");
+    for status in [403, 404, 429, 500] {
+        let (t, _w) = ticket_test();
+        t.server
+            .json_route("GET", &reviews, json!({"message": "No"}), status);
+        let result = short_look(&t);
+        assert_eq!(result.code, 1, "{status}: {result:?}");
+        assert!(
+            result.stderr.contains(&format!(
+                "(GET /repos/acme/widgets/pulls/7/reviews) answered HTTP {status}: No"
+            )),
+            "{result:?}"
+        );
+        assert_eq!(t.server.count("GET", &reviews), 1, "{status}");
+    }
 }
 
 #[test]

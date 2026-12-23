@@ -16,6 +16,7 @@ use anyhow::{bail, Result};
 
 use super::tasks::{self, Task};
 use crate::app::discuss::{self, Session};
+use crate::app::trust;
 use crate::app::unblock;
 use crate::ctx::Ctx;
 use crate::util::fs::{atomic_write, ensure_dir};
@@ -88,6 +89,9 @@ pub fn open(ctx: &Ctx, id: &str, herdr_only: bool) -> Result<()> {
     super::commands::record(ctx, &task, "opened", None)?;
     let launched = atomic_write(&session.brief, text.as_bytes()).and_then(|()| {
         let add = (session.workdir != home).then_some(home);
+        if let Some(home) = add {
+            trust::trust_home(home);
+        }
         let start = unblock::start_line(&config.discuss.command, add, &session.message);
         let what = format!("The session of the fix of {}", task.id);
         discuss::launch(config, (&task.id, TAB), &what, &session, &start)

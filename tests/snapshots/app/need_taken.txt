@@ -1,0 +1,32 @@
+ ‹  ›  ◆ VISION                                             engine ● on   5h ━━━━━━ 31%  7d ━━━━━━ 71%  14:30
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+    needs you   DEMO-12 at build · builder asks: Must the export keep the order o…   U unblock all  n needs
+
+   In progress 2    To take 2    Ready to merge 0
+ ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+ │ ▸ DEMO-12     Export the report of the month as a CSV file                                               │
+ │      ╭─ DEMO-12 · Vision answered Q-0002 ───────────────────────────────────────────────────────╮       │
+ │       │                                                                                          │       │
+ │   DEMO│  Must the export keep the order of the columns?                                          │       │
+ │     │                                                                                          │       │
+ ╰───────│  ✓ a  Keep the order: the file has the columns of the table, in the same order           │───────╯
+         │    b  Sort by name: the file sorts the columns by their names                            │
+         │                                                                                          │
+         │  No past choice of yours fits, so Vision took the recommended choice.                    │
+         │  The code of the table sets the order.                                                   │
+         │                                                                                          │
+         │  The ticket goes on in the meantime. If you change the answer before the merge, Vision   │
+         │  changes the work.                                                                       │
+         │                                                                                          │
+         │  enter keep it    b take that choice    C discuss with Claude    esc later               │
+         │                                                                                          │
+         ╰────────────────────────────────────────────────────────────────────────── U unblock all ─╯
+
+
+
+  THIS WEEK   $23.84 spent    2 tickets finished    11 of 14 questions answered without you
+
+
+ ↑↓ move   enter open   x remove   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
+

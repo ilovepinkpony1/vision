@@ -2,31 +2,31 @@
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
     needs you   DEMO-12 at build · builder asks: Must the export keep the order o…   U unblock all  n needs
-         ╭─ DEMO-12 · builder asks at the step build · Question 1 of 1 ─────────────────────────────╮
-   In pro│                                                                                          │
- ╭───────│   1 · open    review                                                                     │───────╮
- │ ▸ DEMO│                                                                                          │   38m │
- │      │  Must the export keep the order of the columns?                                          │       │
- │       │                                                                                          │       │
- │   DEMO│  Why it asks   The ticket asks for a CSV file, and it does not say how the columns go.   │2h 10m │
- │     │  Example       The table shows date, client, total. The file can keep that order or      │       │
- ╰───────│                sort the columns by name.                                                 │───────╯
-         │                                                                                          │
+
+   In progress 2    To take 2    Ready to merge 0
+ ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+ │ ▸ DEMO╭─ DEMO-12 · builder asks at the step build · Question 1 of 1 ─────────────────────────────╮       │
+ │      │                                                                                          │       │
+ │       │   1 · open    review                                                                     │       │
+ │   DEMO│                                                                                          │       │
+ │     │  Must the export keep the order of the columns?                                          │       │
+ ╰───────│                                                                                          │───────╯
          │    a  Keep the order  the file has the columns of the table, in the same    recommended  │
          │                       order                                                              │
          │    b  Sort by name    the file sorts the columns by their names                          │
          │                                                                                          │
          │  Recommended   a Keep the order: People compare the file with the table.                 │
-         │  Evidence      src/export.py:42                                                          │
-         │  The Judge     was not sure: No decision of the memory covers the order of the columns.  │
          │                                                                                          │
          │  Your answer in your own words:                                                          │
          │  › Keep the order, and put the total last                                                │
          │                                                                                          │
          │  enter next    esc back                                                                  │
          │                                                                                          │
-  THIS WE╰────────────────────────────────────────────────────────────────────────── U unblock all ─╯
+         ╰────────────────────────────────────────────────────────────────────────── U unblock all ─╯
 
 
- ↑↓ move   enter open or start   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
+  THIS WEEK   $23.84 spent    2 tickets finished    11 of 14 questions answered without you
+
+
+ ↑↓ move   enter open   x remove   tab tabs   n needs   m models   s stats   p pause   ? keys   q quit
 

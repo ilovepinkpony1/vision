@@ -29,7 +29,8 @@ use crate::turn::TurnKind;
 use crate::util::fs::atomic_write;
 use crate::util::time;
 use crate::{
-    curator, escapes, executor, explainer, inspector, journal, mechanic, pipeline, questions, turn,
+    curator, escapes, executor, explainer, inspector, journal, login, mechanic, pipeline,
+    questions, turn,
 };
 
 /// What the steps 3 to 7 of one tick share.
@@ -221,10 +222,13 @@ fn run_steps(pass: &mut Pass, done: &mut Vec<String>) -> Result<()> {
     }
     done.push("act".into());
     curator::tick(pass).context("step 7, the Curator")?;
-    // The Explainer, the Mechanic, the Inspector, the escape check, the journal, and the wiki
-    // never fail the tick: each problem goes to the log. The wiki goes last, so that it sees the
-    // entries that this tick wrote.
+    // The login stops, the Explainer, the pages, the Mechanic, the Inspector, the escape check, the journal,
+    // and the wiki never fail the tick: each problem goes to the log. The login stops go first,
+    // so that a ticket that goes on gets no Explainer turn. The wiki goes last, so that it sees
+    // the entries that this tick wrote.
+    login::tick(pass);
     explainer::tick(pass);
+    crate::page::tick(pass);
     mechanic::tick(pass);
     inspector::tick(pass);
     escapes::tick(pass);

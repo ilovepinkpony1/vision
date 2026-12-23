@@ -90,6 +90,31 @@ pub fn fold(text: &str) -> String {
         .to_lowercase()
 }
 
+/// The first sentence of a text, for the short form of a card. A text with no end of a sentence
+/// stays whole.
+pub fn first_sentence(text: &str) -> &str {
+    let text = text.trim();
+    let bytes = text.as_bytes();
+    for (i, c) in text.char_indices() {
+        if !matches!(c, '.' | '?' | '!') {
+            continue;
+        }
+        let Some(rest) = text.get(i + 1..) else {
+            continue;
+        };
+        // "e.g. X" and "i.e. X" do not end a sentence: a capital letter starts the next one.
+        let next = rest.trim_start().chars().next();
+        if rest.starts_with(char::is_whitespace)
+            && next.is_some_and(|n| n.is_uppercase() || n == '`' || n == '"')
+            && i > 0
+            && !(i >= 2 && bytes[i - 2] == b'.')
+        {
+            return &text[..=i];
+        }
+    }
+    text
+}
+
 /// Reads one card of a result object and tests it. The error lists each problem.
 pub fn check(value: &Value) -> Result<Card, Vec<String>> {
     if !value.is_object() {
@@ -309,5 +334,24 @@ mod tests {
         assert_eq!(answer.text, "XLSX");
         assert_eq!(answer.show(), "XLSX (choice 2)");
         assert!(!answer.by_judge());
+    }
+
+    #[test]
+    fn the_first_sentence_ends_at_a_full_stop_and_not_at_a_short_form() {
+        for (text, first) in [
+            ("One file. The code is in `a.rs`.", "One file."),
+            ("Use v1.2 of it. More.", "Use v1.2 of it."),
+            (
+                "A format, e.g. CSV, stays. More.",
+                "A format, e.g. CSV, stays.",
+            ),
+            ("Is it right? Yes.", "Is it right?"),
+            ("no end", "no end"),
+            ("Ends here.", "Ends here."),
+            ("Größe bleibt. Mehr.", "Größe bleibt."),
+            ("", ""),
+        ] {
+            assert_eq!(first_sentence(text), first);
+        }
     }
 }

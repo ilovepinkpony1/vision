@@ -169,7 +169,7 @@ fn card_run(app: &mut App, job: u64) -> Option<&mut Run> {
     let run = match app.card.as_mut()? {
         Card::Start(card) => &mut card.run,
         Card::Kill(card) => &mut card.run,
-        Card::Stop(card) => &mut card.run,
+        Card::Stop(card) | Card::Remove(card) => &mut card.run,
         Card::Retry(card) => &mut card.run,
         Card::Task(card) => &mut card.run,
         _ => return None,
@@ -295,6 +295,15 @@ fn action_done(
             format!("Stopped {key}. Its branch stays in its clone. Press Enter to continue it."),
             Tone::Ok,
         ),
+        // The rows of the queue still say that Vision holds the ticket, so they load again.
+        Action::Remove { key } => {
+            notice(
+                app,
+                format!("Removed {key} from the list. Take it again to bring it back."),
+                Tone::Ok,
+            );
+            data::load_queue(app, fx);
+        }
         Action::Retry { key } => {
             let text = if app.engine.paused {
                 format!("{key} goes on when the engine runs. Press p on Home to start it.")
@@ -324,7 +333,10 @@ fn action_done(
         | Action::Promote { .. }
         | Action::ModelSet { .. }
         | Action::ModelReset { .. }
-        | Action::ReadNotice { .. } => {}
+        | Action::ReadNotice { .. }
+        | Action::KeepAnswer { .. }
+        | Action::AlwaysAnswer { .. }
+        | Action::ChangeAnswer { .. } => {}
     }
     queue_pass(app);
 }

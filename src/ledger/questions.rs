@@ -30,6 +30,11 @@ pub fn resume_mark(turn: &str) -> String {
     format!("questions-resumed:{turn}")
 }
 
+/// The external id of the event that records that the person looked at an answer.
+pub fn seen_mark(id: &str) -> String {
+    format!("answer-seen:{id}")
+}
+
 /// One row of `questions`. JSON values stay as text.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct QuestionRow {
@@ -478,6 +483,26 @@ impl Ledger {
         );
         let mut stmt = self.conn().prepare(&sql)?;
         let rows = stmt.query_map(params![STATE_ANSWERED, since], question_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The rows whose answer the person did not look at yet, oldest first: each answer that
+    /// Vision gave alone, and each answer of the person for which the Judge offers a rule. A
+    /// corrected answer is the person's, so it is not in the list. The caller leaves out the
+    /// tickets that ended.
+    pub fn questions_to_look_at(&self) -> Result<Vec<QuestionRow>> {
+        let sql = format!(
+            "SELECT {QUESTION_COLUMNS} FROM questions q
+             WHERE state = ?1 AND json_valid(answer)
+               AND ((outcome = 'answer' AND json_extract(answer, '$.by') = 'judge')
+                    OR (outcome = 'propose' AND json_extract(answer, '$.by') <> 'judge'
+                        AND json_valid(proposal)
+                        AND json_extract(proposal, '$.judge.always') IS NOT NULL))
+               AND NOT EXISTS (SELECT 1 FROM events e WHERE e.external_id = 'answer-seen:' || q.id)
+             ORDER BY answered, length(id), id"
+        );
+        let mut stmt = self.conn().prepare(&sql)?;
+        let rows = stmt.query_map(params![STATE_ANSWERED], question_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

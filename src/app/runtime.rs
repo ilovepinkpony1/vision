@@ -10,6 +10,7 @@
 //! a test can drive the real loaders and the real worker with it, and draw on a test backend;
 //! [`run_terminal`] adds the terminal and draws.
 
+use std::ffi::OsStr;
 use std::io;
 use std::panic::AssertUnwindSafe;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -32,7 +33,8 @@ use super::terminal::InputControl;
 use super::view::theme::ColorMode;
 use super::worker::{self, WorkerConfig};
 use super::{drafts, load, load_needs, load_screens, load_ticket, picture, update, view};
-use crate::paths::Paths;
+use crate::ctx::Ctx;
+use crate::paths::{Paths, TicketKey};
 
 /// The wait for a message while a part of the screen moves.
 pub const FAST: Duration = Duration::from_millis(100);
@@ -430,6 +432,20 @@ impl Runtime {
                         },
                     );
                 }
+                Effect::OpenPage(key) => {
+                    let paths = self.paths.clone();
+                    let failed = key.clone();
+                    self.spawn(
+                        move || Msg::PageOpened {
+                            result: open_page(&paths, &key),
+                            key,
+                        },
+                        move |e| Msg::PageOpened {
+                            key: failed.clone(),
+                            result: Err(e),
+                        },
+                    );
+                }
                 Effect::Unblock => {
                     let worker = self.worker.clone();
                     self.spawn(
@@ -679,31 +695,45 @@ pub fn run_terminal(
     }
 }
 
-/// Opens a link of the web in the browser of the system: `open` on macOS, `xdg-open` on each
-/// other system. Only an `https` or `http` link opens. The opener gets no terminal, and a
-/// thread waits for it, so it leaves no zombie. A failure goes to the log of the app.
+/// Writes the page of the questions of a ticket, and opens it in the browser of the system.
+fn open_page(paths: &Paths, key: &str) -> Result<(), String> {
+    let write = || {
+        let key = TicketKey::parse(key)?;
+        crate::page::write(&Ctx::new(paths.clone()), &key)
+    };
+    let page = write().map_err(|e| format!("{e:#}"))?;
+    open_in_system(page.as_os_str())
+        .map_err(|e| format!("{} is written, but it did not open: {e}", page.display()))
+}
+
+/// Opens a link of the web in the browser of the system. Only an `https` or `http` link opens.
+/// A failure goes to the log of the app.
 fn open_link(url: &str) {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         eprintln!("vision app: not a link of the web, so it did not open: {url:?}");
         return;
     }
+    if let Err(e) = open_in_system(OsStr::new(url)) {
+        eprintln!("vision app: could not open {url}: {e}");
+    }
+}
+
+/// Gives a link or a file to the opener of the system: `open` on macOS, `xdg-open` on each other
+/// system. The opener gets no terminal, and a thread waits for it, so it leaves no zombie.
+fn open_in_system(what: &OsStr) -> std::io::Result<()> {
     let opener = if cfg!(target_os = "macos") {
         "open"
     } else {
         "xdg-open"
     };
-    let child = std::process::Command::new(opener)
-        .arg(url)
+    let mut child = std::process::Command::new(opener)
+        .arg(what)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn();
-    match child {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
-        Err(e) => eprintln!("vision app: {opener} could not open {url}: {e}"),
-    }
+        .spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }

@@ -72,7 +72,7 @@ fn judge_scenario(home: &TestHome) {
     std::fs::write(
         dir.join("judge.json"),
         json!({"turns": [[{"do": "init"}, {"do": "result", "cost": 0.30, "structured_output": opus,
-            "when": [{"model": "claude-sonnet-5-5", "set": {"cost": 0.05, "structured_output": sonnet}}]},
+            "when": [{"model": "claude-sonnet-5-6", "set": {"cost": 0.05, "structured_output": sonnet}}]},
             {"do": "exit", "code": 0}]]})
         .to_string(),
     )
@@ -103,11 +103,11 @@ fn model_eval_replays_the_judge_with_each_model_and_changes_no_setting() {
     );
     let opus = out
         .lines()
-        .find(|l| l.starts_with("claude-opus-5-5"))
+        .find(|l| l.starts_with("claude-opus-5-6"))
         .expect("an opus row");
     let sonnet = out
         .lines()
-        .find(|l| l.starts_with("claude-sonnet-5-5"))
+        .find(|l| l.starts_with("claude-sonnet-5-6"))
         .expect("a sonnet row");
     assert!(
         opus.contains("4/4 (100%)") && opus.contains("$0.30"),
@@ -141,22 +141,22 @@ fn model_eval_replays_the_judge_with_each_model_and_changes_no_setting() {
             )
         })
         .collect();
-    assert_eq!(models, ["judge claude-opus-5-5", "judge claude-sonnet-5-5"]);
+    assert_eq!(models, ["judge claude-opus-5-6", "judge claude-sonnet-5-6"]);
 
     // The evaluation is an event, and `vision model recommend` shows its line.
     let event = ledger.latest_event("model-eval").unwrap().unwrap();
     let detail: Value = serde_json::from_str(event.detail.as_deref().unwrap()).unwrap();
     assert_eq!(detail["agent"], "judge");
     assert_eq!(detail["rows"].as_array().unwrap().len(), 2);
-    assert_eq!(detail["recommended"], "claude-opus-5-5");
+    assert_eq!(detail["recommended"], "claude-opus-5-6");
     let recommend = home.run(&["model", "recommend", "judge"]);
     recommend.expect_code(0);
     assert!(
         recommend.stdout.contains("last eval (")
-            && recommend.stdout.contains("claude-sonnet-5-5 75% $0.05")
+            && recommend.stdout.contains("claude-sonnet-5-6 75% $0.05")
             && recommend
                 .stdout
-                .contains("the cheapest within 5 points: claude-opus-5-5"),
+                .contains("the cheapest within 5 points: claude-opus-5-6"),
         "{recommend:?}"
     );
 }
@@ -184,14 +184,14 @@ fn model_eval_marks_the_cheapest_model_within_five_points() {
     ]);
     run.expect_code(0);
     let evaluation: Value = serde_json::from_str(&run.stdout).unwrap();
-    assert_eq!(evaluation["recommended"], "claude-sonnet-5-5");
+    assert_eq!(evaluation["recommended"], "claude-sonnet-5-6");
     assert_eq!(evaluation["n"], 20, "the default is curator.replay");
     assert_eq!(evaluation["rows"][1]["agree"], 4);
     let table = home.run(&["model", "eval", "judge", "--models", "opus,sonnet"]);
     let sonnet = table
         .stdout
         .lines()
-        .find(|l| l.starts_with("claude-sonnet-5-5"))
+        .find(|l| l.starts_with("claude-sonnet-5-6"))
         .unwrap()
         .to_string();
     assert!(
@@ -243,7 +243,7 @@ fn a_pinned_agent_shows_the_default_that_it_left() {
     };
     assert_eq!(
         reason_of("builder"),
-        "reason of the default claude-opus-5-5 xhigh: It writes the code and uses the most tokens. This model costs half as much as the top model.",
+        "reason of the default claude-opus-5-6 xhigh: It writes the code and uses the most tokens. This model costs half as much as the top model.",
         "{run:?}"
     );
     assert_eq!(

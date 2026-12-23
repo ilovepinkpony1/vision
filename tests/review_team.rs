@@ -271,8 +271,8 @@ fn a_review_team_reviews_challenges_fixes_and_looks_again_at_the_new_head() {
         })
         .collect();
     for expected in [
-        ("cr-correctness", "claude-opus-5-5", "high"),
-        ("cr-design", "claude-sonnet-5-5", "high"),
+        ("cr-correctness", "claude-opus-5-6", "high"),
+        ("cr-design", "claude-sonnet-5-6", "high"),
         ("cr-codex", "gpt-6.1-sol", "high"),
     ] {
         assert!(models.contains(&expected), "{models:?}");
@@ -462,7 +462,7 @@ fn a_review_team_reviews_challenges_fixes_and_looks_again_at_the_new_head() {
     let fallback = events(&world, "fallback");
     assert_eq!(fallback.len(), 1, "{fallback:?}");
     assert_eq!(fallback[0]["agent"], "cr-codex");
-    assert_eq!(fallback[0]["to"], "claude-opus-5-5 high");
+    assert_eq!(fallback[0]["to"], "claude-opus-5-6 high");
     let codex_turns: Vec<(String, String)> = step_turns(&world, "review-lanes")
         .into_iter()
         .filter(|t| t.agent.as_deref() == Some("cr-codex"))
@@ -473,7 +473,7 @@ fn a_review_team_reviews_challenges_fixes_and_looks_again_at_the_new_head() {
         [
             ("done".to_string(), "gpt-6.1-sol".to_string()),
             ("failed".to_string(), "gpt-6.1-sol".to_string()),
-            ("done".to_string(), "claude-opus-5-5".to_string()),
+            ("done".to_string(), "claude-opus-5-6".to_string()),
         ]
     );
 
@@ -635,7 +635,7 @@ fn vision_model_lists_the_agents_of_the_adapter_and_pins_one() {
     assert_eq!(row("builder")["defined_by"], "vision");
     assert_eq!(row("cr-codex")["model"], "gpt-6.1-sol");
     assert_eq!(row("cr-codex")["runner"], "codex");
-    assert_eq!(row("cr-codex")["fallback"], "claude-opus-5-5 high");
+    assert_eq!(row("cr-codex")["fallback"], "claude-opus-5-6 high");
     let names: Vec<&str> = rows
         .as_array()
         .unwrap()

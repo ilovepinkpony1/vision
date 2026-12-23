@@ -5,13 +5,13 @@
 
    In progress 3    To take 2    Ready to merge 0                                                      3 tickets · Vision moves them while this window is open
  ╭────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
- │ ▸ DEMO-14     Export the report of the month as a CSV file                                                                                   $1.03     38m │
+ │ ▸ DEMO-14     Export the report of the month as a CSV file                                                                                                 │
  │              ●━●━●━◉─○─○─○─○─○─○─○─○─○  build · builder works · 6 min                                                                                     │
  │                                                                                                                                                            │
- │   DEMO-12     Export the report of the month as a CSV file                                                                                   $1.09     41m │
+ │   DEMO-12     Export the report of the month as a CSV file                                                                                                 │
  │              ●━◉─○─○─○─○─○─○─○─○─○─○─○  plan · needs you: 1 question                                                                                      │
  │                                                                                                                                                            │
- │   DEMO-7      Show the totals under the table of orders                                                                                      $6.12  2h 10m │
+ │   DEMO-7      Show the totals under the table of orders                                                                                                    │
  │             ●━●━●━●━●━●━◉─○─○─○─○─○─○  ci · waits for CI · no result yet                                                                                 │
  ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 
@@ -41,5 +41,5 @@
   THIS WEEK   $23.84 spent    2 tickets finished    11 of 14 questions answered without you
 
 
- ↑↓ move   enter open or start   tab tabs   n needs   m models   s stats   p pause   ? keys   K kill switch   r reload   q quit
+ ↑↓ move   enter open   x remove   tab tabs   n needs   m models   s stats   p pause   ? keys   K kill switch   r reload   q quit
 

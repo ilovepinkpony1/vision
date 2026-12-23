@@ -16,7 +16,7 @@ use crate::ledger::notices::NoticeRow;
 use crate::pipeline::PlanView;
 use crate::questions::batch;
 use crate::questions::set::Entry;
-use crate::questions::CardView;
+use crate::questions::{CardView, TakenView};
 
 /// One thing that waits for the person.
 #[derive(Clone, Debug, PartialEq)]
@@ -37,6 +37,9 @@ pub enum NeedItem {
     /// What a gate found that does not block the ticket, such as the low issues of a QA run.
     /// It waits until the person marks it read.
     Notice(NoticeRow),
+    /// An answer that Vision gave alone, or the offer of a rule for a repeated choice. The
+    /// person keeps it or takes a different choice.
+    Taken(TakenView),
 }
 
 /// The key of the own Claude Code session of the person about each ticket that waits, to
@@ -56,13 +59,17 @@ impl NeedItem {
             NeedItem::Paused(flag) => format!("paused:{}", flag.ticket),
             NeedItem::Proposal(proposal) => format!("proposal:{}", proposal.name),
             NeedItem::Notice(notice) => format!("notice:{}", notice.name()),
+            NeedItem::Taken(taken) => format!("taken:{}", taken.id),
         }
     }
 
     /// True for a thing that keeps its ticket from going on until the person or a fix acts.
-    /// A notice and a proposal of the Curator never stop a ticket.
+    /// A notice, a proposal of the Curator, and an answer to look at never stop a ticket.
     pub fn blocks(&self) -> bool {
-        !matches!(self, NeedItem::Notice(_) | NeedItem::Proposal(_))
+        !matches!(
+            self,
+            NeedItem::Notice(_) | NeedItem::Proposal(_) | NeedItem::Taken(_)
+        )
     }
 
     /// The ticket of the item; a proposal of the Curator has none.
@@ -74,6 +81,7 @@ impl NeedItem {
             NeedItem::Flag(flag) | NeedItem::Paused(flag) => Some(&flag.ticket),
             NeedItem::Proposal(_) => None,
             NeedItem::Notice(notice) => Some(&notice.ticket),
+            NeedItem::Taken(taken) => Some(&taken.ticket),
         }
     }
 
@@ -88,6 +96,7 @@ impl NeedItem {
             NeedItem::Paused(_) => "paused",
             NeedItem::Proposal(_) => "memory",
             NeedItem::Notice(_) => "notice",
+            NeedItem::Taken(_) => "answer",
         }
     }
 
@@ -365,6 +374,9 @@ pub struct FlagItem {
     /// The step is a check step: the document that it reads. A retry reads it again, and no
     /// turn starts.
     pub check: Option<String>,
+    /// The step where a retry moves the ticket, when it is not `step`
+    /// ([`crate::pipeline::facts::StateFacts::retry_to`]).
+    pub retry_to: Option<String>,
     /// A retry runs only the writes of the step again: `held` or `act`
     /// ([`crate::pipeline::facts::StateFacts::writes_only`]).
     pub writes_only: bool,
@@ -542,6 +554,8 @@ pub struct NeedsCard {
     pub page: usize,
     /// The selected row of the review page, by the index of its question.
     pub row: usize,
+    /// `D`: the question pages show the whole card, not only its short form.
+    pub details: bool,
 }
 
 impl NeedsCard {
@@ -560,6 +574,7 @@ impl NeedsCard {
             drafts_read: false,
             page: 0,
             row: 0,
+            details: false,
         }
     }
 

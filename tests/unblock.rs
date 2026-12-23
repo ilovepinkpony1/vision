@@ -32,8 +32,26 @@ fn unblock_writes_one_brief_and_opens_the_session_in_the_source_of_vision() {
     let step = world.step();
     let flags = world.flags();
     let (state, out) = herdr_and_command(&world);
+    // The file of Claude Code of the person, with a login and a folder that it trusts.
+    let claude_file = world.user_home.join(".claude.json");
+    std::fs::write(
+        &claude_file,
+        json!({"oauthAccount": {"accountUuid": "a"}, "projects": {"/work": {"hasTrustDialogAccepted": true}}})
+            .to_string(),
+    )
+    .unwrap();
     let run = world.run_with(&["unblock", "--herdr"], &[("SHELL", "/bin/sh")]);
     run.expect_code(0);
+    // Claude Code trusts the home of Vision now, so it does not ask "Yes, add it" in the tab.
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&claude_file).unwrap()).unwrap();
+    assert_eq!(
+        saved["projects"][world.vision.to_str().unwrap()]["hasTrustDialogAccepted"],
+        true,
+        "{saved}"
+    );
+    assert_eq!(saved["projects"]["/work"]["hasTrustDialogAccepted"], true);
+    assert_eq!(saved["oauthAccount"]["accountUuid"], "a");
     let said = "Your session to unblock the tickets opens in the tab `vision unblock` of the Herdr space vision. Its brief is ";
     assert!(run.stdout.starts_with(said), "{run:?}");
     let brief = PathBuf::from(run.stdout[said.len()..].trim_end().trim_end_matches('.'));

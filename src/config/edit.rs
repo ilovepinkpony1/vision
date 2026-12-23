@@ -217,17 +217,17 @@ mod tests {
     #[test]
     fn set_agent_keeps_each_comment() {
         let mut editor = ConfigEditor::parse(DEFAULT_TEXT).unwrap();
-        editor.set_agent("judge", &pin("claude-opus-5-5")).unwrap();
+        editor.set_agent("judge", &pin("claude-opus-5-6")).unwrap();
         let text = editor.text();
         assert_eq!(comment_lines(&text), comment_lines(DEFAULT_TEXT));
         let config = editor.check().unwrap();
         assert_eq!(
             config.agents["judge"].model.as_deref(),
-            Some("claude-opus-5-5")
+            Some("claude-opus-5-6")
         );
         assert_eq!(config.agents["judge"].effort, Some(Effort::Xhigh));
         assert!(
-            text.contains("[agents.judge]\nmodel = \"claude-opus-5-5\"\n"),
+            text.contains("[agents.judge]\nmodel = \"claude-opus-5-6\"\n"),
             "{text}"
         );
         assert!(
@@ -239,7 +239,7 @@ mod tests {
     #[test]
     fn set_then_remove_gives_back_the_same_text() {
         let mut editor = ConfigEditor::parse(DEFAULT_TEXT).unwrap();
-        editor.set_agent("judge", &pin("claude-opus-5-5")).unwrap();
+        editor.set_agent("judge", &pin("claude-opus-5-6")).unwrap();
         editor.set_agent("scout", &pin("claude-fable-5-2")).unwrap();
         assert!(editor.remove_agent("judge").unwrap());
         assert_eq!(comment_lines(&editor.text()), comment_lines(DEFAULT_TEXT));

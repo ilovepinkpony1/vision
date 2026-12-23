@@ -261,12 +261,40 @@ fn event(entry: &LogEntry, d: &Value) -> Moment {
     let (word, hue, text) = match kind {
         "take" => ("you", Hue::Primary, "took the ticket".to_string()),
         "stop" => ("you", Hue::Primary, "stopped the ticket".to_string()),
-        "retry" => (
+        "remove" => (
             "you",
             Hue::Primary,
+            "removed the ticket from the list".to_string(),
+        ),
+        // The tick starts a step again after a repair of the Mechanic, or after a login stop
+        // when a Claude turn works again.
+        "retry" => {
+            let step = s(d, "step").unwrap_or("of the ticket");
+            match s(d, "by") {
+                Some(crate::login::LOGIN) if !you => (
+                    "vision",
+                    Hue::Info,
+                    format!("started the step {step} again, because the Claude login works again"),
+                ),
+                Some(crate::mechanic::MECHANIC) if !you => (
+                    "vision",
+                    Hue::Info,
+                    format!("started the step {step} again after the Mechanic repaired the tools"),
+                ),
+                _ => (
+                    "you",
+                    Hue::Primary,
+                    format!("started the step {step} again"),
+                ),
+            }
+        }
+        crate::pipeline::commands::MOVE if d.get("corrected").is_some() => (
+            "vision",
+            Hue::Primary,
             format!(
-                "started the step {} again",
-                s(d, "step").unwrap_or("of the ticket")
+                "took the ticket back from {} to {} after your correction",
+                s(d, "from").unwrap_or("?"),
+                s(d, "to").unwrap_or("?")
             ),
         ),
         crate::pipeline::commands::MOVE => (
@@ -342,6 +370,15 @@ fn event(entry: &LogEntry, d: &Value) -> Moment {
             "flag",
             Hue::Info,
             "the limit allows a turn again".to_string(),
+        ),
+        // A login stop that got no automatic retry (section 11.10).
+        crate::login::EVENT => (
+            "flag",
+            Hue::Warn,
+            format!(
+                "did not start the step again after the login stop: {}",
+                s(d, "why").unwrap_or("-")
+            ),
         ),
         "end-fact" if d.get("held").and_then(Value::as_bool) == Some(true) => (
             "check",
@@ -500,6 +537,33 @@ mod tests {
         assert_eq!(m.filter, Filter::You);
         let retry = moment(&event("retry", "user", json!({"step": "build"})));
         assert_eq!(retry.text, "started the step build again");
+        // The tick, not the person, starts the step again after a login stop.
+        let login = moment(&event(
+            "retry",
+            "tick",
+            json!({"step": "build", "by": "login", "proof": "20261215T171501Z-explainer-explain-36"}),
+        ));
+        assert_eq!(
+            (login.who.as_str(), login.word.as_str()),
+            ("vision", "vision")
+        );
+        assert_eq!(
+            login.text,
+            "started the step build again, because the Claude login works again"
+        );
+        assert_ne!(login.filter, Filter::You);
+        // A login stop at the limit of the day keeps its flag, and the feed says why.
+        let kept = moment(&event(
+            "login-retry",
+            "tick",
+            json!({"step": "build", "why": "the ticket got 3 automatic retries after a login stop in 24 hours, so the flag needs-you stays for the person"}),
+        ));
+        assert_eq!(kept.word, "flag");
+        assert_eq!(
+            kept.text,
+            "did not start the step again after the login stop: the ticket got 3 automatic retries after a login stop in 24 hours, so the flag needs-you stays for the person"
+        );
+        assert_eq!(kept.filter, Filter::Problems);
     }
 
     #[test]

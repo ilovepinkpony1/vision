@@ -119,7 +119,7 @@ impl World {
                 kind: "worker",
                 session: &format!("s-{id}"),
                 resumes: None,
-                model: "claude-opus-5-5",
+                model: "claude-opus-5-6",
                 effort: "xhigh",
                 started: &time::rfc3339(started),
                 role_hash: "role",

@@ -34,6 +34,13 @@ fn card(n: usize, topics: &[&str]) -> Value {
     })
 }
 
+/// A card that recommends XLSX, so that a proposal of CSV goes to the person.
+fn other(n: usize) -> Value {
+    let mut card = card(n, &[]);
+    card["recommended"] = json!(1);
+    card
+}
+
 /// One entry of the output of the Judge.
 fn entry(
     card: &str,
@@ -272,7 +279,12 @@ fn three_cards_get_rows_and_one_judge_turn_with_its_inputs() {
     assert_eq!(facts["person"], "Demo Person");
     assert_eq!(facts["memory"], memory.display().to_string());
     assert_eq!(facts["wiki"], wiki.display().to_string());
-    assert_eq!(facts["always_ask"][0], "security");
+    assert_eq!(facts["always_ask"][0], "production");
+    assert_eq!(
+        facts["past_answers"],
+        Value::Null,
+        "the person answered no card yet"
+    );
     assert_eq!(facts["asking"]["turn"], asking.id.to_string());
     assert_eq!(facts["asking"]["agent"], "builder");
     assert_eq!(facts["asking"]["step"], "plan");
@@ -315,12 +327,12 @@ fn the_rules_in_code_decide_each_outcome_of_the_judge() {
     seed_memory(&home);
     let cards = vec![
         card(1, &[]),
-        card(2, &[]),
+        other(2),
         card(3, &[]),
         card(4, &[]),
         card(5, &[]),
         card(6, &[]),
-        card(7, &["money"]),
+        card(7, &["production"]),
     ];
     let mut propose = entry("Q-0005", "propose", "none", &[], false, None);
     propose["text"] = json!("Use JSON");
@@ -382,7 +394,7 @@ fn the_rules_in_code_decide_each_outcome_of_the_judge() {
     assert!(view("Q-0007")["rule"]
         .as_str()
         .unwrap()
-        .contains("the topic `money`"));
+        .contains("the topic `production`"));
     let q1 = row(&home, "Q-0001");
     assert_eq!(q1.basis.as_deref(), Some("decision"));
     assert_eq!(q1.sure, Some(true));
@@ -443,7 +455,12 @@ fn the_rules_in_code_decide_each_outcome_of_the_judge() {
     let snapshot: Value =
         serde_json::from_str(&std::fs::read_to_string(home.vision.join("state.json")).unwrap())
             .unwrap();
-    assert_eq!(snapshot["needs"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        snapshot["needs"].as_array().unwrap().len(),
+        7,
+        "the 5 cards, then the 2 answers of the Judge that wait for a look"
+    );
+    assert_eq!(snapshot["needs"][5]["kind"], "taken");
     assert_eq!(snapshot["needs"][0]["kind"], "card");
     assert!(snapshot["needs"][0]["text"]
         .as_str()
@@ -517,8 +534,8 @@ fn the_answers_of_the_person_go_back_to_the_asking_session() {
         "five",
         vec![
             card(1, &[]),
-            card(2, &[]),
-            card(3, &[]),
+            other(2),
+            other(3),
             card(4, &[]),
             card(5, &[]),
             bad,
@@ -740,7 +757,7 @@ fn answer_file_records_each_answer_of_a_set_or_none() {
     let asking = ask(
         &home,
         "four",
-        vec![card(1, &[]), card(2, &[]), card(3, &[]), card(4, &[])],
+        vec![card(1, &[]), other(2), card(3, &[]), card(4, &[])],
         resumed_steps(),
     );
     judge_round(&home);
@@ -1657,4 +1674,146 @@ fn a_message_of_the_person_waits_for_the_work_turn_and_not_for_the_judge() {
         1,
         "the message still waits for the next work turn"
     );
+}
+
+#[test]
+fn a_recommended_choice_is_taken_and_the_person_can_change_it_after() {
+    let home = TestHome::new();
+    seed_memory(&home);
+    // The Judge gives no `choice` for a recommendation: the code takes the one of the card.
+    let recommend = |id: &str| entry(id, "recommend", "none", &[], false, None);
+    judge_scenario(
+        &home,
+        json!([
+            judge_result(vec![
+                recommend("Q-0001"),
+                recommend("Q-0002"),
+                recommend("Q-0003"),
+                entry("Q-0004", "propose", "inference", &[], false, Some(0)),
+            ]),
+            judge_result(vec![recommend("Q-0005")])
+        ]),
+    );
+    ask(
+        &home,
+        "recommended",
+        vec![card(1, &[]), other(2), card(3, &["deploy"]), card(4, &[])],
+        resumed_steps(),
+    );
+    judge_round(&home);
+    assert_eq!(states(&home), ["answered", "answered", "asked", "answered"]);
+    let answer = |id: &str| -> Value {
+        serde_json::from_str(row(&home, id).answer.as_deref().unwrap()).unwrap()
+    };
+    assert_eq!(answer("Q-0001")["text"], "CSV");
+    assert_eq!(answer("Q-0002")["text"], "XLSX");
+    assert_eq!(answer("Q-0004")["text"], "CSV");
+    for id in ["Q-0001", "Q-0002", "Q-0004"] {
+        assert_eq!(row(&home, id).basis.as_deref(), Some("recommendation"));
+        assert_eq!(answer(id)["by"], "judge");
+    }
+    assert_eq!(decision_files(&home), ["D-0001.md"], "no decision file");
+
+    // Each one waits for a look, and only Q-0003 waits for an answer.
+    let needs = json_of(&home.run(&["needs", "--json"]));
+    assert_eq!(needs["cards"].as_array().unwrap().len(), 1);
+    let taken = |needs: &Value| -> Vec<String> {
+        let list = needs["taken"].as_array().unwrap();
+        list.iter()
+            .map(|t| t["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(taken(&needs), ["Q-0001", "Q-0002", "Q-0004"]);
+    assert_eq!(needs["taken"][1]["choice"], 2);
+    let text = home.run(&["needs"]);
+    assert!(
+        text.stdout
+            .contains("3 answers wait for your look. The tickets go on in the meantime:"),
+        "{text:?}"
+    );
+    assert!(
+        text.stdout.contains("run: vision answers --ok Q-0001"),
+        "{text:?}"
+    );
+
+    // The person keeps one and changes one: the card of the recommendation can be corrected.
+    home.run(&["answers", "--ok", "Q-0001"]).expect_code(0);
+    let run = home.run(&["correct", "Q-0002", "XLSX"]);
+    run.expect_code(1);
+    assert!(run.stderr.contains("nothing to correct"), "{run:?}");
+    home.run(&["correct", "Q-0002", "CSV"]).expect_code(0);
+    assert_eq!(answer("Q-0002")["by"], "user");
+    let needs = json_of(&home.run(&["needs", "--json"]));
+    assert_eq!(taken(&needs), ["Q-0004"]);
+    let run = home.run(&["answers", "--always", "Q-0004"]);
+    run.expect_code(1);
+    assert!(run.stderr.contains("has no rule to make"), "{run:?}");
+    let list = home.run(&["answers"]);
+    assert!(list.stdout.contains("XLSX -> CSV (corrected)"), "{list:?}");
+
+    // The session learns that nobody chose the recommendation, and what the person changed.
+    home.run(&["answer", "Q-0003", "--choice", "1"])
+        .expect_code(0);
+    tick(&home);
+    let resumed = home.ledger().last_turn(TICKET).unwrap().unwrap();
+    wait_turn(&home, &resumed.id);
+    let answers = std::fs::read_to_string(home.vision.join("tickets/DEMO-12/answers.md")).unwrap();
+    assert!(
+        answers
+            .contains("- Writer: judge (the recommended choice, which the person did not see yet)"),
+        "{answers}"
+    );
+
+    // The next Judge reads the choices of the person as past answers, newest first, and not the
+    // answers that Vision gave alone.
+    tick(&home);
+    ask(&home, "later", vec![card(5, &[])], resumed_steps());
+    tick(&home);
+    let judge = row(&home, "Q-0005").judge_turn.expect("a Judge turn");
+    let past = std::fs::read_to_string(turn_dir(&home, &judge).join("past-answers.jsonl"))
+        .or_else(|_| {
+            let facts: Value = serde_json::from_str(
+                &std::fs::read_to_string(turn_dir(&home, &judge).join("facts.json")).unwrap(),
+            )
+            .unwrap();
+            let launch: Value = serde_json::from_str(
+                &std::fs::read_to_string(turn_dir(&home, &judge).join("launch.json")).unwrap(),
+            )
+            .unwrap();
+            std::fs::read_to_string(
+                Path::new(launch["plan"]["workdir"].as_str().unwrap())
+                    .join(facts["past_answers"].as_str().unwrap()),
+            )
+        })
+        .unwrap();
+    let past: Vec<Value> = past
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let answers: Vec<&str> = past.iter().map(|p| p["answer"].as_str().unwrap()).collect();
+    assert_eq!(answers, ["CSV", "CSV"], "{past:?}");
+    assert!(past.iter().all(|p| p["decision"].is_string()));
+    assert_eq!(past[0]["options"][1]["means"], "a sheet");
+    wait_turn(&home, &judge);
+}
+
+#[test]
+fn with_take_recommended_off_a_recommendation_goes_to_the_person() {
+    let home = TestHome::new();
+    home.edit_config(|doc| doc["judge"]["take_recommended"] = toml_edit::value(false));
+    judge_scenario(
+        &home,
+        json!([judge_result(vec![
+            entry("Q-0001", "recommend", "none", &[], false, None),
+            entry("Q-0002", "propose", "inference", &[], false, Some(0)),
+        ])]),
+    );
+    ask(
+        &home,
+        "off",
+        vec![card(1, &[]), card(2, &[])],
+        resumed_steps(),
+    );
+    judge_round(&home);
+    assert_eq!(states(&home), ["asked", "proposed"]);
 }

@@ -66,7 +66,7 @@ pub const AGENTS: [AgentSpec; 20] = [
     },
     AgentSpec {
         name: "builder",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         effort: Effort::Xhigh,
         reason: "It writes the code and uses the most tokens. This model costs half as much as the top model.",
         alone: false,
@@ -77,7 +77,7 @@ pub const AGENTS: [AgentSpec; 20] = [
     },
     AgentSpec {
         name: "reviewer",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         effort: Effort::Max,
         reason: "The review is the last gate before a person reads the code.",
         alone: false,
@@ -88,7 +88,7 @@ pub const AGENTS: [AgentSpec; 20] = [
     },
     AgentSpec {
         name: "tester",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         effort: Effort::High,
         reason: "A false pass sends a bug to a person.",
         alone: false,
@@ -99,7 +99,7 @@ pub const AGENTS: [AgentSpec; 20] = [
     },
     AgentSpec {
         name: "shepherd",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         effort: Effort::High,
         reason: "It gives verdicts on review comments and fixes the valid ones.",
         alone: false,
@@ -110,7 +110,7 @@ pub const AGENTS: [AgentSpec; 20] = [
     },
     AgentSpec {
         name: "merger",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         effort: Effort::High,
         reason: "It resolves the merge conflicts of a deploy and of the base branch. A wrong merge breaks an env that the whole team uses.",
         alone: false,
@@ -143,7 +143,7 @@ pub const AGENTS: [AgentSpec; 20] = [
     },
     AgentSpec {
         name: "librarian",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         effort: Effort::High,
         reason: "Each later turn reads the wiki that it writes, so a wrong merge misleads many turns. It runs in the background, one turn at a time.",
         alone: true,
@@ -154,7 +154,7 @@ pub const AGENTS: [AgentSpec; 20] = [
     },
     AgentSpec {
         name: "explainer",
-        model: "claude-sonnet-5-5",
+        model: "claude-sonnet-5-6",
         effort: Effort::Medium,
         reason: "It turns the rule that stopped a ticket into a few plain sentences for the person. A small model is enough, and its turns are short.",
         alone: true,
@@ -165,7 +165,7 @@ pub const AGENTS: [AgentSpec; 20] = [
     },
     AgentSpec {
         name: "mechanic",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         effort: Effort::Medium,
         reason: "It reads the output of a failed job and picks the repair jobs for the tools of the machine. A wrong pick costs a new turn of the step, and its turns are rare.",
         alone: true,
@@ -176,7 +176,7 @@ pub const AGENTS: [AgentSpec; 20] = [
     },
     AgentSpec {
         name: "inspector",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         effort: Effort::High,
         reason: "It reads the stops, the failures, and the log of several days and proposes changes of Vision itself. A weak finding costs the time of the person and a session of a fix, and it runs a few times a day.",
         alone: true,
@@ -187,7 +187,7 @@ pub const AGENTS: [AgentSpec; 20] = [
     },
     AgentSpec {
         name: "repro",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         effort: Effort::High,
         reason: "It shows the bug with a real failing spec. A false reproduction sends the whole plan the wrong way.",
         alone: false,
@@ -204,12 +204,12 @@ pub const AGENTS: [AgentSpec; 20] = [
         alone: false,
         schema: TURN_SCHEMA,
         runner: Runner::Codex,
-        fallback: Some(("claude-opus-5-5", Effort::High)),
+        fallback: Some(("claude-opus-5-6", Effort::High)),
         role: "cause",
     },
     AgentSpec {
         name: "history",
-        model: "claude-sonnet-5-5",
+        model: "claude-sonnet-5-6",
         effort: Effort::Medium,
         reason: "It reads commit messages and blame output, which needs little reasoning, so its turns stay cheap.",
         alone: false,
@@ -220,7 +220,7 @@ pub const AGENTS: [AgentSpec; 20] = [
     },
     AgentSpec {
         name: "points",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         effort: Effort::High,
         reason: "It tests each point of the ticket against the code. A point that it misses costs a second build.",
         alone: false,
@@ -231,7 +231,7 @@ pub const AGENTS: [AgentSpec; 20] = [
     },
     AgentSpec {
         name: "scope",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         effort: Effort::High,
         reason: "It finds each place that a chore touches. A place that it misses breaks the build later.",
         alone: false,
@@ -242,7 +242,7 @@ pub const AGENTS: [AgentSpec; 20] = [
     },
     AgentSpec {
         name: "analyst",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         effort: Effort::Xhigh,
         reason: "It checks each finding against the code and writes the plan and the questions. The plan decides the whole build.",
         alone: false,
@@ -259,7 +259,7 @@ pub const AGENTS: [AgentSpec; 20] = [
         alone: false,
         schema: TURN_SCHEMA,
         runner: Runner::Codex,
-        fallback: Some(("claude-opus-5-5", Effort::High)),
+        fallback: Some(("claude-opus-5-6", Effort::High)),
         role: "critic",
     },
     AgentSpec {
@@ -270,7 +270,7 @@ pub const AGENTS: [AgentSpec; 20] = [
         alone: false,
         schema: TURN_SCHEMA,
         runner: Runner::Codex,
-        fallback: Some(("claude-opus-5-5", Effort::High)),
+        fallback: Some(("claude-opus-5-6", Effort::High)),
         role: "critic",
     },
 ];
@@ -278,8 +278,8 @@ pub const AGENTS: [AgentSpec; 20] = [
 /// The short names of `vision model set` and their full model ids.
 pub const SHORT_NAMES: [(&str, &str); 4] = [
     ("fable", "claude-fable-5-2"),
-    ("opus", "claude-opus-5-5"),
-    ("sonnet", "claude-sonnet-5-5"),
+    ("opus", "claude-opus-5-6"),
+    ("sonnet", "claude-sonnet-5-6"),
     ("haiku", "claude-haiku-5-5"),
 ];
 
@@ -403,7 +403,7 @@ pub fn full_model_id(model: &str) -> Result<String> {
         });
     if !valid {
         bail!(
-            "`{model}` is not a model id. Use a full id such as claude-opus-5-5, or one of {}",
+            "`{model}` is not a model id. Use a full id such as claude-opus-5-6, or one of {}",
             SHORT_NAMES.map(|(short, _)| short).join(", ")
         );
     }
@@ -570,7 +570,7 @@ pub struct ModelRow {
     pub reason: String,
     /// The program of the turns: `claude` or `codex`.
     pub runner: Runner,
-    /// The model with Claude of a failed turn on Codex, such as `claude-opus-5-5 high`.
+    /// The model with Claude of a failed turn on Codex, such as `claude-opus-5-6 high`.
     pub fallback: Option<String>,
     /// The default model and effort: those of Vision, or those of the adapter.
     pub default_model: String,
@@ -943,7 +943,7 @@ mod tests {
         let builder = choice(&config, "builder").unwrap();
         assert_eq!(
             (builder.model.as_str(), builder.effort),
-            ("claude-opus-5-5", Effort::Xhigh)
+            ("claude-opus-5-6", Effort::Xhigh)
         );
         assert_eq!(builder.source, Source::Default);
         assert_eq!(choice(&config, "reviewer").unwrap().effort, Effort::Max);
@@ -960,7 +960,7 @@ mod tests {
             effort: Effort::High,
             runner: Runner::Codex,
             fallback: Some(Fallback {
-                model: "claude-opus-5-5".into(),
+                model: "claude-opus-5-6".into(),
                 effort: Effort::High,
             }),
             reason: "A second model reads the diff.".into(),
@@ -978,7 +978,7 @@ mod tests {
         );
         assert_eq!(codex.source, Source::Adapter);
         assert_eq!(codex.source.text(), "adapter");
-        assert_eq!(codex.fallback.unwrap().model, "claude-opus-5-5");
+        assert_eq!(codex.fallback.unwrap().model, "claude-opus-5-6");
         assert!(
             choice(&config, "cr-codex").is_err(),
             "Vision alone does not know it"
@@ -1035,7 +1035,7 @@ mod tests {
             },
         );
         let judge = choice(&config, "judge").unwrap();
-        assert_eq!(judge.model, "claude-opus-5-5");
+        assert_eq!(judge.model, "claude-opus-5-6");
         assert_eq!(judge.effort, Effort::High);
         assert_eq!(judge.source.text(), "yours since 2026-11-16");
     }
@@ -1125,10 +1125,10 @@ mod tests {
     #[test]
     fn short_names_become_full_ids() {
         assert_eq!(full_model_id("haiku").unwrap(), "claude-haiku-5-5");
-        assert_eq!(full_model_id("Sonnet").unwrap(), "claude-sonnet-5-5");
+        assert_eq!(full_model_id("Sonnet").unwrap(), "claude-sonnet-5-6");
         assert_eq!(
-            full_model_id("claude-opus-5-5[1m]").unwrap(),
-            "claude-opus-5-5[1m]"
+            full_model_id("claude-opus-5-6[1m]").unwrap(),
+            "claude-opus-5-6[1m]"
         );
         for bad in ["", "two words", "x\"y", "-dash"] {
             assert!(full_model_id(bad).is_err(), "{bad}");
